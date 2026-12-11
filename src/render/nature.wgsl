@@ -72,7 +72,7 @@ fn shade_ground(in: TOut) -> vec4<f32> {
     let toeye = g.eye.xyz - in.wpos;
     let dist = length(toeye);
     let V = toeye / dist;
-    let gt = textureSample(ground_tex, lin_samp, (p + 700.5) / 1401.0).rg;
+    let gt = textureSample(ground_tex, lin_samp, (p + 700.5) / 1401.0).rgb;
     let d = gt.r * 12.75;
     let canopy = gt.g;
     let Nb = normalize(vec3<f32>(in.nxz.x, sqrt(max(1.0 - dot(in.nxz, in.nxz), 0.01)), in.nxz.y));
@@ -98,6 +98,8 @@ fn shade_ground(in: TOut) -> vec4<f32> {
     let rw = (nm - 0.47) * 0.35;
     let rut = exp(-pow((d - 1.0 + rw) / 0.42, 2.0)) + 0.55 * exp(-pow((d - 2.15 + rw) / 0.38, 2.0));
     let loose = clamp(1.0 - rut, 0.0, 1.0);
+    // tarmac: breaks up into patches where it fades into gravel, and has a ragged edge
+    let asp = smoothstep(0.30, 0.62, gt.b + (nm - 0.47) * 0.55 + (ns - 0.5) * 0.18) * (1.0 - smoothstep(3.25, 3.85, d + (nm - 0.47) * 0.6 + (nf - 0.5) * 0.15));
 
     // ---- loose stones (three sizes) shape both colour and surface relief
     let near = clamp(1.0 - dist / 45.0, 0.0, 1.0);
@@ -107,7 +109,7 @@ fn shade_ground(in: TOut) -> vec4<f32> {
     let s1 = (1.0 - smoothstep(0.16, 0.36, v1.x)) * step(0.80, v1.y) * loose;
     let s2 = (1.0 - smoothstep(0.22, 0.46, v2.x)) * step(0.50, v2.y) * mix(0.35, 1.0, loose);
     let s3 = 1.0 - smoothstep(0.2, 0.6, v3.x);
-    let stony = max(road, verge * 0.6) * near;
+    let stony = max(road * (1.0 - asp), verge * 0.6) * near;
 
     // ---- materials
     var gravel = mix(vec3<f32>(0.235, 0.190, 0.140), vec3<f32>(0.315, 0.262, 0.200), ns) * (0.78 + 0.45 * nb);
@@ -125,8 +127,16 @@ fn shade_ground(in: TOut) -> vec4<f32> {
     grass = mix(grass, rockc, smoothstep(0.80, 0.68, N0.y + (nm - 0.47) * 0.15));
     var alb = mix(grass, dirt, verge);
     alb = mix(alb, gravel, road);
+    // ---- tarmac: fine aggregate, darker repair patches, painted lines that wear away
+    var tar = vec3<f32>(0.075, 0.074, 0.072) * (0.80 + 0.35 * nf + 0.18 * ns) * (0.85 + 0.3 * nb);
+    tar = mix(tar, tar * 0.62, smoothstep(0.60, 0.66, fbm(p * 0.11 + vec2<f32>(13.0, 7.0))));
+    tar = mix(tar, tar * 0.82, clamp(rut, 0.0, 1.0) * 0.6); // polished wheel tracks
+    let wear = smoothstep(0.30, 0.55, nm + (nf - 0.5) * 0.3);
+    let lines = (1.0 - smoothstep(0.05, 0.10, abs(d - 3.0))) + (1.0 - smoothstep(0.045, 0.085, d)) * 0.9;
+    tar = mix(tar, vec3<f32>(0.72, 0.70, 0.62), clamp(lines, 0.0, 1.0) * wear * smoothstep(0.85, 0.98, gt.b));
+    alb = mix(alb, tar, asp);
     // sparse growth down the middle of the track
-    let mid_g = (1.0 - smoothstep(0.05, 0.42, d)) * smoothstep(0.50, 0.66, nm + (nf - 0.5) * 0.2) * road;
+    let mid_g = (1.0 - smoothstep(0.05, 0.42, d)) * smoothstep(0.50, 0.66, nm + (nf - 0.5) * 0.2) * road * (1.0 - asp);
     alb = mix(alb, grass * 0.9, mid_g * 0.7);
 
     // freshly turned earth: dark and damp in the rut, pale loose stuff thrown up beside it
@@ -134,7 +144,7 @@ fn shade_ground(in: TOut) -> vec4<f32> {
     alb = mix(alb, mix(vec3<f32>(0.21, 0.155, 0.105), vec3<f32>(0.34, 0.28, 0.21), road) * (0.7 + 0.6 * nf), pile * 0.75);
     // rain darkens everything and collects in ruts and dips
     let wet = g.wx.y;
-    let puddle = wet * max(smoothstep(0.012, 0.030, -df.x), road * smoothstep(0.56, 0.63, nb * 0.6 + nm * 0.4 + rut * 0.06)) * smoothstep(0.93, 0.985, Nb.y);
+    let puddle = wet * max(smoothstep(0.012, 0.030, -df.x), road * smoothstep(mix(0.56, 0.62, asp), mix(0.63, 0.66, asp), nb * 0.6 + nm * 0.4 + rut * 0.06)) * smoothstep(0.93, 0.985, Nb.y);
     alb *= 1.0 - wet * 0.42 - puddle * 0.25;
 
     // ---- relief: stones tilt the normal away from their centres, dirt gets soft bumps
@@ -159,9 +169,9 @@ fn shade_ground(in: TOut) -> vec4<f32> {
     let ao = (1.0 - canopy * 0.45) * under * (1.0 - rutd * 0.35);
     var col = alb * (g.sun_color.rgb * nl * sh + ambient(N) * ao + headlight(in.wpos, N));
     // dry ground has a faint sheen at grazing angles towards the sun
-    col += g.sun_color.rgb * ggx(N, V, L, mix(mix(0.78, 0.42, wet), 0.10, puddle), 0.03) * mix(0.25, 0.8, wet) * sh * (0.35 + 0.65 * road);
+    col += g.sun_color.rgb * ggx(N, V, L, mix(mix(mix(0.78, 0.55, asp), 0.30, wet), 0.10, puddle), 0.03 + 0.02 * asp) * mix(0.25 + 0.25 * asp, 0.9, wet) * sh * (0.35 + 0.65 * road);
     let fres = 0.03 + 0.97 * pow(1.0 - max(dot(N, V), 0.0), 5.0);
-    col += env(reflect(-V, N)) * fres * (wet * 0.22 * (0.4 + 0.6 * road) + puddle * 0.85) * under;
+    col += env(reflect(-V, N)) * fres * (wet * (0.22 + 0.25 * asp) * (0.4 + 0.6 * road) + puddle * 0.85) * under;
     col = apply_fog(col, in.wpos);
     return vec4<f32>(col, 1.0);
 }

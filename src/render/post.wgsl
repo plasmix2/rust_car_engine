@@ -15,8 +15,15 @@ fn vs_post(@builtin(vertex_index) i: u32) -> PV {
 @fragment
 fn fs_post(in: PV) -> @location(0) vec4<f32> {
     var c = textureSampleLevel(hdr, post_s, in.uv, 0.0).rgb;
+    // rendering below window resolution: a little sharpening wins back crispness
+    if (g.screen.w > 0.01) {
+        let t = 1.0 / vec2<f32>(textureDimensions(hdr));
+        let bl = (textureSampleLevel(hdr, post_s, in.uv + vec2<f32>(t.x, 0.0), 0.0).rgb + textureSampleLevel(hdr, post_s, in.uv - vec2<f32>(t.x, 0.0), 0.0).rgb
+                + textureSampleLevel(hdr, post_s, in.uv + vec2<f32>(0.0, t.y), 0.0).rgb + textureSampleLevel(hdr, post_s, in.uv - vec2<f32>(0.0, t.y), 0.0).rgb) * 0.25;
+        c = max(c + clamp(c - bl, vec3<f32>(-0.4), vec3<f32>(0.4)) * g.screen.w, vec3<f32>(0.0));
+    }
     // speed blur: streaks outwards at the edges of the view, the car itself stays sharp
-    if (g.mot.w > 0.001) {
+    if (g.mot.w > 0.001 && g.qual.w > 0.5) {
         let v = in.uv - vec2<f32>(0.5, 0.48);
         let k = g.mot.w * smoothstep(0.18, 0.75, length(v * vec2<f32>(1.0, 0.8)));
         let j = hash21(in.pos.xy + 7.0);
@@ -29,7 +36,7 @@ fn fs_post(in: PV) -> @location(0) vec4<f32> {
 
     // light shafts: march towards the sun through the bright-pass image
     let sc = g.view_proj * vec4<f32>(g.sun_dir.xyz, 0.0);
-    if (sc.w > 0.05) {
+    if (sc.w > 0.05 && g.qual.z > 0.5) {
         let sun_uv = vec2<f32>(sc.x, -sc.y) / sc.w * 0.5 + 0.5;
         let off = length((sun_uv - 0.5) * 1.1);
         let vis = 1.0 - smoothstep(0.55, 1.1, off);

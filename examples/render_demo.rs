@@ -9,6 +9,8 @@ mod common;
 mod deform;
 #[path = "../src/world.rs"]
 mod world;
+#[path = "../src/quality.rs"]
+mod quality;
 #[path = "../src/render.rs"]
 mod render;
 

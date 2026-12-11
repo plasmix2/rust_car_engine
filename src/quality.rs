@@ -1,0 +1,129 @@
+//! Graphics presets and the automatic resolution scaler that keeps the frame rate up.
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Preset {
+    Performance,
+    Balanced,
+    Quality,
+    Ultra,
+}
+
+pub const PRESETS: [Preset; 4] = [Preset::Performance, Preset::Balanced, Preset::Quality, Preset::Ultra];
+
+impl Preset {
+    pub fn name(self) -> &'static str {
+        match self {
+            Preset::Performance => "Performance",
+            Preset::Balanced => "Balanced",
+            Preset::Quality => "Quality",
+            Preset::Ultra => "Ultra",
+        }
+    }
+    pub fn from_name(s: &str) -> Option<Preset> {
+        PRESETS.iter().copied().find(|p| p.name().eq_ignore_ascii_case(s))
+    }
+    pub fn settings(self) -> Quality {
+        match self {
+            Preset::Performance => Quality { msaa: 1, shadow_px: 1024, far_shadow: false, wide_pcf: false, bloom_levels: 3, shafts: false, speed_blur: false, view: 0.6, min_scale: 0.45, max_scale: 0.8, auto_scale: true },
+            Preset::Balanced => Quality { msaa: 1, shadow_px: 1024, far_shadow: true, wide_pcf: false, bloom_levels: 4, shafts: false, speed_blur: false, view: 0.8, min_scale: 0.5, max_scale: 1.0, auto_scale: true },
+            Preset::Quality => Quality { msaa: 4, shadow_px: 2048, far_shadow: true, wide_pcf: true, bloom_levels: 5, shafts: true, speed_blur: true, view: 1.0, min_scale: 0.5, max_scale: 1.0, auto_scale: true },
+            Preset::Ultra => Quality { msaa: 4, shadow_px: 2048, far_shadow: true, wide_pcf: true, bloom_levels: 5, shafts: true, speed_blur: true, view: 1.0, min_scale: 1.0, max_scale: 1.0, auto_scale: false },
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Quality {
+    /// 1 or 4
+    pub msaa: u32,
+    /// 1024 or 2048
+    pub shadow_px: u32,
+    pub far_shadow: bool,
+    /// 3x3 shadow filter instead of 2x2
+    pub wide_pcf: bool,
+    pub bloom_levels: usize,
+    pub shafts: bool,
+    pub speed_blur: bool,
+    /// multiplier on how far plants are drawn
+    pub view: f32,
+    pub min_scale: f32,
+    pub max_scale: f32,
+    pub auto_scale: bool,
+}
+
+/// Steps of render resolution (fraction of the window size per side).
+const STEPS: [f32; 8] = [1.0, 0.9, 0.8, 0.72, 0.65, 0.58, 0.5, 0.45];
+const TARGET_FPS: f32 = 40.0;
+
+pub struct Scaler {
+    pub step: usize,
+    slow: f32,
+    fast: f32,
+    hold: f32,
+    raise_after: f32,
+    since_change: f32,
+}
+
+impl Scaler {
+    pub fn new(q: &Quality) -> Self {
+        let mut s = Scaler { step: 0, slow: 0.0, fast: 0.0, hold: 1.5, raise_after: 6.0, since_change: 0.0 };
+        s.reset(q);
+        s
+    }
+    pub fn reset(&mut self, q: &Quality) {
+        // start from a safe guess so the first seconds are not a slideshow
+        self.step = STEPS.iter().position(|&v| v <= q.max_scale + 1e-3).unwrap_or(0);
+        if q.auto_scale {
+            self.step = (self.step + 1).min(STEPS.len() - 1).max(STEPS.iter().position(|&v| v <= q.max_scale + 1e-3).unwrap_or(0));
+        }
+        self.slow = 0.0;
+        self.fast = 0.0;
+        self.hold = 1.5;
+        self.since_change = 0.0;
+    }
+    pub fn scale(&self, q: &Quality) -> f32 {
+        if !q.auto_scale {
+            return q.max_scale;
+        }
+        STEPS[self.step].clamp(q.min_scale, q.max_scale)
+    }
+    /// Feed one frame time; returns true if the resolution step changed.
+    pub fn update(&mut self, dt: f32, q: &Quality) -> bool {
+        if !q.auto_scale || !(1e-4..0.5).contains(&dt) {
+            return false;
+        }
+        self.since_change += dt;
+        let lo = STEPS.iter().position(|&v| v <= q.max_scale + 1e-3).unwrap_or(0);
+        let hi = STEPS.iter().rposition(|&v| v >= q.min_scale - 1e-3).unwrap_or(STEPS.len() - 1);
+        let slow_t = 1.0 / TARGET_FPS;
+        if dt > slow_t {
+            self.slow += dt;
+            self.fast = 0.0;
+        } else {
+            self.slow = (self.slow - dt).max(0.0);
+            // 60 Hz vsync pins dt near 16.7 ms, so "fast" means we are sitting at the refresh limit
+            if dt < 1.0 / 52.0 {
+                self.fast += dt;
+            } else {
+                self.fast = 0.0;
+            }
+        }
+        if self.slow > 0.6 && self.since_change > self.hold && self.step < hi {
+            // dropping fast after a recent raise means that step is too heavy: wait longer before trying again
+            if self.since_change < 12.0 {
+                self.raise_after = (self.raise_after * 2.0).min(60.0);
+            }
+            self.step += 1;
+            self.slow = 0.0;
+            self.since_change = 0.0;
+            return true;
+        }
+        if self.fast > self.raise_after && self.step > lo {
+            self.step -= 1;
+            self.fast = 0.0;
+            self.since_change = 0.0;
+            return true;
+        }
+        false
+    }
+}

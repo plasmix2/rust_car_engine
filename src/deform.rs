@@ -78,7 +78,8 @@ impl Deform {
     }
 
     pub fn stamp(&mut self, s: &Stamp) {
-        if s.load < 200.0 {
+        // tarmac takes no ruts
+        if s.load < 200.0 || s.surface == crate::world::SURF_ASPHALT {
             return;
         }
         // how soft each surface is: (rolling rut, deepest hole)

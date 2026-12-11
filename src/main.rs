@@ -4,6 +4,7 @@ mod car_def;
 mod common;
 mod deform;
 mod png;
+mod quality;
 mod render;
 mod sim;
 mod stage;
@@ -23,13 +24,15 @@ use winit::window::{CursorGrabMode, Fullscreen, Window, WindowId};
 
 use car_def::CarDef;
 use common::{Env, Input, Sfx, VehicleState};
+use quality::Preset;
+use render::hud::{Front, HudMode, MenuHud, MenuRow, Tile, UpdateNote};
 use render::{Camera, Renderer};
 use stage::{Event, Stage};
 use world::World;
 
 const PHYSICS_DT: f32 = 1.0 / 1000.0;
 const CAMERAS: [&str; 4] = ["CHASE", "FAR CHASE", "BONNET", "COCKPIT"];
-const CONTROLS: [(&str, &str); 13] = [
+const CONTROLS: [(&str, &str); 15] = [
     ("W  /  S", "Accelerate / brake, then reverse"),
     ("A  /  D", "Steer"),
     ("Space", "Handbrake"),
@@ -41,6 +44,8 @@ const CONTROLS: [(&str, &str); 13] = [
     ("P", "Rain on / off"),
     ("L  /  H", "Headlights / horn"),
     ("E  /  Q", "Shift up / down"),
+    ("F2  /  F4", "HUD style / graphics preset"),
+    ("U", "Install an update, when one is offered"),
     ("F11", "Full screen"),
     ("Esc", "Pause menu"),
 ];
@@ -86,10 +91,73 @@ enum Cmd {
     Pause,
     Up,
     Down,
+    Left,
+    Right,
     Select,
+    HudCycle,
+    GraphicsCycle,
+    Update,
 }
 
-const MENU: [&str; 9] = ["Resume", "Restart stage", "Camera", "Time of day", "Weather", "Sound", "Full screen", "Controls", "Quit"];
+/// Rows of the pause and settings menus.
+#[derive(Clone, Copy, PartialEq)]
+enum Item {
+    Resume,
+    Restart,
+    Mode,
+    Graphics,
+    Hud,
+    Camera,
+    TimeOfDay,
+    Weather,
+    Sound,
+    Fullscreen,
+    Controls,
+    MainMenu,
+    Quit,
+    Back,
+}
+
+const PAUSE_ITEMS: [Item; 13] = [Item::Resume, Item::Restart, Item::Mode, Item::Graphics, Item::Hud, Item::Camera, Item::TimeOfDay, Item::Weather, Item::Sound, Item::Fullscreen, Item::Controls, Item::MainMenu, Item::Quit];
+const SETTINGS_ITEMS: [Item; 8] = [Item::Graphics, Item::Hud, Item::Camera, Item::TimeOfDay, Item::Weather, Item::Sound, Item::Fullscreen, Item::Back];
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum GameMode {
+    /// timed laps, pace notes, ghost
+    TimeAttack,
+    /// just drive
+    FreeRoam,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Screen {
+    Title,
+    Home,
+    /// settings opened from the main menu
+    Settings,
+    Playing,
+}
+
+/// Main menu cards, in order.
+const HOME_TILES: [(&str, &str, [f32; 4], u8); 5] = [
+    ("TIME ATTACK", "Race the clock and your ghost", [0.95, 0.42, 0.10, 1.0], 0),
+    ("FREE ROAM", "No timer, just drive", [0.10, 0.55, 0.95, 1.0], 1),
+    ("SETTINGS", "Graphics, HUD, sound", [0.55, 0.20, 0.85, 1.0], 2),
+    ("CONTROLS", "Keys and gamepad", [0.12, 0.70, 0.45, 1.0], 3),
+    ("QUIT", "Back to the desktop", [0.80, 0.15, 0.22, 1.0], 4),
+];
+
+/// Saved choices, kept in settings.toml next to the game.
+#[derive(serde::Serialize, serde::Deserialize, Default)]
+struct Settings {
+    graphics: Option<String>,
+    hud: Option<String>,
+    camera: Option<usize>,
+}
+
+fn settings_path() -> Option<PathBuf> {
+    home().map(|h| h.join("settings.toml"))
+}
 
 /// `--demo`: the car drives itself and a screenshot is saved. Used for testing.
 #[derive(Clone)]
@@ -104,6 +172,12 @@ struct Demo {
     look: Vec2,
     menu: bool,
     wander: f32,
+    quality: Option<Preset>,
+    hud: Option<HudMode>,
+    free: bool,
+    screen: Option<Screen>,
+    /// start this far round the lap (0..1)
+    at: Option<f32>,
 }
 
 struct Game {
@@ -151,6 +225,11 @@ struct Game {
     debug: bool,
     demo: Option<Demo>,
     quit: bool,
+    screen: Screen,
+    mode: GameMode,
+    hud_mode: HudMode,
+    preset: Preset,
+    home_sel: usize,
 }
 
 fn approach(v: f32, target: f32, rate_up: f32, rate_down: f32, dt: f32) -> f32 {
@@ -221,8 +300,34 @@ impl Game {
             debug: false,
             demo,
             quit: false,
+            screen: Screen::Title,
+            mode: GameMode::TimeAttack,
+            hud_mode: HudMode::Minimal,
+            preset: Preset::Balanced,
+            home_sel: 0,
         };
+        if let Some(st) = settings_path().and_then(|p| std::fs::read_to_string(p).ok()).and_then(|t| toml::from_str::<Settings>(&t).ok()) {
+            if let Some(p) = st.graphics.as_deref().and_then(Preset::from_name) {
+                g.preset = p;
+            }
+            if let Some(m) = st.hud.as_deref().and_then(|v| [HudMode::Full, HudMode::Minimal, HudMode::Off].into_iter().find(|m| m.name() == v)) {
+                g.hud_mode = m;
+            }
+            if let Some(c) = st.camera {
+                g.camera = c % CAMERAS.len();
+            }
+        }
         if let Some(d) = g.demo.clone() {
+            g.screen = d.screen.unwrap_or(Screen::Playing);
+            if d.free {
+                g.mode = GameMode::FreeRoam;
+            }
+            if let Some(q) = d.quality {
+                g.preset = q;
+            }
+            if let Some(h) = d.hud {
+                g.hud_mode = h;
+            }
             g.camera = d.camera;
             g.tod = d.tod;
             g.rain_on = d.rain;
@@ -282,16 +387,241 @@ impl Game {
         }
     }
 
-    fn command(&mut self, c: Cmd) {
-        if self.paused {
-            match c {
-                Cmd::Up => self.menu_sel = (self.menu_sel + MENU.len() - 1) % MENU.len(),
-                Cmd::Down => self.menu_sel = (self.menu_sel + 1) % MENU.len(),
-                Cmd::Select | Cmd::Restart => return self.menu_pick(),
-                Cmd::Pause => return self.set_paused(false),
-                Cmd::Fullscreen | Cmd::Mute => {}
-                _ => return,
+    fn save_settings(&self) {
+        if self.demo.is_some() {
+            return;
+        }
+        let st = Settings { graphics: Some(self.preset.name().into()), hud: Some(self.hud_mode.name().into()), camera: Some(self.camera) };
+        if let (Some(p), Ok(t)) = (settings_path(), toml::to_string(&st)) {
+            let _ = std::fs::write(p, t);
+        }
+    }
+
+    fn items(&self) -> &'static [Item] {
+        if self.screen == Screen::Settings { &SETTINGS_ITEMS } else { &PAUSE_ITEMS }
+    }
+
+    fn item_text(&self, i: Item) -> (&'static str, String, bool, &'static str) {
+        let on = |b: bool| if b { "On" } else { "Off" }.to_string();
+        match i {
+            Item::Resume => ("Resume", String::new(), false, "Back to the stage."),
+            Item::Restart => ("Restart stage", String::new(), false, "Back to the start line\nand run the countdown again."),
+            Item::Mode => ("Mode", if self.mode == GameMode::TimeAttack { "Time Attack" } else { "Free Roam" }.into(), true, "Time Attack: timed laps, pace notes\nand your best-lap ghost.\nFree Roam: no timer, just drive.\nChanging it restarts the stage."),
+            Item::Graphics => ("Graphics", self.preset.name().into(), true, match self.preset {
+                Preset::Performance => "Lowest detail and a lower render\nresolution that adjusts itself to\nkeep the frame rate smooth.\nBest for laptops.",
+                Preset::Balanced => "Good looks with resolution that\ndrops automatically when the frame\nrate falls below about 40.",
+                Preset::Quality => "Sharper shadows, anti-aliasing and\nlight shafts. Resolution still\nadjusts if the frame rate drops.",
+                Preset::Ultra => "Everything on, always at full\nresolution. Needs a strong GPU.",
+            }),
+            Item::Hud => ("HUD", self.hud_mode.name().into(), true, "Minimal: speed, revs, map and timer.\nFull: adds tyres, G-force and pedals.\nOff: a clean screen for photos.\nF2 cycles it while driving."),
+            Item::Camera => ("Camera", ["Chase", "Far chase", "Bonnet", "Cockpit"][self.camera].into(), true, "Where you watch from. C while driving."),
+            Item::TimeOfDay => ("Time of day", ["Morning", "Midday", "Sunset", "Night"][self.tod].into(), true, "T while driving."),
+            Item::Weather => ("Weather", if self.rain_on { "Rain" } else { "Clear" }.into(), true, "Rain makes the gravel slippery\nand the tarmac shiny. P while driving."),
+            Item::Sound => ("Sound", on(!self.muted), true, "M while driving."),
+            Item::Fullscreen => ("Full screen", on(self.window.as_ref().is_some_and(|w| w.fullscreen().is_some())), true, "F11 at any time."),
+            Item::Controls => ("Controls", String::new(), false, "Show every key. F1 while driving."),
+            Item::MainMenu => ("Main menu", String::new(), false, "Leave the stage and go back\nto the main menu."),
+            Item::Quit => ("Quit", String::new(), false, "Close the game."),
+            Item::Back => ("Back", String::new(), false, "Back to the main menu."),
+        }
+    }
+
+    /// Left / right on a menu row.
+    fn adjust(&mut self, i: Item, dir: i32) {
+        self.sfx(Sfx::UiTick);
+        match i {
+            Item::Mode => {
+                self.mode = if self.mode == GameMode::TimeAttack { GameMode::FreeRoam } else { GameMode::TimeAttack };
+                self.start_stage();
+                self.set_paused(true);
+                self.menu_sel = PAUSE_ITEMS.iter().position(|x| *x == Item::Mode).unwrap_or(0);
             }
+            Item::Graphics => {
+                let n = quality::PRESETS.len() as i32;
+                let k = quality::PRESETS.iter().position(|p| *p == self.preset).unwrap_or(0) as i32;
+                self.preset = quality::PRESETS[(k + dir).rem_euclid(n) as usize];
+                if let Some(r) = self.renderer.as_mut() {
+                    r.set_preset(self.preset);
+                }
+                self.save_settings();
+            }
+            Item::Hud => {
+                self.hud_mode = if dir > 0 { self.hud_mode.next() } else { self.hud_mode.prev() };
+                self.save_settings();
+            }
+            Item::Camera => {
+                self.camera = (self.camera as i32 + dir).rem_euclid(CAMERAS.len() as i32) as usize;
+                self.cam_init = true;
+                self.save_settings();
+            }
+            Item::TimeOfDay => {
+                self.tod = (self.tod as i32 + dir).rem_euclid(4) as usize;
+                if let Some(r) = self.renderer.as_mut() {
+                    r.set_tod(self.tod);
+                }
+            }
+            Item::Weather => self.rain_on = !self.rain_on,
+            Item::Sound => {
+                self.muted = !self.muted;
+                let v = if self.muted { 0.0 } else { 1.0 };
+                if let Some(a) = self.audio.as_mut() {
+                    a.set_master(v);
+                }
+            }
+            Item::Fullscreen => self.toggle_fullscreen(),
+            _ => {}
+        }
+    }
+
+    /// Enter on a menu row.
+    fn activate(&mut self, i: Item) {
+        match i {
+            Item::Resume => self.set_paused(false),
+            Item::Restart => {
+                self.set_paused(false);
+                self.start_stage();
+            }
+            Item::Controls => {
+                if self.screen == Screen::Playing {
+                    self.set_paused(false);
+                }
+                if let Some(r) = self.renderer.as_mut() {
+                    r.set_controls_visible(true);
+                }
+            }
+            Item::MainMenu => {
+                self.set_paused(false);
+                self.screen = Screen::Home;
+            }
+            Item::Back => {
+                self.screen = Screen::Home;
+                self.menu_sel = 0;
+            }
+            Item::Quit => self.quit = true,
+            other => self.adjust(other, 1),
+        }
+        self.sfx(Sfx::UiTick);
+    }
+
+    fn toggle_fullscreen(&self) {
+        if let Some(w) = &self.window {
+            w.set_fullscreen(if w.fullscreen().is_some() { None } else { Some(Fullscreen::Borderless(None)) });
+        }
+    }
+
+    /// Put the car on the line and start the chosen mode.
+    fn start_stage(&mut self) {
+        let (p, r) = self.world.spawn();
+        self.place(p, r);
+        self.stage.restart();
+        self.screen = Screen::Playing;
+        if self.mode == GameMode::TimeAttack {
+            if let Some(a) = self.audio.as_mut() {
+                a.say(&["ready"]);
+            }
+        }
+    }
+
+    fn controls_open(&self) -> bool {
+        self.renderer.as_ref().is_some_and(|r| r.controls_visible())
+    }
+
+    /// Commands on the title screen, main menu and menus. Returns true if handled.
+    fn menu_command(&mut self, c: Cmd) -> bool {
+        if c == Cmd::Update {
+            match update::status() {
+                update::Status::Available(_) => update::download(),
+                update::Status::Ready(_) => {
+                    if update::restart_into_update() {
+                        self.quit = true;
+                    }
+                }
+                update::Status::Failed(_) => update::check_in_background(),
+                _ => {}
+            }
+            self.sfx(Sfx::UiTick);
+            return true;
+        }
+        if matches!(c, Cmd::Fullscreen) {
+            self.toggle_fullscreen();
+            return true;
+        }
+        // the controls sheet closes on any confirm / back
+        if self.controls_open() && matches!(c, Cmd::Pause | Cmd::Select | Cmd::Restart | Cmd::Controls) {
+            if let Some(r) = self.renderer.as_mut() {
+                r.set_controls_visible(false);
+            }
+            return true;
+        }
+        match self.screen {
+            Screen::Title => {
+                if matches!(c, Cmd::Select | Cmd::Restart | Cmd::Pause) {
+                    self.sfx(Sfx::UiTick);
+                    self.screen = Screen::Home;
+                }
+                true
+            }
+            Screen::Home => {
+                let n = HOME_TILES.len();
+                match c {
+                    Cmd::Left | Cmd::Up => self.home_sel = (self.home_sel + n - 1) % n,
+                    Cmd::Right | Cmd::Down => self.home_sel = (self.home_sel + 1) % n,
+                    Cmd::Pause => self.screen = Screen::Title,
+                    Cmd::Select | Cmd::Restart => match self.home_sel {
+                        0 => {
+                            self.mode = GameMode::TimeAttack;
+                            self.start_stage();
+                        }
+                        1 => {
+                            self.mode = GameMode::FreeRoam;
+                            self.start_stage();
+                        }
+                        2 => {
+                            self.screen = Screen::Settings;
+                            self.menu_sel = 0;
+                        }
+                        3 => {
+                            if let Some(r) = self.renderer.as_mut() {
+                                r.set_controls_visible(true);
+                            }
+                        }
+                        _ => self.quit = true,
+                    },
+                    _ => return true,
+                }
+                self.sfx(Sfx::UiTick);
+                true
+            }
+            Screen::Settings | Screen::Playing => {
+                if self.screen == Screen::Playing && !self.paused {
+                    return false;
+                }
+                let items = self.items();
+                let n = items.len();
+                match c {
+                    Cmd::Up => self.menu_sel = (self.menu_sel + n - 1) % n,
+                    Cmd::Down => self.menu_sel = (self.menu_sel + 1) % n,
+                    Cmd::Left => self.adjust(items[self.menu_sel], -1),
+                    Cmd::Right => self.adjust(items[self.menu_sel], 1),
+                    Cmd::Select | Cmd::Restart => self.activate(items[self.menu_sel]),
+                    Cmd::Pause => {
+                        if self.screen == Screen::Settings {
+                            self.screen = Screen::Home;
+                        } else {
+                            self.set_paused(false);
+                        }
+                    }
+                    Cmd::Mute => self.adjust(Item::Sound, 1),
+                    _ => {}
+                }
+                true
+            }
+        }
+    }
+
+    fn command(&mut self, c: Cmd) {
+        if self.menu_command(c) {
+            return;
         }
         match c {
             Cmd::ShiftUp => self.keys.shift_up = true,
@@ -300,18 +630,12 @@ impl Game {
                 let (p, r) = self.world.pose_at(self.stage.idx);
                 self.place(p, r);
             }
-            Cmd::Restart => {
-                let (p, r) = self.world.spawn();
-                self.place(p, r);
-                self.stage.restart();
-                if let Some(a) = self.audio.as_mut() {
-                    a.say(&["ready"]);
-                }
-            }
+            Cmd::Restart => self.start_stage(),
             Cmd::Camera => {
                 self.camera = (self.camera + 1) % CAMERAS.len();
                 self.cam_init = true;
                 self.note(CAMERAS[self.camera]);
+                self.save_settings();
             }
             Cmd::TimeOfDay => {
                 self.tod = (self.tod + 1) % 4;
@@ -332,11 +656,7 @@ impl Game {
                     a.set_master(v);
                 }
             }
-            Cmd::Fullscreen => {
-                if let Some(w) = &self.window {
-                    w.set_fullscreen(if w.fullscreen().is_some() { None } else { Some(Fullscreen::Borderless(None)) });
-                }
-            }
+            Cmd::Fullscreen => self.toggle_fullscreen(),
             Cmd::Controls => {
                 if let Some(r) = self.renderer.as_mut() {
                     let v = r.controls_visible();
@@ -345,36 +665,17 @@ impl Game {
             }
             Cmd::Debug => self.debug = !self.debug,
             Cmd::Pause => self.set_paused(true),
-            Cmd::Up | Cmd::Down | Cmd::Select => {}
+            Cmd::HudCycle => {
+                self.hud_mode = self.hud_mode.next();
+                self.note(&format!("HUD {}", self.hud_mode.name().to_uppercase()));
+                self.save_settings();
+            }
+            Cmd::GraphicsCycle => {
+                self.adjust(Item::Graphics, 1);
+                self.note(&format!("GRAPHICS {}", self.preset.name().to_uppercase()));
+            }
+            Cmd::Up | Cmd::Down | Cmd::Left | Cmd::Right | Cmd::Select | Cmd::Update => {}
         }
-    }
-
-    fn menu_pick(&mut self) {
-        self.sfx(Sfx::UiTick);
-        let sel = self.menu_sel;
-        let then = match sel {
-            0 => return self.set_paused(false),
-            1 => {
-                self.set_paused(false);
-                Cmd::Restart
-            }
-            2 => Cmd::Camera,
-            3 => Cmd::TimeOfDay,
-            4 => Cmd::Rain,
-            5 => Cmd::Mute,
-            6 => Cmd::Fullscreen,
-            7 => {
-                self.set_paused(false);
-                Cmd::Controls
-            }
-            _ => {
-                self.quit = true;
-                return;
-            }
-        };
-        let p = std::mem::replace(&mut self.paused, false);
-        self.command(then);
-        self.paused = p;
     }
 
     /// Small message in the middle of the screen.
@@ -393,12 +694,17 @@ impl Game {
         let mut cmds = Vec::new();
         while let Some(e) = g.next_event() {
             if let EventType::ButtonPressed(b, _) = e.event {
+                let menus = self.paused || self.screen != Screen::Playing;
                 let c = match b {
+                    Button::Start if self.screen == Screen::Title => Cmd::Select,
                     Button::Start => Cmd::Pause,
-                    Button::East if self.paused => Cmd::Pause,
-                    Button::South if self.paused => Cmd::Select,
-                    Button::DPadUp if self.paused => Cmd::Up,
-                    Button::DPadDown if self.paused => Cmd::Down,
+                    Button::East if menus => Cmd::Pause,
+                    Button::South if menus => Cmd::Select,
+                    Button::DPadUp if menus => Cmd::Up,
+                    Button::DPadDown if menus => Cmd::Down,
+                    Button::DPadLeft if menus => Cmd::Left,
+                    Button::DPadRight if menus => Cmd::Right,
+                    Button::Select if menus => Cmd::Update,
                     Button::West => Cmd::ShiftDown,
                     Button::East => Cmd::ShiftUp,
                     Button::North => Cmd::Camera,
@@ -488,9 +794,11 @@ impl Game {
         if let Some(d) = &self.demo {
             input = self.autopilot(&self.vehicle.state(), d);
         }
-        if self.stage.held() {
+        let in_menu = self.screen != Screen::Playing;
+        if (self.stage.held() && self.mode == GameMode::TimeAttack) || in_menu {
             input = Input { handbrake: 1.0, ..Default::default() };
         }
+        let horn = horn && !in_menu;
 
         // ---- physics at 1 kHz
         let solids: Vec<(f32, f32, f32)> = {
@@ -553,7 +861,10 @@ impl Game {
 
         // ---- stage
         let speed = state.vel.length();
-        for e in self.stage.update(&self.world, state.pos, state.rot, speed, dt) {
+        let events = self.stage.update(&self.world, state.pos, state.rot, speed, dt);
+        // free roam and the menus get no countdown, splits or calls
+        let events = if self.mode == GameMode::FreeRoam || self.screen != Screen::Playing { Vec::new() } else { events };
+        for e in events {
             let white = [0.95, 0.97, 1.0, 1.0];
             let green = [0.25, 0.95, 0.45, 1.0];
             match e {
@@ -584,8 +895,17 @@ impl Game {
             }
         }
 
-        // ---- camera
-        let cam = self.camera(&state, dt);
+        // ---- camera: a slow orbit round the car behind the menus
+        let cam = if self.screen != Screen::Playing {
+            let a = self.clock * 0.12 + 2.2;
+            let focus = state.pos + Vec3::Y * 0.55;
+            let mut eye = focus + Vec3::new(a.sin() * 6.8, 1.5, a.cos() * 6.8);
+            eye.y = eye.y.max(self.world.height(eye.x, eye.z) + 0.5);
+            self.cam_init = true;
+            Camera { eye, target: focus + Vec3::new(a.cos(), 0.0, -a.sin()) * 1.6, fov_y_deg: 46.0 }
+        } else {
+            self.camera(&state, dt)
+        };
         let inside = self.camera == 3;
         let (night, lights) = (self.renderer.as_ref().map_or(0.0, |r| r.night()), self.lights_on());
         let env = Env { rain: self.rain, wet: self.wet, night, inside: inside as u8 as f32, forest: self.world.forest(state.pos.x, state.pos.z) };
@@ -595,11 +915,56 @@ impl Game {
         }
 
         // ---- hand everything to the renderer
+        let menu = if (self.screen == Screen::Playing && self.paused) || self.screen == Screen::Settings {
+            let rows = self
+                .items()
+                .iter()
+                .map(|&i| {
+                    let (label, value, adjust, desc) = self.item_text(i);
+                    MenuRow { label: label.into(), value, adjust, desc: desc.into() }
+                })
+                .collect();
+            Some(MenuHud { title: if self.screen == Screen::Settings { "SETTINGS".into() } else { "PAUSED".into() }, rows, sel: self.menu_sel })
+        } else {
+            None
+        };
+        let front = match self.screen {
+            Screen::Title => Some(Front::Title),
+            Screen::Home => Some(Front::Home {
+                tiles: HOME_TILES.iter().map(|(t, s, c, i)| Tile { title: t.to_string(), sub: s.to_string(), color: *c, icon: *i }).collect(),
+                sel: self.home_sel,
+            }),
+            Screen::Settings | Screen::Playing => None,
+        };
+        // the update card stays out of the way while actually driving
+        let driving = self.screen == Screen::Playing && !self.paused;
+        let have = update::current();
+        let note = |headline: &str, detail: String, key: &str, action: &str, busy: bool| Some(UpdateNote { headline: headline.into(), detail, key: key.into(), action: action.into(), busy });
+        let upd = match update::status() {
+            _ if driving => None,
+            update::Status::Available(n) => note("UPDATE NEEDED", format!("Build {n} is out. You have build {have}."), "U", "Download update", false),
+            update::Status::Downloading(n) => note("DOWNLOADING UPDATE", format!("Build {n}. You can keep playing."), "", "", true),
+            update::Status::Ready(n) => note("UPDATE READY", format!("Build {n} is downloaded."), "U", "Restart and install", false),
+            update::Status::Failed(e) => note("UPDATE FAILED", e, "U", "Try again", false),
+            _ => None,
+        };
+        let free = self.mode == GameMode::FreeRoam;
+        let fwd = {
+            let f = state.rot * Vec3::NEG_Z;
+            let l = (f.x * f.x + f.z * f.z).sqrt().max(1e-4);
+            [f.x / l, f.z / l]
+        };
         if let Some(r) = self.renderer.as_mut() {
-            r.fx = render::SceneFx { rain: self.rain, wet: self.wet, flash: self.flash, lights, inside, cam_vel: if self.paused { Vec3::ZERO } else { state.vel }, ghost: self.stage.ghost() };
+            let ghost = if free { None } else { self.stage.ghost() };
+            r.fx = render::SceneFx { rain: self.rain, wet: self.wet, flash: self.flash, lights, inside, cam_vel: if self.paused || self.screen != Screen::Playing { Vec3::ZERO } else { state.vel }, ghost };
             r.sync_ground(&mut self.world.deform, state.pos);
             r.set_hud_input(input.throttle, input.brake, input.steer);
             r.set_debug(self.debug);
+            let hd = r.hud_mut();
+            hd.mode = self.hud_mode;
+            hd.free_roam = free;
+            hd.car_xz = [state.pos.x, state.pos.z];
+            hd.fwd = fwd;
             let h = r.stage_hud();
             h.time = self.stage.time;
             h.best = self.stage.best_time();
@@ -608,14 +973,9 @@ impl Game {
             h.progress = self.stage.progress();
             h.note = self.stage.upcoming().filter(|(_, d)| *d < 190.0).map(|(n, d)| (n.side, n.sev, n.text.clone(), d));
             h.status = if self.muted { "MUTED".into() } else { String::new() };
-            h.menu = if self.paused {
-                let on = |b: bool| if b { "On" } else { "Off" };
-                let tod = ["Morning", "Midday", "Sunset", "Night"][self.tod];
-                let vals = ["", "", ["Chase", "Far chase", "Bonnet", "Cockpit"][self.camera], tod, if self.rain_on { "Rain" } else { "Clear" }, on(!self.muted), on(self.window.as_ref().is_some_and(|w| w.fullscreen().is_some())), "", ""];
-                Some((MENU.iter().zip(vals).map(|(a, b)| (a.to_string(), b.to_string())).collect(), self.menu_sel))
-            } else {
-                None
-            };
+            h.menu = menu;
+            h.front = front;
+            h.update = upd;
         }
         (state, cam)
     }
@@ -693,6 +1053,12 @@ impl Game {
             r.set_controls_visible(false);
             r.set_tod(d.tod);
         }
+        if let Some(at) = d.at {
+            let i = (at.clamp(0.0, 0.999) * self.world.centerline.len() as f32) as usize;
+            let (p, r) = self.world.pose_at(i);
+            self.place(p, r);
+            self.stage.idx = i;
+        }
         let mut worst = (0.0f32, 0.0f32);
         let (mut hits, mut air) = (0, 0.0f32);
         let steps = (d.secs * 60.0) as i32;
@@ -714,6 +1080,9 @@ impl Game {
         if d.menu {
             self.paused = true;
             view = Some(self.update(0.0));
+        }
+        if self.screen != Screen::Playing {
+            view = Some(self.update(1.0 / 60.0));
         }
         let Some((s, cam)) = view else { return };
         println!("drove {:.0}s: at {:.0}% of lap {}, time {:.1}, top {:.0} km/h, tilt {:.2}, hits {hits}, airborne {air:.2}s", d.secs, self.stage.progress() * 100.0, self.stage.lap, self.stage.time, worst.0, worst.1);
@@ -738,6 +1107,9 @@ impl ApplicationHandler for Game {
         let window = Arc::new(el.create_window(attrs).expect("create window"));
         let mut r = Renderer::new(window.clone(), &self.def, &self.world);
         r.set_controls(&CONTROLS);
+        r.set_preset(self.preset);
+        r.set_controls_visible(false);
+        r.hud_mut().track = self.world.centerline.iter().step_by(2).map(|p| [p.x, p.z]).collect();
         self.renderer = Some(r);
         self.window = Some(window);
         if let Some(d) = self.demo.clone() {
@@ -787,8 +1159,7 @@ impl ApplicationHandler for Game {
                 let down = event.state == ElementState::Pressed;
                 let PhysicalKey::Code(code) = event.physical_key else { return };
                 match code {
-                    KeyCode::ArrowUp if self.paused => {}
-                    KeyCode::ArrowDown if self.paused => {}
+                    KeyCode::ArrowUp | KeyCode::ArrowDown | KeyCode::ArrowLeft | KeyCode::ArrowRight if self.paused || self.screen != Screen::Playing => {}
                     KeyCode::KeyW | KeyCode::ArrowUp => self.keys.throttle = down && !self.paused,
                     KeyCode::KeyS | KeyCode::ArrowDown => self.keys.brake = down && !self.paused,
                     KeyCode::KeyA | KeyCode::ArrowLeft => self.keys.left = down,
@@ -801,7 +1172,12 @@ impl ApplicationHandler for Game {
                     let c = match code {
                         KeyCode::KeyW | KeyCode::ArrowUp => Cmd::Up,
                         KeyCode::KeyS | KeyCode::ArrowDown => Cmd::Down,
+                        KeyCode::KeyA | KeyCode::ArrowLeft => Cmd::Left,
+                        KeyCode::KeyD | KeyCode::ArrowRight => Cmd::Right,
                         KeyCode::Space => Cmd::Select,
+                        KeyCode::F2 => Cmd::HudCycle,
+                        KeyCode::KeyU => Cmd::Update,
+                        KeyCode::F4 => Cmd::GraphicsCycle,
                         KeyCode::KeyE => Cmd::ShiftUp,
                         KeyCode::KeyQ => Cmd::ShiftDown,
                         KeyCode::KeyR => Cmd::Recover,
@@ -862,7 +1238,7 @@ fn main() {
             car = Some(a);
             continue;
         }
-        let d = demo.get_or_insert(Demo { secs: 12.0, shot: "shot.png".into(), tod: 0, rain: false, camera: 0, speed: 24.0, weave: 0.0, look: Vec2::ZERO, menu: false, wander: 0.0 });
+        let d = demo.get_or_insert(Demo { secs: 12.0, shot: "shot.png".into(), tod: 0, rain: false, camera: 0, speed: 24.0, weave: 0.0, look: Vec2::ZERO, menu: false, wander: 0.0, quality: None, hud: None, free: false, screen: None, at: None });
         let mut num = || it.next().and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.0);
         match a.as_str() {
             "--secs" => d.secs = num(),
@@ -875,6 +1251,13 @@ fn main() {
             "--rain" => d.rain = true,
             "--menu" => d.menu = true,
             "--shot" => d.shot = it.next().unwrap_or_default(),
+            "--quality" => d.quality = it.next().and_then(|v| Preset::from_name(&v)),
+            "--hud" => d.hud = it.next().and_then(|v| [HudMode::Full, HudMode::Minimal, HudMode::Off].into_iter().find(|m| m.name().eq_ignore_ascii_case(&v))),
+            "--free" => d.free = true,
+            "--at" => d.at = Some(num()),
+            "--title" => d.screen = Some(Screen::Title),
+            "--home" => d.screen = Some(Screen::Home),
+            "--settings" => d.screen = Some(Screen::Settings),
             _ => {}
         }
     }

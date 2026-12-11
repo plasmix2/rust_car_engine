@@ -18,7 +18,16 @@ pub const ROAD_HALF_WIDTH: f32 = 4.0;
 pub const SURF_GRAVEL: u8 = 0; // the racing line / road centre
 pub const SURF_ROAD_EDGE: u8 = 1; // loose gravel + dirt shoulder
 pub const SURF_GRASS: u8 = 2; // off road: grass / forest floor
-pub const SURF_GRIP: [f32; 3] = [0.72, 0.64, 0.52]; // multiplier vs. dry asphalt
+pub const SURF_ASPHALT: u8 = 3; // tarmac sections of the stage
+pub const SURF_GRIP: [f32; 4] = [0.72, 0.64, 0.52, 0.97]; // multiplier vs. dry asphalt
+/// Stretches of the lap (fraction start, end) that are tarmac, and how long each end blends into gravel.
+pub const ASPHALT: [(f32, f32); 2] = [(0.18, 0.36), (0.62, 0.78)];
+const ASPHALT_FADE: f32 = 0.024;
+
+/// 0..1 how much tarmac the road has at this fraction of the lap.
+pub fn asphalt_at(t: f32) -> f32 {
+    ASPHALT.iter().map(|&(a, b)| smoothstep(a - ASPHALT_FADE, a + ASPHALT_FADE, t) * (1.0 - smoothstep(b - ASPHALT_FADE, b + ASPHALT_FADE, t))).fold(0.0, f32::max)
+}
 
 #[derive(Clone, Copy, Debug)]
 pub struct Tree {
@@ -31,6 +40,8 @@ pub struct Tree {
 pub struct World {
     heights: Vec<f32>,
     surf: Vec<u8>,
+    /// 0..1 tarmac on the road surface (blends at the ends of each section)
+    asphalt: Vec<f32>,
     grip: Vec<f32>,
     /// Distance (m) to the road centreline per grid vertex; f32::MAX when far away.
     road_dist: Vec<f32>,
@@ -168,6 +179,7 @@ impl World {
         let influence = 46.0f32;
         let mut dist = vec![f32::MAX; N * N];
         let mut ry = vec![0.0f32; N * N];
+        let mut seg = vec![0u32; N * N];
         let to_i = |v: f32| ((v + HALF_EXTENT) / CELL);
         for si in 0..n_pts {
             let a = centerline[si];
@@ -192,10 +204,14 @@ impl World {
                     if d < dist[idx] {
                         dist[idx] = d;
                         ry[idx] = a.y + (b.y - a.y) * t;
+                        seg[idx] = si as u32;
                     }
                 }
             }
         }
+
+        // tarmac along chosen stretches, by where each cell sits along the lap
+        let asphalt: Vec<f32> = (0..N * N).map(|k| if dist[k] < ROAD_HALF_WIDTH + 6.0 { asphalt_at(seg[k] as f32 / n_pts as f32) } else { 0.0 }).collect();
 
         // ---- 3. terrain height, surface, grip -----------------------------------------------------
         let mut heights = vec![0.0f32; N * N];
@@ -216,12 +232,13 @@ impl World {
                     h += 0.06 * (1.0 - (d / ROAD_HALF_WIDTH).min(1.0));
                 }
                 // fine bumpiness, bigger off-road
-                h += (fbm(x * 0.35, z * 0.35, seed ^ 0xAB, 2) - 0.5) * (0.07 + 0.35 * w);
+                h += (fbm(x * 0.35, z * 0.35, seed ^ 0xAB, 2) - 0.5) * (0.07 * (1.0 - 0.75 * asphalt[idx]) + 0.35 * w);
                 heights[idx] = h;
 
                 let dn = d + (fbm(x * 0.5, z * 0.5, seed ^ 0x13, 3) - 0.5) * 1.6;
                 let (s, g) = if dn < ROAD_HALF_WIDTH - 0.5 {
-                    (SURF_GRAVEL, SURF_GRIP[0])
+                    let a = asphalt[idx];
+                    (if a > 0.5 { SURF_ASPHALT } else { SURF_GRAVEL }, SURF_GRIP[0] + (SURF_GRIP[3] - SURF_GRIP[0]) * a)
                 } else if dn < ROAD_HALF_WIDTH + 1.8 {
                     (SURF_ROAD_EDGE, SURF_GRIP[1])
                 } else {
@@ -241,7 +258,7 @@ impl World {
         }
 
         // ---- 4. trees -----------------------------------------------------------------------------
-        let mut w = World { heights, surf, grip, road_dist: dist.clone(), centerline, trees: Vec::new(), rocks: Vec::new(), solid: Default::default(), deform: crate::deform::Deform::new(), jumps, wet: 0.0, length };
+        let mut w = World { heights, surf, asphalt, grip, road_dist: dist.clone(), centerline, trees: Vec::new(), rocks: Vec::new(), solid: Default::default(), deform: crate::deform::Deform::new(), jumps, wet: 0.0, length };
         let mut trees = Vec::new();
         let mut occ = std::collections::HashSet::new();
         let mut rng = hash2(3, 3, seed).to_bits() | 1;
@@ -335,6 +352,7 @@ impl World {
     /// Raw grids for the renderer. Index = j * N + i (j along z, i along x).
     pub fn height_grid(&self) -> &[f32] { &self.heights }
     pub fn surface_grid(&self) -> &[u8] { &self.surf }
+    pub fn asphalt_grid(&self) -> &[f32] { &self.asphalt }
     pub fn grip_grid(&self) -> &[f32] { &self.grip }
     pub fn road_dist_grid(&self) -> &[f32] { &self.road_dist }
 
@@ -377,7 +395,7 @@ impl Ground for World {
     }
 
     fn drag(&self, x: f32, z: f32) -> f32 {
-        let base = [0.012, 0.030, 0.042][self.surface(x, z) as usize];
+        let base = [0.012, 0.030, 0.042, 0.010][self.surface(x, z) as usize];
         base * (1.0 + 0.5 * self.wet) * (1.0 - 0.4 * self.deform.swept(x, z))
     }
 
@@ -416,7 +434,12 @@ mod tests {
             let s = w.surface_grid();
             let ii = ((a.x + HALF_EXTENT) / CELL).round() as usize;
             let jj = ((a.z + HALF_EXTENT) / CELL).round() as usize;
-            assert_eq!(s[jj * N + ii], SURF_GRAVEL);
+            // the road centre is gravel, except on the tarmac stretches
+            let a_here = asphalt_at(i as f32 / n as f32);
+            if (a_here - 0.5).abs() > 0.15 {
+                let want = if a_here > 0.5 { SURF_ASPHALT } else { SURF_GRAVEL };
+                assert_eq!(s[jj * N + ii], want, "surface at {:.3} of the lap", i as f32 / n as f32);
+            }
             assert!((w.height(a.x, a.z) - a.y).abs() < 0.6, "road height mismatch {} vs {}", w.height(a.x, a.z), a.y);
         }
         println!("max grade {:.1}%  min radius {:.0} m", max_grade * 100.0, min_radius);
@@ -424,5 +447,8 @@ mod tests {
         assert!(min_radius > 30.0);
         let (p, _) = w.spawn();
         assert!(Ground::grip(&w, p.x, p.z) > 0.6);
+        // tarmac grips more than gravel
+        let mid = w.centerline[(n as f32 * 0.27) as usize];
+        assert!(Ground::grip(&w, mid.x, mid.z) > Ground::grip(&w, p.x, p.z) + 0.15);
     }
 }

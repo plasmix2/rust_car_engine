@@ -2,6 +2,7 @@
 //!
 //! Self-contained, asset-free: procedural car (from `CarDef`), procedural test world, sky, fog,
 //! ACES tone mapping, contact shadow, skid marks and an SDF-font HUD.
+use crate::quality::{Preset, Quality, Scaler};
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Quat, Vec3};
 use std::sync::Arc;
@@ -17,7 +18,7 @@ mod geom;
 #[path = "render/car.rs"]
 pub mod car;
 #[path = "render/hud.rs"]
-mod hud;
+pub mod hud;
 #[path = "render/nature.rs"]
 mod nature;
 
@@ -32,14 +33,13 @@ pub struct Camera {
     pub fov_y_deg: f32,
 }
 
-const MSAA: u32 = 4;
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 /// Everything 3D renders to linear HDR; the post pass tone-maps it onto the window.
 const HDR: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
-const SHADOW_SIZE: u32 = 2048;
 /// Half-width in metres of the near and far sun-shadow maps.
 const SHADOW_R: [f32; 2] = [26.0, 150.0];
-const BLOOM_LEVELS: usize = 5;
+const MAX_BLOOM: usize = 5;
+const HUD_MSAA: u32 = 4;
 const MAX_DUST: usize = 700;
 
 #[repr(C)]
@@ -63,6 +63,8 @@ struct Globals {
     lamp_p: [f32; 4],
     lamp_d: [f32; 4],
     mot: [f32; 4],
+    /// shadow texel size, wide shadow filter, light shafts, speed blur
+    qual: [f32; 4],
 }
 
 #[repr(C)]
@@ -104,13 +106,15 @@ struct SpeciesGpu {
 /// Window-sized render targets; rebuilt on resize.
 struct Targets {
     depth: wgpu::TextureView,
-    msaa_hdr: wgpu::TextureView,
+    msaa_hdr: Option<wgpu::TextureView>,
     hdr: wgpu::TextureView,
-    msaa_out: wgpu::TextureView,
     bloom: Vec<wgpu::TextureView>,
     bg_hdr: wgpu::BindGroup,
     bg_bloom: Vec<wgpu::BindGroup>,
     bg_post: wgpu::BindGroup,
+    hud_msaa: wgpu::TextureView,
+    hud_tex: wgpu::TextureView,
+    bg_hud: wgpu::BindGroup,
 }
 
 struct GpuMesh {
@@ -154,30 +158,30 @@ pub struct Renderer {
     lin_clamp: wgpu::Sampler,
 
     globals_buf: wgpu::Buffer,
-    bind_group: wgpu::BindGroup,
+    bind_groups: [wgpu::BindGroup; 2],
     hud_bind: wgpu::BindGroup,
-    p_sky: wgpu::RenderPipeline,
-    p_terrain: wgpu::RenderPipeline,
-    p_terrain_far: wgpu::RenderPipeline,
-    p_plant: wgpu::RenderPipeline,
-    p_dust: wgpu::RenderPipeline,
-    p_patch: wgpu::RenderPipeline,
-    p_rain: wgpu::RenderPipeline,
-    p_glass: wgpu::RenderPipeline,
+    atlas_tex: wgpu::Texture,
+    p_comp: wgpu::RenderPipeline,
     glass: GpuMesh,
     interior: GpuMesh,
     lightpod: GpuMesh,
     steering: GpuMesh,
     car_def: CarDef,
-    p_ghost: wgpu::RenderPipeline,
     p_sh_mesh: wgpu::RenderPipeline,
     p_sh_plant: wgpu::RenderPipeline,
     p_first: wgpu::RenderPipeline,
     p_down: wgpu::RenderPipeline,
     p_up: wgpu::RenderPipeline,
     p_post: wgpu::RenderPipeline,
-    p_mesh: wgpu::RenderPipeline,
     p_hud: wgpu::RenderPipeline,
+    scene_layout: wgpu::PipelineLayout,
+    scene_module: wgpu::ShaderModule,
+    pipes: Vec<ScenePipes>,
+    preset: Preset,
+    quality: Quality,
+    scaler: Scaler,
+    scale: f32,
+    shadow_px_idx: usize,
 
     body: GpuMesh,
     wheel: GpuMesh,
@@ -195,7 +199,7 @@ pub struct Renderer {
     patch: GpuMesh,
     front_z: f32,
     sun: Vec3,
-    shadow_views: [wgpu::TextureView; 2],
+    shadow_views: [[wgpu::TextureView; 2]; 2],
     light_bufs: [wgpu::Buffer; 2],
     light_bgs: [wgpu::BindGroup; 2],
     dust_vb: wgpu::Buffer,
@@ -224,6 +228,68 @@ pub struct Renderer {
     last_frame: Instant,
     fps: f32,
     last_dt: f32,
+}
+
+
+struct ScenePipes {
+    samples: u32,
+    sky: wgpu::RenderPipeline,
+    terrain: wgpu::RenderPipeline,
+    terrain_far: wgpu::RenderPipeline,
+    plant: wgpu::RenderPipeline,
+    dust: wgpu::RenderPipeline,
+    patch: wgpu::RenderPipeline,
+    rain: wgpu::RenderPipeline,
+    glass: wgpu::RenderPipeline,
+    ghost: wgpu::RenderPipeline,
+    mesh: wgpu::RenderPipeline,
+}
+
+/// The 3D scene pipelines for one MSAA sample count (built on demand, since changing quality can change it).
+fn build_scene_pipes(device: &wgpu::Device, layout: &wgpu::PipelineLayout, scene: &wgpu::ShaderModule, samples: u32) -> ScenePipes {
+    let mk = |label: &str, vs: &str, fs: &str, bufs: &[wgpu::VertexBufferLayout], cmp: wgpu::CompareFunction, depth_write: bool, blend: bool, cull: bool| {
+        device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some(label),
+            layout: Some(layout),
+            vertex: wgpu::VertexState { module: scene, entry_point: Some(vs), compilation_options: Default::default(), buffers: bufs },
+            fragment: Some(wgpu::FragmentState {
+                module: scene,
+                entry_point: Some(fs),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState { format: HDR, blend: if blend { Some(wgpu::BlendState::ALPHA_BLENDING) } else { None }, write_mask: wgpu::ColorWrites::ALL })],
+            }),
+            primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleList, cull_mode: if cull { Some(wgpu::Face::Back) } else { None }, ..Default::default() },
+            depth_stencil: Some(wgpu::DepthStencilState { format: DEPTH_FORMAT, depth_write_enabled: depth_write, depth_compare: cmp, stencil: Default::default(), bias: Default::default() }),
+            multisample: wgpu::MultisampleState { count: samples, mask: !0, alpha_to_coverage_enabled: false },
+            multiview: None,
+            cache: None,
+        })
+    };
+    use wgpu::CompareFunction::GreaterEqual;
+    let mesh_bufs = [
+        wgpu::VertexBufferLayout { array_stride: std::mem::size_of::<Vertex>() as u64, step_mode: wgpu::VertexStepMode::Vertex, attributes: &MESH_ATTRS },
+        wgpu::VertexBufferLayout { array_stride: std::mem::size_of::<Instance>() as u64, step_mode: wgpu::VertexStepMode::Instance, attributes: &INST_ATTRS },
+    ];
+    let terrain_bufs = [wgpu::VertexBufferLayout { array_stride: std::mem::size_of::<nature::TerrainVert>() as u64, step_mode: wgpu::VertexStepMode::Vertex, attributes: &TERRAIN_ATTRS }];
+    let plant_bufs = [
+        wgpu::VertexBufferLayout { array_stride: std::mem::size_of::<Vertex>() as u64, step_mode: wgpu::VertexStepMode::Vertex, attributes: &MESH_ATTRS },
+        wgpu::VertexBufferLayout { array_stride: std::mem::size_of::<nature::PlantInst>() as u64, step_mode: wgpu::VertexStepMode::Instance, attributes: &PLANT_ATTRS },
+    ];
+    let dust_bufs = [wgpu::VertexBufferLayout { array_stride: std::mem::size_of::<DustVert>() as u64, step_mode: wgpu::VertexStepMode::Vertex, attributes: &DUST_ATTRS }];
+    let patch_bufs = [wgpu::VertexBufferLayout { array_stride: 12, step_mode: wgpu::VertexStepMode::Vertex, attributes: &wgpu::vertex_attr_array![0 => Float32x3] }];
+    ScenePipes {
+        samples,
+        sky: mk("sky", "vs_sky", "fs_sky", &[], GreaterEqual, false, false, false),
+        terrain: mk("terrain", "vs_terrain", "fs_terrain", &terrain_bufs, GreaterEqual, true, false, false),
+        terrain_far: mk("terrain far", "vs_terrain", "fs_patch", &terrain_bufs, GreaterEqual, true, false, false),
+        plant: mk("plant", "vs_plant", "fs_plant", &plant_bufs, GreaterEqual, true, false, false),
+        dust: mk("dust", "vs_dust", "fs_dust", &dust_bufs, GreaterEqual, false, true, false),
+        patch: mk("patch", "vs_patch", "fs_patch", &patch_bufs, GreaterEqual, true, false, false),
+        rain: mk("rain", "vs_rain", "fs_rain", &[], GreaterEqual, false, true, false),
+        glass: mk("glass", "vs_mesh", "fs_mesh", &mesh_bufs, GreaterEqual, true, true, true),
+        ghost: mk("ghost", "vs_mesh", "fs_ghost", &mesh_bufs, GreaterEqual, false, true, true),
+        mesh: mk("mesh", "vs_mesh", "fs_mesh", &mesh_bufs, GreaterEqual, true, false, true),
+    }
 }
 
 /// Right-handed, reverse-Z (near -> 1, infinity -> 0), wgpu clip space.
@@ -317,11 +383,6 @@ impl Renderer {
         let globals_buf = device.create_buffer(&wgpu::BufferDescriptor { label: Some("globals"), size: std::mem::size_of::<Globals>() as u64, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
         let tods = nature::tods();
         let sun = tods[0].sun;
-        // all times of day are worked out up front so switching is instant
-        let skies: Vec<nature::Sky> = std::thread::scope(|sc| {
-            let jobs: Vec<_> = tods.iter().map(|t| sc.spawn(move || nature::build_sky(t))).collect();
-            jobs.into_iter().map(|j| j.join().unwrap()).collect()
-        });
         let vf = wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT;
         let fr = wgpu::ShaderStages::FRAGMENT;
         let uni = wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None };
@@ -361,35 +422,47 @@ impl Renderer {
         let rut_view = rut_tex.create_view(&Default::default());
         let gn = crate::world::N as u32;
         let base_view = tex("base height", gn, gn, wgpu::TextureFormat::R32Float, bytemuck::cast_slice(world.height_grid()));
-        let ground_view = tex("ground map", gn, gn, wgpu::TextureFormat::Rg8Unorm, &nature::build_ground_map(world, sun));
-        let shadow_tex = device.create_texture(&wgpu::TextureDescriptor { label: Some("sun shadow"), size: wgpu::Extent3d { width: SHADOW_SIZE, height: SHADOW_SIZE, depth_or_array_layers: 2 }, mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format: DEPTH_FORMAT, usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING, view_formats: &[] });
-        let shadow_all = shadow_tex.create_view(&wgpu::TextureViewDescriptor { dimension: Some(wgpu::TextureViewDimension::D2Array), ..Default::default() });
-        let shadow_views = [0u32, 1].map(|i| shadow_tex.create_view(&wgpu::TextureViewDescriptor { dimension: Some(wgpu::TextureViewDimension::D2), base_array_layer: i, array_layer_count: Some(1), ..Default::default() }));
+        let ground_view = tex("ground map", gn, gn, wgpu::TextureFormat::Rgba8Unorm, &nature::build_ground_map(world, sun));
+        let mk_shadow_tex = |px: u32| {
+            let t = device.create_texture(&wgpu::TextureDescriptor { label: Some("sun shadow"), size: wgpu::Extent3d { width: px, height: px, depth_or_array_layers: 2 }, mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format: DEPTH_FORMAT, usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING, view_formats: &[] });
+            let all = t.create_view(&wgpu::TextureViewDescriptor { dimension: Some(wgpu::TextureViewDimension::D2Array), ..Default::default() });
+            let views = [0u32, 1].map(|i| t.create_view(&wgpu::TextureViewDescriptor { dimension: Some(wgpu::TextureViewDimension::D2), base_array_layer: i, array_layer_count: Some(1), ..Default::default() }));
+            (all, views)
+        };
+        // both sizes exist up front so quality can change without rebuilding anything big
+        let (shadow_all, shadow_v0) = mk_shadow_tex(1024);
+        let (shadow_all2, shadow_v1) = mk_shadow_tex(2048);
+        let shadow_views = [shadow_v0, shadow_v1];
         let linear = wgpu::FilterMode::Linear;
         let sky_samp = device.create_sampler(&wgpu::SamplerDescriptor { mag_filter: linear, min_filter: linear, address_mode_u: wgpu::AddressMode::Repeat, address_mode_v: wgpu::AddressMode::Repeat, ..Default::default() });
         let cmp_samp = device.create_sampler(&wgpu::SamplerDescriptor { mag_filter: linear, min_filter: linear, compare: Some(wgpu::CompareFunction::LessEqual), ..Default::default() });
         let lin_clamp = device.create_sampler(&wgpu::SamplerDescriptor { mag_filter: linear, min_filter: linear, ..Default::default() });
         use wgpu::BindingResource as Res;
-        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        let make_bg = |shadow_all: &wgpu::TextureView| device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("globals bg"),
             layout: &bgl,
             entries: &[
                 wgpu::BindGroupEntry { binding: 0, resource: globals_buf.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 1, resource: Res::TextureView(&sky_view) },
                 wgpu::BindGroupEntry { binding: 2, resource: Res::Sampler(&sky_samp) },
-                wgpu::BindGroupEntry { binding: 3, resource: Res::TextureView(&shadow_all) },
+                wgpu::BindGroupEntry { binding: 3, resource: Res::TextureView(shadow_all) },
                 wgpu::BindGroupEntry { binding: 4, resource: Res::Sampler(&cmp_samp) },
                 wgpu::BindGroupEntry { binding: 5, resource: Res::TextureView(&ground_view) },
                 wgpu::BindGroupEntry { binding: 6, resource: Res::TextureView(&base_view) },
                 wgpu::BindGroupEntry { binding: 7, resource: Res::TextureView(&rut_view) },
             ],
         });
+        let bind_groups = [make_bg(&shadow_all), make_bg(&shadow_all2)];
         let light_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("light bgl"), entries: &[ent(0, wgpu::ShaderStages::VERTEX, uni)] });
         let light_bufs = [0, 1].map(|_| device.create_buffer(&wgpu::BufferDescriptor { label: Some("light"), size: std::mem::size_of::<LightU>() as u64, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false }));
         let light_bgs = [0, 1].map(|i: usize| device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("light bg"), layout: &light_bgl, entries: &[wgpu::BindGroupEntry { binding: 0, resource: light_bufs[i].as_entire_binding() }] }));
         let bloom_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("bloom bgl"), entries: &[ent(0, fr, tex2d), ent(1, fr, filt)] });
         let post_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("post bgl"), entries: &[ent(0, fr, tex2d), ent(1, fr, tex2d), ent(2, fr, filt)] });
-        let targets = Self::make_targets(&device, &config, &bloom_bgl, &post_bgl, &lin_clamp);
+        let preset = Preset::Balanced;
+        let quality = preset.settings();
+        let scaler = Scaler::new(&quality);
+        let scale = scaler.scale(&quality);
+        let targets = Self::make_targets(&device, &config, &bloom_bgl, &post_bgl, &lin_clamp, scale, &quality);
 
         let hud_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("hud bgl"),
@@ -404,13 +477,13 @@ impl Renderer {
         let atlas_tex = device.create_texture_with_data(
             &queue,
             &wgpu::TextureDescriptor {
-                label: Some("sdf atlas"),
+                label: Some("glyph atlas"),
                 size: wgpu::Extent3d { width: hud::ATLAS_W, height: hud::ATLAS_H, depth_or_array_layers: 1 },
                 mip_level_count: 1,
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
                 format: wgpu::TextureFormat::R8Unorm,
-                usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
                 view_formats: &[],
             },
             wgpu::util::TextureDataOrder::LayerMajor,
@@ -423,56 +496,102 @@ impl Renderer {
             entries: &[wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&atlas_tex.create_view(&Default::default())) }, wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&sampler) }],
         });
 
-        // ---- shaders / pipelines
+        // ---- just enough to draw the loading screen, so the slow steps below can show progress
         let common = include_str!("render/common.wgsl");
-        let scene_src = format!("{}\n{}", common, format!("{}\n{}\n{}\n{}", include_str!("render/scene.wgsl"), include_str!("render/car.wgsl"), include_str!("render/sway.wgsl"), include_str!("render/nature.wgsl")));
         let hud_src = format!("{}\n{}", common, include_str!("render/hud.wgsl"));
-        let scene = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("scene"), source: wgpu::ShaderSource::Wgsl(scene_src.into()) });
         let hud_sm = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("hud"), source: wgpu::ShaderSource::Wgsl(hud_src.into()) });
-        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("layout"), bind_group_layouts: &[&bgl], push_constant_ranges: &[] });
         let hud_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("hud layout"), bind_group_layouts: &[&bgl, &hud_bgl], push_constant_ranges: &[] });
-
-        let mk = |label: &str, layout: &wgpu::PipelineLayout, sm: &wgpu::ShaderModule, vs: &str, fs: &str, bufs: &[wgpu::VertexBufferLayout], cmp: wgpu::CompareFunction, depth_write: bool, blend: bool, cull: bool| {
+        let hud_bufs = [wgpu::VertexBufferLayout { array_stride: std::mem::size_of::<hud::HudVert>() as u64, step_mode: wgpu::VertexStepMode::Vertex, attributes: &HUD_ATTRS }];
+        let bloom_sm = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("bloom"), source: wgpu::ShaderSource::Wgsl(include_str!("render/bloom.wgsl").into()) });
+        let bloom_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("bloom layout"), bind_group_layouts: &[&bloom_bgl], push_constant_ranges: &[] });
+        let mk2 = |label: &str, layout: &wgpu::PipelineLayout, sm: &wgpu::ShaderModule, vs: &str, fs: &str, bufs: &[wgpu::VertexBufferLayout], fmt: wgpu::TextureFormat, samples: u32, blend: Option<wgpu::BlendState>| {
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some(label),
                 layout: Some(layout),
                 vertex: wgpu::VertexState { module: sm, entry_point: Some(vs), compilation_options: Default::default(), buffers: bufs },
-                fragment: Some(wgpu::FragmentState {
-                    module: sm,
-                    entry_point: Some(fs),
-                    compilation_options: Default::default(),
-                    targets: &[Some(wgpu::ColorTargetState { format: HDR, blend: if blend { Some(wgpu::BlendState::ALPHA_BLENDING) } else { None }, write_mask: wgpu::ColorWrites::ALL })],
-                }),
-                primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleList, cull_mode: if cull { Some(wgpu::Face::Back) } else { None }, ..Default::default() },
-                depth_stencil: Some(wgpu::DepthStencilState { format: DEPTH_FORMAT, depth_write_enabled: depth_write, depth_compare: cmp, stencil: Default::default(), bias: Default::default() }),
-                multisample: wgpu::MultisampleState { count: MSAA, mask: !0, alpha_to_coverage_enabled: false },
+                fragment: Some(wgpu::FragmentState { module: sm, entry_point: Some(fs), compilation_options: Default::default(), targets: &[Some(wgpu::ColorTargetState { format: fmt, blend, write_mask: wgpu::ColorWrites::ALL })] }),
+                primitive: Default::default(),
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState { count: samples, ..Default::default() },
                 multiview: None,
                 cache: None,
             })
         };
-        use wgpu::CompareFunction::GreaterEqual;
+        let premul = wgpu::BlendComponent { src_factor: wgpu::BlendFactor::One, dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha, operation: wgpu::BlendOperation::Add };
+        let p_hud = mk2("hud", &hud_layout, &hud_sm, "vs_hud", "fs_hud", &hud_bufs, format, HUD_MSAA, Some(wgpu::BlendState { color: premul, alpha: premul }));
+        let p_comp = mk2("hud composite", &bloom_layout, &bloom_sm, "vs", "fs_copy", &[], format, 1, Some(wgpu::BlendState { color: premul, alpha: premul }));
+        let hud_cap = 160_000;
+        let hud_vb = device.create_buffer(&wgpu::BufferDescriptor { label: Some("hud vb"), size: (hud_cap * std::mem::size_of::<hud::HudVert>()) as u64, usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+        let srgb = format.is_srgb();
+        let mut lb = hud::HudBuilder::new(&atlas);
+        let load_start = Instant::now();
+        let mut loading = |step: &str, frac: f32| {
+            let (w, h) = (config.width as f32, config.height as f32);
+            lb.clear();
+            hud::draw_loading(&mut lb, w, h, step, frac, load_start.elapsed().as_secs_f32());
+            for u in lb.take_uploads() {
+                queue.write_texture(
+                    wgpu::TexelCopyTextureInfo { texture: &atlas_tex, mip_level: 0, origin: wgpu::Origin3d { x: u.x, y: u.y, z: 0 }, aspect: wgpu::TextureAspect::All },
+                    &u.data,
+                    wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(u.w), rows_per_image: None },
+                    wgpu::Extent3d { width: u.w, height: u.h, depth_or_array_layers: 1 },
+                );
+            }
+            let g = Globals { screen: [w, h, if srgb { 1.0 } else { 0.0 }, 0.0], ..Zeroable::zeroed() };
+            queue.write_buffer(&globals_buf, 0, bytemuck::bytes_of(&g));
+            let nv = lb.verts.len().min(hud_cap);
+            queue.write_buffer(&hud_vb, 0, bytemuck::cast_slice(&lb.verts[..nv]));
+            let Ok(frame) = surface.get_current_texture() else { return };
+            let view = frame.texture.create_view(&Default::default());
+            let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("loading") });
+            {
+                let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("loading hud"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment { view: &targets.hud_msaa, resolve_target: Some(&targets.hud_tex), ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Discard } })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                });
+                pass.set_pipeline(&p_hud);
+                pass.set_bind_group(0, &bind_groups[0], &[]);
+                pass.set_bind_group(1, &hud_bind, &[]);
+                pass.set_vertex_buffer(0, hud_vb.slice(..(nv * std::mem::size_of::<hud::HudVert>()) as u64));
+                pass.draw(0..nv as u32, 0..1);
+            }
+            {
+                let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("loading"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment { view: &view, resolve_target: None, ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color { r: 0.006, g: 0.006, b: 0.010, a: 1.0 }), store: wgpu::StoreOp::Store } })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                });
+                pass.set_pipeline(&p_comp);
+                pass.set_bind_group(0, &targets.bg_hud, &[]);
+                pass.draw(0..3, 0..1);
+            }
+            queue.submit([enc.finish()]);
+            frame.present();
+        };
+        loading("STARTING UP", 0.03);
+
+
+        // ---- shaders / pipelines
+        loading("COMPILING SHADERS", 0.10);
+        let scene_src = format!("{}\n{}", common, format!("{}\n{}\n{}\n{}", include_str!("render/scene.wgsl"), include_str!("render/car.wgsl"), include_str!("render/sway.wgsl"), include_str!("render/nature.wgsl")));
+        let scene = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("scene"), source: wgpu::ShaderSource::Wgsl(scene_src.into()) });
+        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("layout"), bind_group_layouts: &[&bgl], push_constant_ranges: &[] });
+
         let mesh_bufs = [
             wgpu::VertexBufferLayout { array_stride: std::mem::size_of::<Vertex>() as u64, step_mode: wgpu::VertexStepMode::Vertex, attributes: &MESH_ATTRS },
             wgpu::VertexBufferLayout { array_stride: std::mem::size_of::<Instance>() as u64, step_mode: wgpu::VertexStepMode::Instance, attributes: &INST_ATTRS },
         ];
-        let hud_bufs = [wgpu::VertexBufferLayout { array_stride: std::mem::size_of::<hud::HudVert>() as u64, step_mode: wgpu::VertexStepMode::Vertex, attributes: &HUD_ATTRS }];
-        let terrain_bufs = [wgpu::VertexBufferLayout { array_stride: std::mem::size_of::<nature::TerrainVert>() as u64, step_mode: wgpu::VertexStepMode::Vertex, attributes: &TERRAIN_ATTRS }];
         let plant_bufs = [
             wgpu::VertexBufferLayout { array_stride: std::mem::size_of::<Vertex>() as u64, step_mode: wgpu::VertexStepMode::Vertex, attributes: &MESH_ATTRS },
             wgpu::VertexBufferLayout { array_stride: std::mem::size_of::<nature::PlantInst>() as u64, step_mode: wgpu::VertexStepMode::Instance, attributes: &PLANT_ATTRS },
         ];
-        let dust_bufs = [wgpu::VertexBufferLayout { array_stride: std::mem::size_of::<DustVert>() as u64, step_mode: wgpu::VertexStepMode::Vertex, attributes: &DUST_ATTRS }];
-        let p_sky = mk("sky", &layout, &scene, "vs_sky", "fs_sky", &[], GreaterEqual, false, false, false);
-        let p_terrain = mk("terrain", &layout, &scene, "vs_terrain", "fs_terrain", &terrain_bufs, GreaterEqual, true, false, false);
-        let p_terrain_far = mk("terrain", &layout, &scene, "vs_terrain", "fs_patch", &terrain_bufs, GreaterEqual, true, false, false);
-        let p_plant = mk("plant", &layout, &scene, "vs_plant", "fs_plant", &plant_bufs, GreaterEqual, true, false, false);
-        let p_dust = mk("dust", &layout, &scene, "vs_dust", "fs_dust", &dust_bufs, GreaterEqual, false, true, false);
-        let patch_bufs = [wgpu::VertexBufferLayout { array_stride: 12, step_mode: wgpu::VertexStepMode::Vertex, attributes: &wgpu::vertex_attr_array![0 => Float32x3] }];
-        let p_patch = mk("patch", &layout, &scene, "vs_patch", "fs_patch", &patch_bufs, GreaterEqual, true, false, false);
-        let p_rain = mk("rain", &layout, &scene, "vs_rain", "fs_rain", &[], GreaterEqual, false, true, false);
-        let p_glass = mk("glass", &layout, &scene, "vs_mesh", "fs_mesh", &mesh_bufs, GreaterEqual, true, true, true);
-        let p_ghost = mk("ghost", &layout, &scene, "vs_mesh", "fs_ghost", &mesh_bufs, GreaterEqual, false, true, true);
-        let p_mesh = mk("mesh", &layout, &scene, "vs_mesh", "fs_mesh", &mesh_bufs, GreaterEqual, true, false, true);
+        let pipes0 = build_scene_pipes(&device, &layout, &scene, quality.msaa);
+        loading("COMPILING SHADERS", 0.32);
 
         // sun shadow maps: depth only
         let sh_src = format!("{}\n{}", include_str!("render/sway.wgsl"), include_str!("render/shadow.wgsl"));
@@ -495,31 +614,22 @@ impl Renderer {
         let p_sh_plant = mk_shadow("vs_plant", &plant_bufs);
 
         // full-screen passes and the HUD (no depth)
-        let bloom_sm = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("bloom"), source: wgpu::ShaderSource::Wgsl(include_str!("render/bloom.wgsl").into()) });
         let post_sm = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("post"), source: wgpu::ShaderSource::Wgsl(format!("{}\n{}", common, include_str!("render/post.wgsl")).into()) });
-        let bloom_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("bloom layout"), bind_group_layouts: &[&bloom_bgl], push_constant_ranges: &[] });
         let post_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("post layout"), bind_group_layouts: &[&bgl, &post_bgl], push_constant_ranges: &[] });
-        let mk2 = |label: &str, layout: &wgpu::PipelineLayout, sm: &wgpu::ShaderModule, vs: &str, fs: &str, bufs: &[wgpu::VertexBufferLayout], fmt: wgpu::TextureFormat, samples: u32, blend: Option<wgpu::BlendState>| {
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some(label),
-                layout: Some(layout),
-                vertex: wgpu::VertexState { module: sm, entry_point: Some(vs), compilation_options: Default::default(), buffers: bufs },
-                fragment: Some(wgpu::FragmentState { module: sm, entry_point: Some(fs), compilation_options: Default::default(), targets: &[Some(wgpu::ColorTargetState { format: fmt, blend, write_mask: wgpu::ColorWrites::ALL })] }),
-                primitive: Default::default(),
-                depth_stencil: None,
-                multisample: wgpu::MultisampleState { count: samples, ..Default::default() },
-                multiview: None,
-                cache: None,
-            })
-        };
         let add_c = wgpu::BlendComponent { src_factor: wgpu::BlendFactor::One, dst_factor: wgpu::BlendFactor::One, operation: wgpu::BlendOperation::Add };
         let p_first = mk2("bloom first", &bloom_layout, &bloom_sm, "vs", "fs_first", &[], HDR, 1, None);
         let p_down = mk2("bloom down", &bloom_layout, &bloom_sm, "vs", "fs_down", &[], HDR, 1, None);
         let p_up = mk2("bloom up", &bloom_layout, &bloom_sm, "vs", "fs_up", &[], HDR, 1, Some(wgpu::BlendState { color: add_c, alpha: add_c }));
-        let p_post = mk2("post", &post_layout, &post_sm, "vs_post", "fs_post", &[], format, MSAA, None);
-        let p_hud = mk2("hud", &hud_layout, &hud_sm, "vs_hud", "fs_hud", &hud_bufs, format, MSAA, Some(wgpu::BlendState::ALPHA_BLENDING));
+        let p_post = mk2("post", &post_layout, &post_sm, "vs_post", "fs_post", &[], format, 1, None);
 
+        loading("PAINTING THE SKY", 0.40);
+        // all times of day are worked out up front so switching is instant
+        let skies: Vec<nature::Sky> = std::thread::scope(|sc| {
+            let jobs: Vec<_> = tods.iter().map(|t| sc.spawn(move || nature::build_sky(t))).collect();
+            jobs.into_iter().map(|j| j.join().unwrap()).collect()
+        });
         // ---- geometry
+        loading("BUILDING THE CAR", 0.52);
         let body = mesh_to_gpu(&device, &car::build_body(car), "body");
         let glass = mesh_to_gpu(&device, &car::build_glass(car), "glass");
         let interior = mesh_to_gpu(&device, &car::build_interior(car), "interior");
@@ -537,12 +647,14 @@ impl Renderer {
         let (posts_i, gates_i) = nature::stage_instances(world);
         let posts = inst_buf(&device, &posts_i, "posts");
         let gates = inst_buf(&device, &gates_i, "gate inst");
+        loading("SHAPING THE TERRAIN", 0.60);
         let ter = nature::build_terrain(world);
         let terrain = GpuMesh {
             vb: device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("terrain vb"), contents: bytemuck::cast_slice(&ter.verts), usage: wgpu::BufferUsages::VERTEX }),
             ib: device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("terrain ib"), contents: bytemuck::cast_slice(&ter.idx), usage: wgpu::BufferUsages::INDEX }),
             n: ter.idx.len() as u32,
         };
+        loading("PLANTING THE FOREST", 0.72);
         let plants: Vec<SpeciesGpu> = nature::build_plants(world)
             .into_iter()
             .map(|sp| SpeciesGpu {
@@ -558,9 +670,9 @@ impl Renderer {
         let dust_vb = device.create_buffer(&wgpu::BufferDescriptor { label: Some("dust"), size: (MAX_DUST * 6 * std::mem::size_of::<DustVert>()) as u64, usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
         let car_inst = device.create_buffer(&wgpu::BufferDescriptor { label: Some("car instances"), size: (16 * std::mem::size_of::<Instance>()) as u64, usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
 
+        loading("ALMOST READY", 0.96);
+        drop(loading);
         let hud_obj = hud::Hud::new(&atlas, hud::HudCar { name: car.name.clone(), redline: car.engine.redline_rpm, limiter: car.engine.limiter_rpm, nominal_load: car.tires.nominal_load });
-        let hud_cap = 160_000;
-        let hud_vb = device.create_buffer(&wgpu::BufferDescriptor { label: Some("hud vb"), size: (hud_cap * std::mem::size_of::<hud::HudVert>()) as u64, usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
 
         let (pv, pi) = nature::build_patch();
         let patch = GpuMesh {
@@ -574,7 +686,7 @@ impl Renderer {
             surface,
             device,
             queue,
-            srgb: format.is_srgb(),
+            srgb,
             minimized: size.width == 0 || size.height == 0,
             config,
             targets,
@@ -582,30 +694,30 @@ impl Renderer {
             post_bgl,
             lin_clamp,
             globals_buf,
-            bind_group,
+            bind_groups,
             hud_bind,
-            p_sky,
-            p_terrain,
-            p_terrain_far,
-            p_plant,
-            p_dust,
-            p_patch,
-            p_rain,
-            p_glass,
+            atlas_tex,
+            p_comp,
             glass,
             interior,
             lightpod,
             steering,
             car_def: car.clone(),
-            p_ghost,
             p_sh_mesh,
             p_sh_plant,
             p_first,
             p_down,
             p_up,
             p_post,
-            p_mesh,
             p_hud,
+            scene_layout: layout,
+            scene_module: scene,
+            pipes: vec![pipes0],
+            preset,
+            quality,
+            scaler,
+            scale,
+            shadow_px_idx: 0,
             body,
             wheel,
             post,
@@ -653,17 +765,19 @@ impl Renderer {
         this
     }
 
-    fn make_targets(device: &wgpu::Device, config: &wgpu::SurfaceConfiguration, bloom_bgl: &wgpu::BindGroupLayout, post_bgl: &wgpu::BindGroupLayout, samp: &wgpu::Sampler) -> Targets {
+    fn make_targets(device: &wgpu::Device, config: &wgpu::SurfaceConfiguration, bloom_bgl: &wgpu::BindGroupLayout, post_bgl: &wgpu::BindGroupLayout, samp: &wgpu::Sampler, scale: f32, q: &Quality) -> Targets {
         let rt = wgpu::TextureUsages::RENDER_ATTACHMENT;
         let mk = |label: &str, w: u32, h: u32, samples: u32, format: wgpu::TextureFormat, usage: wgpu::TextureUsages| {
             device
                 .create_texture(&wgpu::TextureDescriptor { label: Some(label), size: wgpu::Extent3d { width: w.max(1), height: h.max(1), depth_or_array_layers: 1 }, mip_level_count: 1, sample_count: samples, dimension: wgpu::TextureDimension::D2, format, usage, view_formats: &[] })
                 .create_view(&Default::default())
         };
-        let (w, h) = (config.width, config.height);
+        // the 3D scene may render below window resolution; the post pass scales it up and the HUD stays sharp
+        let w = ((config.width as f32 * scale).round() as u32).max(64);
+        let h = ((config.height as f32 * scale).round() as u32).max(64);
         let sampled = rt | wgpu::TextureUsages::TEXTURE_BINDING;
         let hdr = mk("hdr", w, h, 1, HDR, sampled);
-        let bloom: Vec<_> = (1..=BLOOM_LEVELS).map(|k| mk("bloom", w >> k, h >> k, 1, HDR, sampled)).collect();
+        let bloom: Vec<_> = (1..=q.bloom_levels.clamp(1, MAX_BLOOM)).map(|k| mk("bloom", w >> k, h >> k, 1, HDR, sampled)).collect();
         let bg1 = |v: &wgpu::TextureView| {
             device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("bloom bg"), layout: bloom_bgl, entries: &[wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(v) }, wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(samp) }] })
         };
@@ -676,10 +790,16 @@ impl Renderer {
                 wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(samp) },
             ],
         });
+        // the HUD layer is always window-sized
+        let hud_msaa = mk("hud msaa", config.width, config.height, HUD_MSAA, config.format, rt);
+        let hud_tex = mk("hud layer", config.width, config.height, 1, config.format, sampled);
+        let bg_hud = bg1(&hud_tex);
         Targets {
-            depth: mk("depth", w, h, MSAA, DEPTH_FORMAT, rt),
-            msaa_hdr: mk("msaa hdr", w, h, MSAA, HDR, rt),
-            msaa_out: mk("msaa out", w, h, MSAA, config.format, rt),
+            hud_msaa,
+            hud_tex,
+            bg_hud,
+            depth: mk("depth", w, h, q.msaa, DEPTH_FORMAT, rt),
+            msaa_hdr: if q.msaa > 1 { Some(mk("msaa hdr", w, h, q.msaa, HDR, rt)) } else { None },
             bg_hdr: bg1(&hdr),
             bg_bloom: bloom.iter().map(|v| bg1(v)).collect(),
             bg_post,
@@ -701,7 +821,30 @@ impl Renderer {
         self.config.width = w;
         self.config.height = h;
         self.surface.configure(&self.device, &self.config);
-        self.targets = Self::make_targets(&self.device, &self.config, &self.bloom_bgl, &self.post_bgl, &self.lin_clamp);
+        self.rebuild_targets();
+    }
+
+    fn rebuild_targets(&mut self) {
+        self.targets = Self::make_targets(&self.device, &self.config, &self.bloom_bgl, &self.post_bgl, &self.lin_clamp, self.scale, &self.quality);
+        if !self.pipes.iter().any(|p| p.samples == self.quality.msaa) {
+            self.pipes.push(build_scene_pipes(&self.device, &self.scene_layout, &self.scene_module, self.quality.msaa));
+        }
+        self.shadow_px_idx = if self.quality.shadow_px > 1024 { 1 } else { 0 };
+    }
+
+    pub fn preset(&self) -> Preset {
+        self.preset
+    }
+    pub fn set_preset(&mut self, p: Preset) {
+        self.preset = p;
+        self.quality = p.settings();
+        self.scaler.reset(&self.quality);
+        self.scale = self.scaler.scale(&self.quality);
+        self.rebuild_targets();
+    }
+    /// Current 3D resolution as a percentage of the window.
+    pub fn render_percent(&self) -> u32 {
+        (self.scale * 100.0).round() as u32
     }
 
     /// Switch time of day; returns its name.
@@ -719,6 +862,9 @@ impl Renderer {
     }
     pub fn night(&self) -> f32 {
         nature::tods()[self.tod].night
+    }
+    pub fn hud_mut(&mut self) -> &mut hud::Hud {
+        &mut self.hud
     }
     pub fn stage_hud(&mut self) -> &mut hud::StageHud {
         &mut self.hud.stage
@@ -817,6 +963,10 @@ impl Renderer {
         self.last_dt = dt.clamp(1e-4, 0.1);
         if dt > 0.0 && dt < 1.0 {
             self.fps += (1.0 / dt - self.fps) * (1.0 - (-dt / 0.4).exp());
+            if self.scaler.update(dt, &self.quality) {
+                self.scale = self.scaler.scale(&self.quality);
+                self.rebuild_targets();
+            }
         }
         self.update_dust(s);
     }
@@ -912,7 +1062,7 @@ impl Renderer {
                 let spinning = w.slip_ratio.abs() > 0.2;
                 let speed = s.vel.length();
                 let power = ((speed - 3.0) / 22.0).clamp(0.0, 1.0) * 0.45 + slip * 0.5 * if spinning { 1.0 } else { (speed / 8.0).min(1.0) };
-                if !w.on_ground || self.dust.len() >= MAX_DUST || self.rnd() > power {
+                if !w.on_ground || w.surface == crate::world::SURF_ASPHALT || self.dust.len() >= MAX_DUST || self.rnd() > power {
                     continue;
                 }
                 let j = Vec3::new(self.rnd() - 0.5, self.rnd(), self.rnd() - 0.5);
@@ -959,7 +1109,7 @@ impl Renderer {
         let d = self.sun;
         let x = Vec3::Y.cross(d).normalize();
         let y = d.cross(x);
-        let texel = 2.0 * r / SHADOW_SIZE as f32;
+        let texel = 2.0 * r / self.quality.shadow_px as f32;
         let snap = |v: f32| (v / texel).round() * texel;
         let (cx, cy, cz) = (snap(x.dot(c)), snap(y.dot(c)), d.dot(c));
         let k = 1.0 / r;
@@ -1008,7 +1158,7 @@ impl Renderer {
             shadow_a: [centre.x, centre.z, f2.x, f2.y],
             shadow_b: [0.0, 0.0, ground_y, 0.8 * height_fade],
             shadow_c: [hw0, hl0, self.tire_r, 0.0],
-            screen: [w, h, if self.srgb { 1.0 } else { 0.0 }, 0.0],
+            screen: [w, h, if self.srgb { 1.0 } else { 0.0 }, ((1.0 - self.scale) * 1.6).clamp(0.0, 0.8)],
             amb_up: (overcast(sky.amb_up) + Vec3::new(1.0, 1.1, 1.5) * fx.flash).extend(0.0).to_array(),
             amb_down: overcast(sky.amb_down).extend(0.0).to_array(),
             csm: csm.map(|m| m.to_cols_array_2d()),
@@ -1017,6 +1167,7 @@ impl Renderer {
             lamp_p: [lamp.x, lamp.y, lamp.z, if fx.lights { if self.night() > 0.5 { 5.0 } else { 0.9 } } else { 0.0 }],
             lamp_d: lamp_dir.extend(0.0).to_array(),
             mot: [fx.cam_vel.x, fx.cam_vel.y, fx.cam_vel.z, ((fx.cam_vel.length() - 18.0) / 30.0).clamp(0.0, 1.0)],
+            qual: [1.0 / self.quality.shadow_px as f32, self.quality.wide_pcf as u8 as f32, self.quality.shafts as u8 as f32, self.quality.speed_blur as u8 as f32],
         };
         self.queue.write_buffer(&self.globals_buf, 0, bytemuck::bytes_of(&globals));
 
@@ -1050,7 +1201,18 @@ impl Renderer {
 
         // HUD
         let now_dt = self.last_dt;
+        self.hud.quality.clear();
+        let (qn, pct) = (self.preset.name().to_uppercase(), self.render_percent());
+        let _ = std::fmt::Write::write_fmt(&mut self.hud.quality, format_args!("{qn}  {pct}%"));
         self.hud.build(s, now_dt, w, h, self.fps);
+        for u in self.hud.b.take_uploads() {
+            self.queue.write_texture(
+                wgpu::TexelCopyTextureInfo { texture: &self.atlas_tex, mip_level: 0, origin: wgpu::Origin3d { x: u.x, y: u.y, z: 0 }, aspect: wgpu::TextureAspect::All },
+                &u.data,
+                wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(u.w), rows_per_image: None },
+                wgpu::Extent3d { width: u.w, height: u.h, depth_or_array_layers: 1 },
+            );
+        }
         let nv = self.hud.b.verts.len().min(self.hud_cap);
         if nv > 0 {
             self.queue.write_buffer(&self.hud_vb, 0, bytemuck::cast_slice(&self.hud.b.verts[..nv]));
@@ -1072,15 +1234,19 @@ impl Renderer {
             pass.draw_indexed(0..m.n, 0, range);
         };
 
+        let view = self.quality.view;
         // ---- sun shadows
         for k in 0..2 {
             let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("shadow"),
                 color_attachments: &[],
-                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment { view: &self.shadow_views[k], depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.0), store: wgpu::StoreOp::Store }), stencil_ops: None }),
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment { view: &self.shadow_views[self.shadow_px_idx][k], depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.0), store: wgpu::StoreOp::Store }), stencil_ops: None }),
                 timestamp_writes: None,
                 occlusion_query_set: None,
             });
+            if k == 1 && !self.quality.far_shadow {
+                continue; // cleared only: the far cascade reads as fully lit
+            }
             pass.set_bind_group(0, &self.light_bgs[k], &[]);
             pass.set_pipeline(&self.p_sh_mesh);
             draw(&mut pass, &self.body, &self.car_inst, 0..1);
@@ -1092,7 +1258,7 @@ impl Renderer {
                 for (range, c, r) in &sp.chunks {
                     let q = csm[k].transform_point3(*c);
                     let m = 1.0 + (r + 8.0) / SHADOW_R[k];
-                    if c.distance(cam.eye) > sp.shadow_dist + r + SHADOW_R[1] * 0.5 || sp.shadow_dist == 0.0 || q.x.abs() > m || q.y.abs() > m {
+                    if c.distance(cam.eye) > sp.shadow_dist * view + r + SHADOW_R[1] * 0.5 || sp.shadow_dist == 0.0 || q.x.abs() > m || q.y.abs() > m {
                         continue;
                     }
                     let mesh = if k == 1 { sp.lo.as_ref().unwrap_or(&sp.hi) } else { &sp.hi };
@@ -1106,14 +1272,18 @@ impl Renderer {
             let fr = nature::Frustum::new(&vp);
             let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("main"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment { view: &self.targets.msaa_hdr, resolve_target: Some(&self.targets.hdr), ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Discard } })],
+                color_attachments: &[Some(match &self.targets.msaa_hdr {
+                    Some(m) => wgpu::RenderPassColorAttachment { view: m, resolve_target: Some(&self.targets.hdr), ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Discard } },
+                    None => wgpu::RenderPassColorAttachment { view: &self.targets.hdr, resolve_target: None, ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store } },
+                })],
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment { view: &self.targets.depth, depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(0.0), store: wgpu::StoreOp::Discard }), stencil_ops: None }),
                 timestamp_writes: None,
                 occlusion_query_set: None,
             });
-            pass.set_bind_group(0, &self.bind_group, &[]);
+            pass.set_bind_group(0, &self.bind_groups[self.shadow_px_idx], &[]);
+            let pp = self.pipes.iter().find(|p| p.samples == self.quality.msaa).expect("scene pipelines");
 
-            pass.set_pipeline(&self.p_mesh);
+            pass.set_pipeline(&pp.mesh);
             draw(&mut pass, &self.body, &self.car_inst, 0..1);
             draw(&mut pass, &self.interior, &self.car_inst, 0..1);
             draw(&mut pass, &self.steering, &self.car_inst, 5..6);
@@ -1127,27 +1297,27 @@ impl Renderer {
             draw(&mut pass, &self.stone, &self.stone_inst, 0..stones.len() as u32);
 
             // fine ground around the car, with real ruts
-            pass.set_pipeline(&self.p_patch);
+            pass.set_pipeline(&pp.patch);
             pass.set_vertex_buffer(0, self.patch.vb.slice(..));
             pass.set_index_buffer(self.patch.ib.slice(..), wgpu::IndexFormat::Uint32);
             pass.draw_indexed(0..self.patch.n, 0, 0..1);
 
-            pass.set_pipeline(&self.p_plant);
+            pass.set_pipeline(&pp.plant);
             for sp in &self.plants {
                 for (range, c, r) in &sp.chunks {
                     let d = c.distance(cam.eye) - r;
-                    if d > sp.max_dist || !fr.sees(*c, *r) {
+                    if d > sp.max_dist * view || !fr.sees(*c, *r) {
                         continue;
                     }
                     let mesh = match &sp.lo {
-                        Some(lo) if d > sp.lod_dist => lo,
+                        Some(lo) if d > sp.lod_dist * view => lo,
                         _ => &sp.hi,
                     };
                     draw(&mut pass, mesh, &sp.inst, range.clone());
                 }
             }
 
-            pass.set_pipeline(&self.p_terrain);
+            pass.set_pipeline(&pp.terrain);
             pass.set_vertex_buffer(0, self.terrain.vb.slice(..));
             pass.set_index_buffer(self.terrain.ib.slice(..), wgpu::IndexFormat::Uint32);
             for (base, c, r) in &self.terrain_chunks {
@@ -1156,29 +1326,29 @@ impl Renderer {
                 }
                 // only chunks touching the fine patch need the hole cut in them
                 let near = c.distance(s.pos) < r + nature::PATCH_HALF * 1.5;
-                pass.set_pipeline(if near { &self.p_terrain } else { &self.p_terrain_far });
+                pass.set_pipeline(if near { &pp.terrain } else { &pp.terrain_far });
                 let d = c.distance(cam.eye) - r;
                 let lod = if d < 120.0 { 0 } else if d < 380.0 { 1 } else { 2 };
                 pass.draw_indexed(self.terrain_lods[lod].clone(), *base, 0..1);
             }
 
             // sky last: the depth test skips every pixel already covered
-            pass.set_pipeline(&self.p_sky);
+            pass.set_pipeline(&pp.sky);
             pass.draw(0..3, 0..1);
 
-            pass.set_pipeline(&self.p_glass);
+            pass.set_pipeline(&pp.glass);
             draw(&mut pass, &self.glass, &self.car_inst, 0..1);
             if ghost.is_some() {
-                pass.set_pipeline(&self.p_ghost);
+                pass.set_pipeline(&pp.ghost);
                 draw(&mut pass, &self.body, &self.car_inst, 6..7);
             }
             if !dust.is_empty() {
-                pass.set_pipeline(&self.p_dust);
+                pass.set_pipeline(&pp.dust);
                 pass.set_vertex_buffer(0, self.dust_vb.slice(..));
                 pass.draw(0..dust.len() as u32, 0..1);
             }
             if fx.rain > 0.02 {
-                pass.set_pipeline(&self.p_rain);
+                pass.set_pipeline(&pp.rain);
                 pass.draw(0..(RAIN_DROPS as f32 * fx.rain) as u32 * 6, 0..1);
             }
         }
@@ -1199,31 +1369,47 @@ impl Renderer {
         };
         let clear = wgpu::LoadOp::Clear(wgpu::Color::BLACK);
         blit(&t.bloom[0], &self.p_first, &t.bg_hdr, clear);
-        for k in 1..BLOOM_LEVELS {
+        let levels = t.bloom.len();
+        for k in 1..levels {
             blit(&t.bloom[k], &self.p_down, &t.bg_bloom[k - 1], clear);
         }
-        for k in (1..BLOOM_LEVELS).rev() {
+        for k in (1..levels).rev() {
             blit(&t.bloom[k - 1], &self.p_up, &t.bg_bloom[k], wgpu::LoadOp::Load);
         }
 
-        // ---- tone map to the window, HUD on top
-        {
+        // ---- HUD layer: multisampled at window resolution, resolved to a transparent texture
+        if nv > 0 {
             let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("post"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment { view: &t.msaa_out, resolve_target: Some(target), ops: wgpu::Operations { load: clear, store: wgpu::StoreOp::Discard } })],
+                label: Some("hud"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment { view: &t.hud_msaa, resolve_target: Some(&t.hud_tex), ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Discard } })],
                 depth_stencil_attachment: None,
                 timestamp_writes: None,
                 occlusion_query_set: None,
             });
-            pass.set_bind_group(0, &self.bind_group, &[]);
+            pass.set_bind_group(0, &self.bind_groups[self.shadow_px_idx], &[]);
+            pass.set_pipeline(&self.p_hud);
+            pass.set_bind_group(1, &self.hud_bind, &[]);
+            pass.set_vertex_buffer(0, self.hud_vb.slice(..(nv * std::mem::size_of::<hud::HudVert>()) as u64));
+            pass.draw(0..nv as u32, 0..1);
+        }
+
+        // ---- tone map to the window, HUD layer on top
+        {
+            let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("post"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment { view: target, resolve_target: None, ops: wgpu::Operations { load: clear, store: wgpu::StoreOp::Store } })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            pass.set_bind_group(0, &self.bind_groups[self.shadow_px_idx], &[]);
             pass.set_pipeline(&self.p_post);
             pass.set_bind_group(1, &t.bg_post, &[]);
             pass.draw(0..3, 0..1);
             if nv > 0 {
-                pass.set_pipeline(&self.p_hud);
-                pass.set_bind_group(1, &self.hud_bind, &[]);
-                pass.set_vertex_buffer(0, self.hud_vb.slice(..(nv * std::mem::size_of::<hud::HudVert>()) as u64));
-                pass.draw(0..nv as u32, 0..1);
+                pass.set_pipeline(&self.p_comp);
+                pass.set_bind_group(0, &t.bg_hud, &[]);
+                pass.draw(0..3, 0..1);
             }
         }
         enc
