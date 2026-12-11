@@ -303,7 +303,7 @@ impl Game {
             screen: Screen::Title,
             mode: GameMode::TimeAttack,
             hud_mode: HudMode::Minimal,
-            preset: Preset::Balanced,
+            preset: Preset::default_for_build(),
             home_sel: 0,
         };
         if let Some(st) = settings_path().and_then(|p| std::fs::read_to_string(p).ok()).and_then(|t| toml::from_str::<Settings>(&t).ok()) {
@@ -408,7 +408,8 @@ impl Game {
             Item::Restart => ("Restart stage", String::new(), false, "Back to the start line\nand run the countdown again."),
             Item::Mode => ("Mode", if self.mode == GameMode::TimeAttack { "Time Attack" } else { "Free Roam" }.into(), true, "Time Attack: timed laps, pace notes\nand your best-lap ghost.\nFree Roam: no timer, just drive.\nChanging it restarts the stage."),
             Item::Graphics => ("Graphics", self.preset.name().into(), true, match self.preset {
-                Preset::Performance => "Lowest detail and a lower render\nresolution that adjusts itself to\nkeep the frame rate smooth.\nBest for laptops.",
+                Preset::Potato => "For very old PCs: no shadows, short\nview distance and a low render\nresolution that adjusts itself.\nLooks rough, runs anywhere.",
+                Preset::Performance => "Low detail and a lower render\nresolution that adjusts itself to\nkeep the frame rate smooth.\nBest for laptops.",
                 Preset::Balanced => "Good looks with resolution that\ndrops automatically when the frame\nrate falls below about 40.",
                 Preset::Quality => "Sharper shadows, anti-aliasing and\nlight shafts. Resolution still\nadjusts if the frame rate drops.",
                 Preset::Ultra => "Everything on, always at full\nresolution. Needs a strong GPU.",
@@ -1226,6 +1227,9 @@ fn find_car_path(arg: Option<String>) -> String {
 
 fn main() {
     env_logger::init();
+    if std::env::args().nth(1).as_deref() == Some("--update") {
+        return update::update_now();
+    }
     if update::apply_staged() {
         return;
     }

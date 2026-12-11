@@ -344,7 +344,9 @@ const HUD_ATTRS: [wgpu::VertexAttribute; 4] = wgpu::vertex_attr_array![0 => Floa
 
 impl Renderer {
     pub fn new(window: Arc<Window>, car: &CarDef, world: &crate::world::World) -> Self {
-        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
+        // Vulkan where there is a real GPU for it, otherwise OpenGL (old PCs often only have GL).
+        // WGPU_BACKEND=gl or =vulkan forces one.
+        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::from_env_or_default());
         let surface = instance.create_surface(window.clone()).expect("create surface");
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
             power_preference: wgpu::PowerPreference::HighPerformance,
@@ -352,11 +354,19 @@ impl Renderer {
             force_fallback_adapter: false,
         }))
         .expect("no suitable GPU adapter");
+        let info = adapter.get_info();
+        eprintln!("[apex] GPU: {} ({:?}, {:?})", info.name, info.backend, info.device_type);
+        // older GPUs (OpenGL 3.3 / GLES 3) cannot meet the default limits; ask for what they have
+        let limits = if adapter.get_downlevel_capabilities().is_webgpu_compliant() {
+            wgpu::Limits::default().using_resolution(adapter.limits())
+        } else {
+            wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits())
+        };
         let (device, queue) = pollster::block_on(adapter.request_device(
             &wgpu::DeviceDescriptor {
                 label: Some("apex device"),
                 required_features: wgpu::Features::empty(),
-                required_limits: wgpu::Limits::default().using_resolution(adapter.limits()),
+                required_limits: limits,
                 memory_hints: wgpu::MemoryHints::Performance,
             },
             None,
@@ -458,7 +468,7 @@ impl Renderer {
         let light_bgs = [0, 1].map(|i: usize| device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("light bg"), layout: &light_bgl, entries: &[wgpu::BindGroupEntry { binding: 0, resource: light_bufs[i].as_entire_binding() }] }));
         let bloom_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("bloom bgl"), entries: &[ent(0, fr, tex2d), ent(1, fr, filt)] });
         let post_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("post bgl"), entries: &[ent(0, fr, tex2d), ent(1, fr, tex2d), ent(2, fr, filt)] });
-        let preset = Preset::Balanced;
+        let preset = Preset::default_for_build();
         let quality = preset.settings();
         let scaler = Scaler::new(&quality);
         let scale = scaler.scale(&quality);
@@ -1167,7 +1177,7 @@ impl Renderer {
             lamp_p: [lamp.x, lamp.y, lamp.z, if fx.lights { if self.night() > 0.5 { 5.0 } else { 0.9 } } else { 0.0 }],
             lamp_d: lamp_dir.extend(0.0).to_array(),
             mot: [fx.cam_vel.x, fx.cam_vel.y, fx.cam_vel.z, ((fx.cam_vel.length() - 18.0) / 30.0).clamp(0.0, 1.0)],
-            qual: [1.0 / self.quality.shadow_px as f32, self.quality.wide_pcf as u8 as f32, self.quality.shafts as u8 as f32, self.quality.speed_blur as u8 as f32],
+            qual: [1.0 / self.quality.shadow_px as f32, if !self.quality.shadows { -1.0 } else { self.quality.wide_pcf as u8 as f32 }, self.quality.shafts as u8 as f32, self.quality.speed_blur as u8 as f32],
         };
         self.queue.write_buffer(&self.globals_buf, 0, bytemuck::bytes_of(&globals));
 
@@ -1244,7 +1254,7 @@ impl Renderer {
                 timestamp_writes: None,
                 occlusion_query_set: None,
             });
-            if k == 1 && !self.quality.far_shadow {
+            if !self.quality.shadows || (k == 1 && !self.quality.far_shadow) {
                 continue; // cleared only: the far cascade reads as fully lit
             }
             pass.set_bind_group(0, &self.light_bgs[k], &[]);

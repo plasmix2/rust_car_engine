@@ -171,6 +171,7 @@ fn cascade(i: i32, m: mat4x4<f32>, wp: vec3<f32>) -> vec2<f32> {
 }
 
 fn sun_shadow(wp: vec3<f32>, n: vec3<f32>) -> f32 {
+    if (g.qual.y < -0.5) { return 1.0; } // shadows off (Potato)
     let a = cascade(0, g.csm0, wp + n * 0.035);
     if (a.y >= 1.0) { return a.x; }
     let b = cascade(1, g.csm1, wp + n * 0.16);
