@@ -82,15 +82,10 @@ impl Deform {
         if s.load < 200.0 || s.surface == crate::world::SURF_ASPHALT {
             return;
         }
-        // how soft each surface is: (rolling rut, deepest hole)
-        let (roll, deepest) = match s.surface {
-            0 => (0.034, 0.10),
-            1 => (0.048, 0.13),
-            _ => (0.042, 0.13),
-        };
+        let Soil { roll, deepest, dig_rate, berm, push } = Soil::of(s.surface);
         let soft = 1.0 + 0.7 * s.wet;
         let press = (s.load / 4000.0).powf(0.7).min(2.0) * soft;
-        let dig = (s.slip_speed * s.dt * 0.020 * soft).min(0.02);
+        let dig = (s.slip_speed * s.dt * 0.020 * dig_rate * soft).min(0.02);
         // even a wheel spinning on the spot covers the length of its contact patch
         let h = if s.heading.length_squared() > 1e-6 { s.heading.normalize() } else { Vec2::Y };
         let (mut a, mut b) = (Vec2::new(s.from.x, s.from.z), Vec2::new(s.to.x, s.to.z));
@@ -104,7 +99,6 @@ impl Deform {
         // the footprint is wider when the tyre is sliding sideways
         let cross = (dir.x * h.y - dir.y * h.x).abs();
         let hw = s.half_width * (1.0 - cross) + 0.11 * cross + 0.02;
-        let berm = 0.16;
         let pad = hw + berm;
         let (i0, j0) = Self::texel(a.x.min(b.x) - pad, a.y.min(b.y) - pad);
         let (i1, j1) = Self::texel(a.x.max(b.x) + pad, a.y.max(b.y) + pad);
@@ -130,30 +124,75 @@ impl Deform {
                     self.dirty.push((ti, tj));
                 }
                 let t = &mut slot.as_mut().unwrap().px[(j as usize % TILE) * TILE + i as usize % TILE];
-                // lumpy, so the marks do not look machined
-                let n = {
-                    let h = (i.wrapping_mul(374_761_393) ^ j.wrapping_mul(668_265_263)) as u32;
-                    let h = (h ^ (h >> 13)).wrapping_mul(1_274_126_177);
-                    0.75 + 0.5 * ((h >> 16) & 0xff) as f32 / 255.0
-                };
+                // a gentle, smooth unevenness (half-metre scale) so the marks do not look machined
+                let n = 1.0 + 0.16 * (smooth_noise(i, j) - 0.5);
                 if lat <= hw {
-                    let edge = 1.0 - (lat / hw).powi(4) * 0.5;
+                    // rounded rut: flat-ish bottom easing up to the rim
+                    let edge = 0.5 + 0.5 * (std::f32::consts::PI * (lat / hw).powf(1.6)).cos();
                     let target = -roll * press * edge * n * (1.0 + 0.6 * t[1]);
                     if t[0] > target {
-                        t[0] += (target - t[0]) * 0.7;
+                        t[0] += (target - t[0]) * 0.55;
                     }
                     t[0] = (t[0] - dig * edge * n).max(-deepest * soft.min(1.4));
                     t[1] = (t[1] + 0.06 + dig * 4.0).min(1.0);
                 } else {
-                    let k = 1.0 - (lat - hw) / berm;
-                    let pile = (roll * press * 0.22 + dig * 0.9) * k * n;
+                    // the berm rises from the rim and falls away again, with no step at either side
+                    let k = (std::f32::consts::PI * (lat - hw) / berm).sin().max(0.0);
+                    let pile = (roll * press * push + dig * 0.9) * k * n;
                     // ruts already there get partly refilled; fresh ground gains a berm
-                    t[0] = (t[0] + pile).min(0.05 * k.max(0.3)).max(t[0]);
+                    t[0] = (t[0] + pile).min(deepest * 0.3 * k.max(0.3)).max(t[0]);
                     t[1] *= 0.995;
                 }
             }
         }
     }
+}
+
+/// How a surface gives under a tyre.
+struct Soil {
+    /// rut depth (m) from rolling at a normal load
+    roll: f32,
+    /// deepest a hole can get (m)
+    deepest: f32,
+    /// how fast wheelspin digs, relative to gravel
+    dig_rate: f32,
+    /// width (m) of the ridge pushed up beside the rut
+    berm: f32,
+    /// how much of the rut volume ends up in that ridge
+    push: f32,
+}
+
+impl Soil {
+    fn of(surface: u8) -> Soil {
+        use crate::world::*;
+        match surface {
+            // compacted stones: shallow tracks, a little loose stuff kicked aside
+            SURF_GRAVEL => Soil { roll: 0.013, deepest: 0.045, dig_rate: 0.5, berm: 0.14, push: 0.18 },
+            SURF_ROAD_EDGE => Soil { roll: 0.022, deepest: 0.065, dig_rate: 0.7, berm: 0.15, push: 0.20 },
+            SURF_GRASS => Soil { roll: 0.030, deepest: 0.090, dig_rate: 0.8, berm: 0.16, push: 0.18 },
+            // mud: deep, and squeezed up into tall ridges
+            SURF_MUD => Soil { roll: 0.060, deepest: 0.170, dig_rate: 1.4, berm: 0.22, push: 0.30 },
+            // snow: the deepest, packs down rather than digging, pushes up wide banks
+            SURF_SNOW => Soil { roll: 0.085, deepest: 0.230, dig_rate: 1.1, berm: 0.26, push: 0.26 },
+            _ => Soil { roll: 0.0, deepest: 0.0, dig_rate: 0.0, berm: 0.1, push: 0.0 },
+        }
+    }
+}
+
+/// 0..1 value noise over texels, varying over about half a metre.
+fn smooth_noise(i: i32, j: i32) -> f32 {
+    const S: i32 = 8;
+    let h = |a: i32, b: i32| {
+        let h = (a.wrapping_mul(374_761_393) ^ b.wrapping_mul(668_265_263)) as u32;
+        let h = (h ^ (h >> 13)).wrapping_mul(1_274_126_177);
+        ((h >> 16) & 0xff) as f32 / 255.0
+    };
+    let (ci, cj) = (i.div_euclid(S), j.div_euclid(S));
+    let (fx, fz) = (i.rem_euclid(S) as f32 / S as f32, j.rem_euclid(S) as f32 / S as f32);
+    let (ux, uz) = (fx * fx * (3.0 - 2.0 * fx), fz * fz * (3.0 - 2.0 * fz));
+    let a = h(ci, cj) + (h(ci + 1, cj) - h(ci, cj)) * ux;
+    let b = h(ci, cj + 1) + (h(ci + 1, cj + 1) - h(ci, cj + 1)) * ux;
+    a + (b - a) * uz
 }
 
 #[cfg(test)]
@@ -174,5 +213,31 @@ mod tests {
         // berm beside the hole
         let side = spin.get(0.2, -0.15)[0];
         assert!(side > 0.005, "no berm: {side}");
+    }
+
+    #[test]
+    fn softer_ground_takes_deeper_ruts() {
+        use crate::world::*;
+        let depth = |surface: u8| {
+            let mut d = Deform::new();
+            for _ in 0..30 {
+                d.stamp(&Stamp { from: Vec3::ZERO, to: Vec3::new(0.0, 0.0, -0.3), heading: Vec2::new(0.0, -1.0), half_width: 0.1, load: 4000.0, slip_speed: 1.0, surface, wet: 0.0, dt: 1.0 / 60.0 });
+            }
+            -d.felt(0.0, -0.15)
+        };
+        let (g, m, s) = (depth(SURF_GRAVEL), depth(SURF_MUD), depth(SURF_SNOW));
+        println!("ruts: gravel {:.1} cm, mud {:.1} cm, snow {:.1} cm", g * 100.0, m * 100.0, s * 100.0);
+        assert!(g > 0.003 && g < m && m < s, "{g} {m} {s}");
+        // across the rut the ground rises steadily from the bottom to the top of the berm, then falls
+        // away: no lumps or steps
+        let mut d = Deform::new();
+        for _ in 0..30 {
+            d.stamp(&Stamp { from: Vec3::ZERO, to: Vec3::new(0.0, 0.0, -0.3), heading: Vec2::new(0.0, -1.0), half_width: 0.1, load: 4000.0, slip_speed: 1.0, surface: SURF_SNOW, wet: 0.0, dt: 1.0 / 60.0 });
+        }
+        let row: Vec<f32> = (0..=8).map(|k| d.get(k as f32 * TEX, -0.15)[0]).collect();
+        let top = row.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).unwrap().0;
+        assert!(row[..=top].windows(2).all(|w| w[1] >= w[0] - 1e-4), "lumpy rut: {row:?}");
+        assert!(row[top..].windows(2).all(|w| w[1] <= w[0] + 1e-4), "lumpy berm: {row:?}");
+        assert!(row[top] < 0.6 * -row[0], "berm taller than the rut is deep: {row:?}");
     }
 }

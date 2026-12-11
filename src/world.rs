@@ -19,14 +19,65 @@ pub const SURF_GRAVEL: u8 = 0; // the racing line / road centre
 pub const SURF_ROAD_EDGE: u8 = 1; // loose gravel + dirt shoulder
 pub const SURF_GRASS: u8 = 2; // off road: grass / forest floor
 pub const SURF_ASPHALT: u8 = 3; // tarmac sections of the stage
-pub const SURF_GRIP: [f32; 4] = [0.72, 0.64, 0.52, 0.97]; // multiplier vs. dry asphalt
+pub const SURF_MUD: u8 = 4; // boggy patches: slippery, draggy, deep ruts
+pub const SURF_SNOW: u8 = 5; // packed snow on the road, deep snow off it
+pub const SURF_GRIP: [f32; 6] = [0.72, 0.64, 0.52, 0.97, 0.40, 0.46]; // multiplier vs. dry asphalt
+/// Rolling resistance each surface adds (sinking in, pushing material aside).
+pub const SURF_DRAG: [f32; 6] = [0.012, 0.030, 0.042, 0.010, 0.095, 0.050];
+/// Grip off the road in deep snow.
+const SNOW_DEEP_GRIP: f32 = 0.34;
+
+/// What a stage is made of, besides its shape.
+#[derive(Clone, Copy, Default)]
+pub struct Layout<'a> {
+    /// tarmac stretches, as fractions of the lap
+    pub asphalt: &'a [(f32, f32)],
+    /// stretches with mud holes
+    pub mud: &'a [(f32, f32)],
+    /// the whole stage under snow
+    pub snow: bool,
+}
 /// Stretches of the lap (fraction start, end) that are tarmac, and how long each end blends into gravel.
+/// Tarmac stretches of the original stage, as fractions of the lap.
 pub const ASPHALT: [(f32, f32); 2] = [(0.18, 0.36), (0.62, 0.78)];
 const ASPHALT_FADE: f32 = 0.024;
 
+/// How much of the road is tarmac at `t` (0..1 round the lap) for the given stretches.
+pub fn asphalt_in(spans: &[(f32, f32)], t: f32) -> f32 {
+    spans.iter().map(|&(a, b)| smoothstep(a - ASPHALT_FADE, a + ASPHALT_FADE, t) * (1.0 - smoothstep(b - ASPHALT_FADE, b + ASPHALT_FADE, t))).fold(0.0, f32::max)
+}
+
+/// The closed road loop of a stage, before it is resampled: a polar curve with a few harmonics.
+fn track_curve(seed: u32) -> impl Fn(f32) -> Vec2 {
+    let ph = move |k: u32| hash2(k as i32, 7, seed) * std::f32::consts::TAU;
+    let base_r = 400.0f32;
+    let harm: [(f32, f32); 5] = [(2.0, 0.11), (3.0, 0.07), (5.0, 0.032), (7.0, 0.016), (11.0, 0.006)];
+    let phases: Vec<f32> = (0..24).map(ph).collect();
+    move |t: f32| -> Vec2 {
+        let mut r = 1.0;
+        for (i, (k, a)) in harm.iter().enumerate() {
+            r += a * (k * t + phases[i + 1]).sin();
+        }
+        // rally wiggle: tight bends whose strength varies around the loop, leaving faster sections between
+        let amp = 0.5 + 0.5 * (3.0 * t + phases[21]).sin();
+        r += (0.004 + 0.026 * amp) * (14.0 * t + phases[22]).sin() + 0.010 * (1.0 - amp) * (9.0 * t + phases[23]).sin();
+        let r = base_r * r;
+        Vec2::new(r * t.cos(), r * t.sin())
+    }
+}
+
+/// A stage's road from above, for menu pictures: `n` points round the loop (x, z in metres) and its length.
+pub fn track_outline(seed: u32, n: usize) -> (Vec<Vec2>, f32) {
+    let curve = track_curve(seed);
+    let pts: Vec<Vec2> = (0..n).map(|i| curve(i as f32 / n as f32 * std::f32::consts::TAU)).collect();
+    let dense = 4000;
+    let len = (0..dense).map(|i| (curve((i + 1) as f32 / dense as f32 * std::f32::consts::TAU) - curve(i as f32 / dense as f32 * std::f32::consts::TAU)).length()).sum();
+    (pts, len)
+}
+
 /// 0..1 how much tarmac the road has at this fraction of the lap.
 pub fn asphalt_at(t: f32) -> f32 {
-    ASPHALT.iter().map(|&(a, b)| smoothstep(a - ASPHALT_FADE, a + ASPHALT_FADE, t) * (1.0 - smoothstep(b - ASPHALT_FADE, b + ASPHALT_FADE, t))).fold(0.0, f32::max)
+    asphalt_in(&ASPHALT, t)
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -42,6 +93,10 @@ pub struct World {
     surf: Vec<u8>,
     /// 0..1 tarmac on the road surface (blends at the ends of each section)
     asphalt: Vec<f32>,
+    /// 0..1 how boggy the ground is
+    mud: Vec<f32>,
+    /// covered in snow
+    pub snow: bool,
     grip: Vec<f32>,
     /// Distance (m) to the road centreline per grid vertex; f32::MAX when far away.
     road_dist: Vec<f32>,
@@ -51,7 +106,7 @@ pub struct World {
     /// (position, scale, yaw) of roadside boulders.
     pub rocks: Vec<(Vec3, f32, f32)>,
     /// Solid things: (x, z, radius) bucketed in 10 m cells.
-    solid: std::collections::HashMap<(i32, i32), Vec<(f32, f32, f32)>>,
+    solid: std::collections::HashMap<(i32, i32), Vec<(f32, f32, f32, f32)>>,
     pub deform: crate::deform::Deform,
     /// Centreline indices of the jump crests.
     pub jumps: Vec<usize>,
@@ -108,22 +163,16 @@ fn base_height(x: f32, z: f32, seed: u32) -> f32 {
 
 // ------------------------------------------------------------------------------------------ world
 impl World {
+    /// The original stage layout (tarmac stretches as in [`ASPHALT`]).
     pub fn generate(seed: u32) -> World {
+        Self::generate_with(seed, Layout { asphalt: &ASPHALT, ..Default::default() })
+    }
+
+    /// A stage from `seed`, with tarmac and mud on the given stretches of the lap (fractions 0..1).
+    pub fn generate_with(seed: u32, layout: Layout) -> World {
+        let asphalt_spans = layout.asphalt;
         // ---- 1. closed centreline from a polar curve with a few harmonics -------------------------
-        let ph = |k: u32| hash2(k as i32, 7, seed) * std::f32::consts::TAU;
-        let base_r = 400.0f32;
-        let harm: [(f32, f32); 5] = [(2.0, 0.11), (3.0, 0.07), (5.0, 0.032), (7.0, 0.016), (11.0, 0.006)];
-        let curve = |t: f32| -> Vec2 {
-            let mut r = 1.0;
-            for (i, (k, a)) in harm.iter().enumerate() {
-                r += a * (k * t + ph(i as u32 + 1)).sin();
-            }
-            // rally wiggle: tight bends whose strength varies around the loop, leaving faster sections between
-            let amp = 0.5 + 0.5 * (3.0 * t + ph(21)).sin();
-            r += (0.004 + 0.026 * amp) * (14.0 * t + ph(22)).sin() + 0.010 * (1.0 - amp) * (9.0 * t + ph(23)).sin();
-            let r = base_r * r;
-            Vec2::new(r * t.cos(), r * t.sin())
-        };
+        let curve = track_curve(seed);
         // dense sample then resample at uniform arc length
         let dense_n = 20_000;
         let dense: Vec<Vec2> = (0..dense_n).map(|i| curve(i as f32 / dense_n as f32 * std::f32::consts::TAU)).collect();
@@ -211,7 +260,20 @@ impl World {
         }
 
         // tarmac along chosen stretches, by where each cell sits along the lap
-        let asphalt: Vec<f32> = (0..N * N).map(|k| if dist[k] < ROAD_HALF_WIDTH + 6.0 { asphalt_at(seg[k] as f32 / n_pts as f32) } else { 0.0 }).collect();
+        let asphalt: Vec<f32> = (0..N * N).map(|k| if dist[k] < ROAD_HALF_WIDTH + 6.0 { asphalt_in(asphalt_spans, seg[k] as f32 / n_pts as f32) } else { 0.0 }).collect();
+
+        // mud holes: blobs on and beside the road within the muddy stretches, never on tarmac
+        let mud: Vec<f32> = (0..N * N)
+            .map(|k| {
+                if layout.mud.is_empty() || dist[k] > ROAD_HALF_WIDTH + 4.0 {
+                    return 0.0;
+                }
+                let (x, z) = (-HALF_EXTENT + (k % N) as f32 * CELL, -HALF_EXTENT + (k / N) as f32 * CELL);
+                let blob = smoothstep(0.36, 0.50, fbm(x * 0.045, z * 0.045, seed ^ 0x6D75, 3));
+                let edge = 1.0 - smoothstep(ROAD_HALF_WIDTH + 1.0, ROAD_HALF_WIDTH + 4.0, dist[k]);
+                asphalt_in(layout.mud, seg[k] as f32 / n_pts as f32) * blob * edge * (1.0 - asphalt[k])
+            })
+            .collect();
 
         // ---- 3. terrain height, surface, grip -----------------------------------------------------
         let mut heights = vec![0.0f32; N * N];
@@ -236,7 +298,7 @@ impl World {
                 heights[idx] = h;
 
                 let dn = d + (fbm(x * 0.5, z * 0.5, seed ^ 0x13, 3) - 0.5) * 1.6;
-                let (s, g) = if dn < ROAD_HALF_WIDTH - 0.5 {
+                let (mut s, mut g) = if dn < ROAD_HALF_WIDTH - 0.5 {
                     let a = asphalt[idx];
                     (if a > 0.5 { SURF_ASPHALT } else { SURF_GRAVEL }, SURF_GRIP[0] + (SURF_GRIP[3] - SURF_GRIP[0]) * a)
                 } else if dn < ROAD_HALF_WIDTH + 1.8 {
@@ -244,6 +306,18 @@ impl World {
                 } else {
                     (SURF_GRASS, SURF_GRIP[2])
                 };
+                if layout.snow && s != SURF_ASPHALT {
+                    // packed snow where the road is, deep snow beyond the shoulder
+                    g = if s == SURF_GRASS { SNOW_DEEP_GRIP } else { SURF_GRIP[5] };
+                    s = SURF_SNOW;
+                }
+                let m = mud[idx];
+                if m > 0.0 {
+                    g += (SURF_GRIP[4] - g) * m;
+                    if m > 0.5 {
+                        s = SURF_MUD;
+                    }
+                }
                 surf[idx] = s;
                 grip[idx] = g;
             }
@@ -258,7 +332,7 @@ impl World {
         }
 
         // ---- 4. trees -----------------------------------------------------------------------------
-        let mut w = World { heights, surf, asphalt, grip, road_dist: dist.clone(), centerline, trees: Vec::new(), rocks: Vec::new(), solid: Default::default(), deform: crate::deform::Deform::new(), jumps, wet: 0.0, length };
+        let mut w = World { heights, surf, asphalt, mud, snow: layout.snow, grip, road_dist: dist.clone(), centerline, trees: Vec::new(), rocks: Vec::new(), solid: Default::default(), deform: crate::deform::Deform::new(), jumps, wet: 0.0, length };
         let mut trees = Vec::new();
         let mut occ = std::collections::HashSet::new();
         let mut rng = hash2(3, 3, seed).to_bits() | 1;
@@ -288,7 +362,11 @@ impl World {
             if h > 95.0 { continue; }
             let kind_r = rnd();
             let alt = fbm(x * 0.01, z * 0.01, seed ^ 0x91, 2);
-            let kind = if alt > 0.55 { if kind_r < 0.55 { 2 } else { 0 } } else if kind_r < 0.55 { 1 } else if kind_r < 0.8 { 0 } else { 2 };
+            let mut kind = if alt > 0.55 { if kind_r < 0.55 { 2 } else { 0 } } else if kind_r < 0.55 { 1 } else if kind_r < 0.8 { 0 } else { 2 };
+            // only evergreens keep their needles through the winter
+            if layout.snow && kind == 2 {
+                kind = if kind_r < 0.3 { 0 } else { 1 };
+            }
             trees.push(Tree { pos: Vec3::new(x, h - 0.1, z), scale: 0.8 + rnd() * 0.9, yaw: rnd() * std::f32::consts::TAU, kind });
         }
         w.trees = trees;
@@ -307,13 +385,15 @@ impl World {
         }
 
         // what the car can crash into
-        let mut solids: Vec<(f32, f32, f32)> = w.trees.iter().map(|t| (t.pos.x, t.pos.z, 0.20 * t.scale + 0.04)).collect();
-        solids.extend(w.rocks.iter().filter(|r| r.1 > 0.75).map(|r| (r.0.x, r.0.z, 0.45 * r.1)));
+        // (x, z, radius, top): trees and posts are taller than any car; a boulder is low enough to
+        // catch the car under its sill and throw it over
+        let mut solids: Vec<(f32, f32, f32, f32)> = w.trees.iter().map(|t| (t.pos.x, t.pos.z, 0.20 * t.scale + 0.04, f32::INFINITY)).collect();
+        solids.extend(w.rocks.iter().filter(|r| r.1 > 0.55).map(|r| (r.0.x, r.0.z, 0.45 * r.1, r.0.y + 0.58 * r.1)));
         let (p, q) = (w.centerline[GATE_INDEX], w.centerline[GATE_INDEX + 1]);
         let d = (q - p).normalize();
         for s in [-1.0, 1.0] {
             let o = s * (ROAD_HALF_WIDTH + 1.3);
-            solids.push((p.x - d.z * o, p.z + d.x * o, 0.3));
+            solids.push((p.x - d.z * o, p.z + d.x * o, 0.3, f32::INFINITY));
         }
         for s in solids {
             w.solid.entry(((s.0 / 10.0).floor() as i32, (s.1 / 10.0).floor() as i32)).or_default().push(s);
@@ -321,8 +401,8 @@ impl World {
         w
     }
 
-    /// Solid obstacles (x, z, radius) near a point.
-    pub fn solids_near(&self, x: f32, z: f32) -> impl Iterator<Item = &(f32, f32, f32)> {
+    /// Solid obstacles (x, z, radius, height of the top) near a point.
+    pub fn solids_near(&self, x: f32, z: f32) -> impl Iterator<Item = &(f32, f32, f32, f32)> {
         let (cx, cz) = ((x / 10.0).floor() as i32, (z / 10.0).floor() as i32);
         (-1..=1).flat_map(move |j| (-1..=1).map(move |i| (cx + i, cz + j))).filter_map(|k| self.solid.get(&k)).flatten()
     }
@@ -353,6 +433,7 @@ impl World {
     pub fn height_grid(&self) -> &[f32] { &self.heights }
     pub fn surface_grid(&self) -> &[u8] { &self.surf }
     pub fn asphalt_grid(&self) -> &[f32] { &self.asphalt }
+    pub fn mud_grid(&self) -> &[f32] { &self.mud }
     pub fn grip_grid(&self) -> &[f32] { &self.grip }
     pub fn road_dist_grid(&self) -> &[f32] { &self.road_dist }
 
@@ -395,7 +476,7 @@ impl Ground for World {
     }
 
     fn drag(&self, x: f32, z: f32) -> f32 {
-        let base = [0.012, 0.030, 0.042, 0.010][self.surface(x, z) as usize];
+        let base = SURF_DRAG[self.surface(x, z) as usize];
         base * (1.0 + 0.5 * self.wet) * (1.0 - 0.4 * self.deform.swept(x, z))
     }
 
@@ -412,6 +493,36 @@ impl Ground for World {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every stage on the menu generates a drivable road.
+    #[test]
+    fn all_stages_are_drivable() {
+        for st in crate::stages::STAGES.iter() {
+            let w = World::generate_with(st.seed, st.layout());
+            let n = w.centerline.len();
+            let (mut max_grade, mut min_radius) = (0.0f32, f32::MAX);
+            for i in 0..n {
+                let (a, b, c) = (w.centerline[i], w.centerline[(i + 1) % n], w.centerline[(i + 2) % n]);
+                max_grade = max_grade.max((b.y - a.y).abs() / Vec2::new(b.x - a.x, b.z - a.z).length());
+                let (p, q, r) = (Vec2::new(a.x, a.z), Vec2::new(b.x, b.z), Vec2::new(c.x, c.z));
+                let area = ((q - p).perp_dot(r - p)).abs() * 0.5;
+                if area > 1e-3 { min_radius = min_radius.min((q - p).length() * (r - q).length() * (r - p).length() / (4.0 * area)); }
+                assert!((w.height(a.x, a.z) - a.y).abs() < 0.6, "{}: road height mismatch", st.name);
+            }
+            println!("{}: {:.0} m, grade {:.1}%, radius {:.0} m, {} trees", st.name, w.length, max_grade * 100.0, min_radius, w.trees.len());
+            assert!(w.length > 2000.0 && w.length < 5000.0, "{}", st.name);
+            assert!(max_grade < 0.22, "{} too steep", st.name);
+            assert!(min_radius > 30.0, "{} too tight", st.name);
+            let (p, _) = w.spawn();
+            assert!(Ground::grip(&w, p.x, p.z) > if st.snow { 0.4 } else { 0.6 }, "{}", st.name);
+            let muddy = w.surface_grid().iter().filter(|s| **s == SURF_MUD).count();
+            assert_eq!(muddy > 0, !st.mud.is_empty(), "{}: {muddy} mud cells", st.name);
+            println!("  {muddy} mud cells");
+            let (outline, len) = track_outline(st.seed, 64);
+            assert_eq!(outline.len(), 64);
+            assert!((len - w.length).abs() / w.length < 0.05, "{}: outline length {len} vs {}", st.name, w.length);
+        }
+    }
 
     #[test]
     fn world_is_sane() {

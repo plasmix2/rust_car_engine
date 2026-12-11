@@ -608,7 +608,7 @@ fn hitting_a_tree_stops_the_car() {
     let def = rally();
     let mut v = Vehicle::new(&def, Vec3::new(0.0, def.body.cg_height, 0.0));
     set_speed(&mut v, 20.0, 3);
-    let tree = [(0.5f32, -12.0f32, 0.25f32)];
+    let tree = [(0.5f32, -12.0f32, 0.25f32, f32::INFINITY)];
     let mut hit = 0.0f32;
     for _ in 0..3000 {
         v.step(DT, &Input::default(), &FlatGround);
@@ -619,6 +619,38 @@ fn hitting_a_tree_stops_the_car() {
     println!("tree at 72 km/h: impact {hit:.1} m/s, ends at z {:.1}, {:.0} km/h", v.pos.z, v.state().speed_kmh);
     assert!(hit > 10.0);
     assert!((v.quat * Vec3::Y).y > 0.7, "flipped");
+}
+
+/// Clipping a boulder with a front corner at speed trips the car over; nudging it at walking pace
+/// does not.
+#[test]
+fn hitting_a_rock_fast_rolls_the_car() {
+    let def = rally();
+    let tumble = |speed: f32, sideways: bool| {
+        let mut v = Vehicle::new(&def, Vec3::new(0.0, def.body.cg_height, 0.0));
+        set_speed(&mut v, speed, 3);
+        if sideways {
+            // sliding broadside towards the rock
+            v.vel = Vec3::new(speed, 0.0, 0.0);
+            for w in v.wheels.iter_mut() { w.omega = 0.0; }
+        }
+        let ground = v.pos.y - def.body.cg_height;
+        let rock = if sideways { [(6.0f32, 0.0f32, 0.45f32, ground + 0.5)] } else { [(0.85f32, -12.0f32, 0.45f32, ground + 0.5)] };
+        let mut worst = 0.0f32;
+        for _ in 0..4000 {
+            v.step(DT, &Input::default(), &FlatGround);
+            v.collide(rock.iter());
+            worst = worst.max(1.0 - (v.quat * Vec3::Y).y);
+            assert!(finite(&v));
+        }
+        println!("rock at {:.0} km/h{}: worst tilt {worst:.2}, ends upright {:.2}", speed * 3.6, if sideways { " sideways" } else { "" }, (v.quat * Vec3::Y).y);
+        worst
+    };
+    let (slow_f, slow_s, fast_f, fast_s) = (tumble(4.0, false), tumble(4.0, true), tumble(25.0, false), tumble(18.0, true));
+    assert!(slow_f < 0.15 && slow_s < 0.15, "rolled at walking pace");
+    // head on, the nose is flung up hard
+    assert!(fast_f > 0.3, "a fast hit on a boulder should launch the car");
+    assert!(fast_s > 1.0, "sliding broadside into a boulder should roll the car");
 }
 
 #[test]

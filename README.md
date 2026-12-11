@@ -6,20 +6,33 @@ A rally driving game for Windows written in Rust with wgpu. The physics, graphic
 
 ## Features
 
-- Title screen, main menu, pause and settings menus in a Forza Horizon style
+- Title screen, main menu, pause and settings menus in a Forza Horizon style, with animated icons,
+  gradients and full mouse support
+- Six stages to pick from (pine forest, ridge, sunset tarmac, midnight woods, storm, frozen pass)
+- Garage: choose the car and its paint
 - Two modes: **Time Attack** (timer, pace notes, best-lap ghost) and **Free Roam** (just drive)
 - Graphics presets: Potato, Performance, Balanced (default), Quality, Ultra. All but Ultra lower the 3D
   resolution automatically when the frame rate drops below about 40, and the HUD always stays sharp
 - HUD styles: Minimal (speed, revs, minimap, timer), Full (adds tyres, G-force, pedals) and Off
-- Gravel stage with two tarmac stretches that blend into the gravel at each end
+- Gravel, tarmac, mud and snow. Mud is slippery and drags at the wheels, and it cakes onto the car
+  the longer you drive through it
 - Updates itself: the game checks for a new build, shows *Update needed*, and U downloads and installs it
 
 - Car physics at 1000 steps per second: tyre slip, suspension, turbo, differentials, gearbox, driving assists
-- Tyres dig real ruts into the gravel, which stay there and affect the car
-- A 2.6 km forest stage with jumps, solid trees and rocks
+- Tyres dig real ruts, which stay there and affect the car. Gravel only marks lightly, mud ruts
+  deeply, and snow the deepest of all
+- 2.6 km stages with jumps, solid trees and boulders. Clip a boulder at speed and the car can roll
 - Rain with puddles and lightning; morning, midday, sunset and night
 - Lap timer, splits, saved best lap with a ghost car, and spoken pace notes
 - Engine, tyre and weather sounds generated live
+
+## Planned
+
+- Stages that look and drive differently from each other: real hills and valleys, bridges, river
+  crossings, hairpins and tunnels, not just a new seed
+- Car tuning screen (suspension, gearing, differentials) with a line to each part on the car
+- Paint swatches drawn as 3D spheres
+- Better car physics and more tarmac sounds
 
 ## Install
 
