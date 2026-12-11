@@ -946,6 +946,15 @@ impl Renderer {
         self.hud.brake = brake;
         self.hud.steer = steer;
     }
+    /// Where a world point lands on screen in pixels, or None behind the camera.
+    pub fn project(&self, cam: &Camera, p: Vec3) -> Option<[f32; 2]> {
+        let (w, h) = (self.config.width as f32, self.config.height as f32);
+        let c = proj_infinite_reverse(cam.fov_y_deg.to_radians(), w / h, 0.1) * look_at(cam.eye, cam.target) * p.extend(1.0);
+        if c.w <= 1e-3 {
+            return None;
+        }
+        Some([(c.x / c.w * 0.5 + 0.5) * w, (0.5 - c.y / c.w * 0.5) * h])
+    }
     pub fn hud(&self) -> &hud::Hud {
         &self.hud
     }

@@ -3,6 +3,7 @@ mod audio;
 mod car_def;
 mod common;
 mod deform;
+mod tuning;
 mod net;
 mod png;
 mod quality;
@@ -27,7 +28,7 @@ use winit::window::{CursorGrabMode, Fullscreen, Window, WindowId};
 use car_def::CarDef;
 use common::{Env, Input, Sfx, VehicleState};
 use quality::Preset;
-use render::hud::{CarCard, Front, Hit, HudMode, MenuHud, MenuRow, Paint, StageCard, Tile, UpdateNote};
+use render::hud::{CarCard, Front, Hit, HudMode, MenuHud, MenuRow, Paint, StageCard, Tile, TuneHud, TuneRow, UpdateNote};
 use render::{Camera, Renderer};
 use stage::{Event, Stage};
 use world::World;
@@ -180,6 +181,9 @@ struct Settings {
     paint: Option<usize>,
     /// stage id
     stage: Option<String>,
+    /// car setups: car file name -> one step per tuning knob
+    #[serde(default)]
+    tunes: std::collections::BTreeMap<String, Vec<i8>>,
 }
 
 fn settings_path() -> Option<PathBuf> {
@@ -189,6 +193,8 @@ fn settings_path() -> Option<PathBuf> {
 /// `--demo`: the car drives itself and a screenshot is saved. Used for testing.
 #[derive(Clone)]
 struct Demo {
+    /// open the tuning screen on this setting
+    tune: Option<usize>,
     secs: f32,
     shot: String,
     tod: usize,
@@ -238,6 +244,11 @@ struct Damage {
 
 struct Game {
     def: CarDef,
+    /// car setups by car file name
+    tunes: std::collections::BTreeMap<String, Vec<i8>>,
+    /// the garage's tuning page is open, and which knob is picked
+    tuning: bool,
+    tune_sel: usize,
     damage: Damage,
     /// multiplayer room (offline until there is a server to talk to)
     net: net::Session,
@@ -405,7 +416,8 @@ impl Game {
         if let Some(i) = demo.as_ref().and_then(|d| d.car) {
             car_idx = i % cars.len();
         }
-        let def = cars[car_idx].1.clone();
+        let tunes = saved.as_ref().map(|s| s.tunes.clone()).unwrap_or_default();
+        let def = tuning::apply(&cars[car_idx].1, stem(&cars[car_idx].0).and_then(|k| tunes.get(&k)).map(|v| v.as_slice()).unwrap_or(&[]));
         let mut stage_idx = saved.as_ref().and_then(|s| s.stage.as_deref()).and_then(|id| stages::STAGES.iter().position(|st| st.id == id)).unwrap_or(0);
         if let Some(i) = demo.as_ref().and_then(|d| d.stage) {
             stage_idx = i % stages::STAGES.len();
@@ -441,6 +453,9 @@ impl Game {
             .collect();
         let bests = (0..stages::STAGES.len()).map(|i| save_file(i, &def).and_then(|p| stage::saved_time(&p))).collect();
         let mut g = Game {
+            tunes,
+            tuning: false,
+            tune_sel: 0,
             damage: Damage::default(),
             net: net::Session::offline(),
             def,
@@ -523,6 +538,10 @@ impl Game {
         }
         if let Some(d) = g.demo.clone() {
             g.screen = d.screen.unwrap_or(Screen::Playing);
+            if let Some(k) = d.tune {
+                g.tuning = true;
+                g.tune_sel = k % tuning::KNOBS.len();
+            }
             if d.free {
                 g.mode = GameMode::FreeRoam;
             }
@@ -601,7 +620,7 @@ impl Game {
             return;
         }
         let car = std::path::Path::new(&self.cars[self.car_idx].0).file_stem().map(|s| s.to_string_lossy().into_owned());
-        let st = Settings { graphics: Some(self.preset.name().into()), hud: Some(self.hud_mode.name().into()), camera: Some(self.camera), car, paint: Some(self.paint), stage: Some(stages::STAGES[self.stage_idx].id.into()) };
+        let st = Settings { graphics: Some(self.preset.name().into()), hud: Some(self.hud_mode.name().into()), camera: Some(self.camera), car, paint: Some(self.paint), stage: Some(stages::STAGES[self.stage_idx].id.into()), tunes: self.tunes.clone() };
         if let (Some(p), Ok(t)) = (settings_path(), toml::to_string(&st)) {
             let _ = std::fs::write(p, t);
         }
@@ -767,7 +786,8 @@ impl Game {
                 Some(Hit::Tile(i)) if self.screen == Screen::Home => std::mem::replace(&mut self.home_sel, i as usize) != i as usize,
                 Some(Hit::Card(i)) if self.screen == Screen::Stages => std::mem::replace(&mut self.stage_sel, i as usize) != i as usize,
                 Some(Hit::Row(i) | Hit::Arrow(i, _)) if (i as usize) < self.items().len() => std::mem::replace(&mut self.menu_sel, i as usize) != i as usize,
-                Some(Hit::Tab(_) | Hit::Car(_) | Hit::Paint(_)) => true,
+                Some(Hit::Tune(i) | Hit::TuneArrow(i, _)) => std::mem::replace(&mut self.tune_sel, i as usize) != i as usize,
+                Some(Hit::Tab(_) | Hit::Car(_) | Hit::Paint(_) | Hit::TuneOpen) => true,
                 _ => false,
             };
             if moved {
@@ -813,6 +833,17 @@ impl Game {
             Hit::Paint(i) => {
                 self.garage_row = 1;
                 self.set_paint(i as usize);
+            }
+            Hit::TuneOpen => {
+                self.garage_row = 2;
+                self.tuning = true;
+                self.sfx(Sfx::UiTick);
+            }
+            Hit::Tune(i) => self.tune_sel = i as usize,
+            Hit::TuneArrow(i, right) => {
+                self.tune_sel = i as usize;
+                let v = self.tune()[self.tune_sel] + if right { 1 } else { -1 };
+                self.set_tune(self.tune_sel, v);
             }
         }
     }
@@ -896,13 +927,43 @@ impl Game {
         self.last = Instant::now();
     }
 
+    /// Key for the current car's setup.
+    fn car_key(&self) -> String {
+        std::path::Path::new(&self.cars[self.car_idx].0).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default()
+    }
+
+    fn tune(&self) -> Vec<i8> {
+        let mut t = self.tunes.get(&self.car_key()).cloned().unwrap_or_default();
+        t.resize(tuning::KNOBS.len(), 0);
+        t
+    }
+
+    /// Change one knob of the current car's setup and rebuild the car's physics with it.
+    fn set_tune(&mut self, knob: usize, value: i8) {
+        let mut t = self.tune();
+        let value = value.clamp(-tuning::STEPS, tuning::STEPS);
+        if t[knob] == value {
+            return;
+        }
+        t[knob] = value;
+        let key = self.car_key();
+        self.tunes.insert(key, t.clone());
+        self.def = tuning::apply(&self.cars[self.car_idx].1, &t);
+        let st = self.vehicle.state();
+        self.vehicle = sim::Vehicle::new(&self.def, st.pos);
+        self.vehicle.place(st.pos, st.rot);
+        self.last_wheels = None;
+        self.sfx(Sfx::UiTick);
+        self.save_settings();
+    }
+
     fn set_car(&mut self, i: usize) {
         let i = i % self.cars.len();
         if i == self.car_idx {
             return;
         }
         self.car_idx = i;
-        self.def = self.cars[i].1.clone();
+        self.def = tuning::apply(&self.cars[i].1, &self.tune());
         let st = self.vehicle.state();
         self.vehicle = sim::Vehicle::new(&self.def, st.pos);
         self.damage = Damage::default();
@@ -1027,10 +1088,34 @@ impl Game {
                 self.sfx(Sfx::UiTick);
                 true
             }
+            Screen::Garage if self.tuning => {
+                let n = tuning::KNOBS.len();
+                match c {
+                    Cmd::Up | Cmd::Down => {
+                        self.tune_sel = (self.tune_sel + if c == Cmd::Up { n - 1 } else { 1 }) % n;
+                        self.sfx(Sfx::UiTick);
+                    }
+                    Cmd::Left | Cmd::Right => {
+                        let v = self.tune()[self.tune_sel] + if c == Cmd::Left { -1 } else { 1 };
+                        self.set_tune(self.tune_sel, v);
+                    }
+                    Cmd::Recover => self.set_tune(self.tune_sel, 0),
+                    Cmd::Pause | Cmd::Select | Cmd::Restart => {
+                        self.tuning = false;
+                        self.sfx(Sfx::UiTick);
+                    }
+                    _ => {}
+                }
+                true
+            }
             Screen::Garage => {
                 match c {
                     Cmd::Up | Cmd::Down => {
-                        self.garage_row ^= 1;
+                        self.garage_row = (self.garage_row + if c == Cmd::Up { 2 } else { 1 }) % 3;
+                        self.sfx(Sfx::UiTick);
+                    }
+                    Cmd::Select if self.garage_row == 2 => {
+                        self.tuning = true;
                         self.sfx(Sfx::UiTick);
                     }
                     Cmd::Left | Cmd::Right => {
@@ -1038,6 +1123,7 @@ impl Game {
                         if self.garage_row == 0 {
                             let n = self.cars.len() as i32;
                             self.set_car((self.car_idx as i32 + d).rem_euclid(n) as usize);
+                        } else if self.garage_row == 2 {
                         } else {
                             self.set_paint((self.paint as i32 + d).rem_euclid(PAINTS.len() as i32) as usize);
                         }
@@ -1390,7 +1476,7 @@ impl Game {
             // in the garage the car sits closer, on the right, turning slowly
             let garage = self.screen == Screen::Garage;
             let a = self.clock * if garage { 0.25 } else { 0.12 } + 2.2;
-            let (r, side) = if garage { (6.0, -2.2) } else { (6.8, 1.6) };
+            let (r, side) = if garage && self.tuning { (7.4, -2.0) } else if garage { (6.0, -2.2) } else { (6.8, 1.6) };
             let focus = state.pos + Vec3::Y * 0.55;
             let mut eye = focus + Vec3::new(a.sin() * r, if garage { 1.2 } else { 1.5 }, a.cos() * r);
             eye.y = eye.y.max(self.world.height(eye.x, eye.z) + 0.5);
@@ -1455,6 +1541,26 @@ impl Game {
                 paints: PAINTS.iter().map(|(n, c)| Paint { color: to_srgb(c.unwrap_or(self.def.body.color)), name: n.to_uppercase() }).collect(),
                 paint: self.paint,
                 row: self.garage_row,
+                tune: self.tuning.then(|| {
+                    let vals = self.tune();
+                    // wheels and springs come in pairs: point at the one on the side we can see
+                    let mut a = tuning::anchor(&self.def, self.tune_sel);
+                    if a.x * (state.rot.inverse() * (cam.eye - state.pos)).x < 0.0 {
+                        a.x = -a.x;
+                    }
+                    let part = state.pos + state.rot * a;
+                    TuneHud {
+                        car: split_car_name(&self.def.name).0.to_uppercase(),
+                        rows: tuning::KNOBS
+                            .iter()
+                            .zip(&vals)
+                            .map(|(k, &v)| TuneRow { name: k.name.to_uppercase(), low: k.low.into(), high: k.high.into(), help: k.help.into(), value: v })
+                            .collect(),
+                        steps: tuning::STEPS,
+                        sel: self.tune_sel,
+                        anchor: self.renderer.as_ref().and_then(|r| r.project(&cam, part)),
+                    }
+                }),
             }),
             Screen::Settings | Screen::Playing => None,
         };
@@ -1796,7 +1902,7 @@ fn main() {
             car = Some(a);
             continue;
         }
-        let d = demo.get_or_insert(Demo { secs: 12.0, shot: "shot.png".into(), tod: 0, rain: false, camera: 0, speed: 24.0, weave: 0.0, look: Vec2::ZERO, menu: false, wander: 0.0, quality: None, hud: None, free: false, screen: None, at: None, stage: None, car: None, paint: None, mouse: None, damage: None });
+        let d = demo.get_or_insert(Demo { secs: 12.0, shot: "shot.png".into(), tod: 0, rain: false, camera: 0, speed: 24.0, weave: 0.0, look: Vec2::ZERO, menu: false, wander: 0.0, quality: None, hud: None, free: false, screen: None, at: None, stage: None, car: None, paint: None, mouse: None, damage: None, tune: None });
         let mut num = || it.next().and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.0);
         match a.as_str() {
             "--secs" => d.secs = num(),
@@ -1818,6 +1924,10 @@ fn main() {
             "--settings" => d.screen = Some(Screen::Settings),
             "--stages" => d.screen = Some(Screen::Stages),
             "--garage" => d.screen = Some(Screen::Garage),
+            "--tune" => {
+                d.screen = Some(Screen::Garage);
+                d.tune = Some(num() as usize);
+            }
             "--stage" => d.stage = Some(num() as usize),
             "--car" => d.car = Some(num() as usize),
             "--paint" => d.paint = Some(num() as usize),
