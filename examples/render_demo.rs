@@ -1,0 +1,268 @@
+//! Render demo: a fake car drifts in circles. Usage:
+//!   cargo run --example render_demo -- [--secs N] [--screenshot out.png] [--t SECONDS] [--debug] [--no-controls] [--view chase|side|front|top] [--size WxH]
+#![allow(dead_code)]
+#[path = "../src/car_def.rs"]
+mod car_def;
+#[path = "../src/common.rs"]
+mod common;
+#[path = "../src/deform.rs"]
+mod deform;
+#[path = "../src/world.rs"]
+mod world;
+#[path = "../src/render.rs"]
+mod render;
+
+use std::sync::Arc;
+use std::time::Instant;
+
+use glam::{Quat, Vec3};
+use winit::application::ApplicationHandler;
+use winit::event::WindowEvent;
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
+use winit::window::{Window, WindowId};
+
+use common::{VehicleState, WheelState};
+use render::{Camera, Renderer};
+
+struct Args {
+    secs: Option<f32>,
+    shot: Option<String>,
+    t: f32,
+    debug: bool,
+    controls: bool,
+    view: String,
+    size: (u32, u32),
+    car: String,
+}
+
+fn fake_state(def: &car_def::CarDef, world: &world::World, t: f32) -> VehicleState {
+    use common::Ground;
+    let speed = 22.0f32;
+    let n = world.centerline.len();
+    let u = t * speed / world.length * n as f32;
+    let at = |u: f32| world.centerline[u as usize % n].lerp(world.centerline[(u as usize + 1) % n], u.fract());
+    let (a, b) = (at(u), at(u + 2.0));
+    let vel_dir = (b - a).normalize();
+    let yaw = (-vel_dir.x).atan2(-vel_dir.z) + 0.12;
+    let up = world.normal(a.x, a.z);
+    let rot = Quat::from_rotation_arc(Vec3::Y, up) * Quat::from_rotation_y(yaw);
+    let pos = Vec3::new(a.x, world::World::height(world, a.x, a.z), a.z) + up * def.body.cg_height;
+    let vel = vel_dir * speed;
+    let mut s = VehicleState::default();
+    s.pos = pos;
+    s.rot = rot;
+    s.vel = vel;
+    s.speed_kmh = speed * 3.6;
+    s.rpm = 4200.0 + 3300.0 * (0.5 + 0.5 * (t * 0.8).sin());
+    s.gear = 3;
+    s.throttle = 0.8;
+    let zf = -def.body.cg_to_front_axle;
+    let zr = zf + def.body.wheelbase;
+    let r = def.tires.radius;
+    let local = [
+        Vec3::new(-def.body.track_front * 0.5, -def.body.cg_height + r, zf),
+        Vec3::new(def.body.track_front * 0.5, -def.body.cg_height + r, zf),
+        Vec3::new(-def.body.track_rear * 0.5, -def.body.cg_height + r, zr),
+        Vec3::new(def.body.track_rear * 0.5, -def.body.cg_height + r, zr),
+    ];
+    for i in 0..4 {
+        let front = i < 2;
+        s.wheels[i] = WheelState {
+            pos: pos + rot * local[i],
+            steer_angle: if front { -0.35 } else { 0.0 },
+            spin_angle: speed / r * t,
+            compression: 0.03,
+            load: if i % 2 == 1 { 5200.0 } else { 2600.0 },
+            slip_ratio: if front { 0.04 } else { 0.18 },
+            slip_angle: if front { 0.10 } else { 0.22 },
+            on_ground: true,
+            ..Default::default()
+        };
+    }
+    s
+}
+
+fn camera(view: &str, s: &VehicleState, t: f32) -> Camera {
+    let fwd = s.rot * -Vec3::Z;
+    let right = s.rot * Vec3::X;
+    let c = s.pos;
+    let (eye, target) = match view {
+        "side" => (c + right * 7.0 + Vec3::Y * 0.9, c),
+        "front" => (c + fwd * 6.0 + right * 2.5 + Vec3::Y * 1.0, c),
+        "top" => (c + Vec3::Y * 30.0 + Vec3::Z * 0.01, c),
+        "rear" => (c - fwd * 7.0 + right * 2.2 + Vec3::Y * 1.4, c),
+        _ => (c - fwd * 7.5 + Vec3::Y * 2.4 - right * 1.0, c + fwd * 3.0),
+    };
+    let _ = t;
+    Camera { eye, target, fov_y_deg: 55.0 }
+}
+
+struct App {
+    args: Args,
+    def: car_def::CarDef,
+    world: world::World,
+    window: Option<Arc<Window>>,
+    renderer: Option<Renderer>,
+    start: Instant,
+    frames: u32,
+}
+
+impl ApplicationHandler for App {
+    fn resumed(&mut self, el: &ActiveEventLoop) {
+        if self.window.is_some() {
+            return;
+        }
+        let attrs = Window::default_attributes().with_title("render_demo").with_inner_size(winit::dpi::PhysicalSize::new(self.args.size.0, self.args.size.1));
+        let window = Arc::new(el.create_window(attrs).unwrap());
+        let mut r = Renderer::new(window.clone(), &self.def, &self.world);
+        r.set_debug(self.args.debug);
+        r.set_controls_visible(self.args.controls);
+        r.set_hud_input(0.8, 0.0, -0.4);
+        if let Some(path) = self.args.shot.clone() {
+            r.resize(self.args.size.0, self.args.size.1);
+            // warm up skid marks / filters
+            let steps = (self.args.t * 60.0) as i32;
+            let mut s = fake_state(&self.def, &self.world, 0.0);
+            for i in 0..=steps {
+                s = fake_state(&self.def, &self.world, i as f32 / 60.0);
+                r.step_effects(&s);
+            }
+            let cam = camera(&self.args.view, &s, self.args.t);
+            for _ in 0..40 {
+                let _ = r.capture(&s, &cam);
+            }
+            let (w, h, px) = r.capture(&s, &cam);
+            write_png(&path, w, h, &px);
+            println!("wrote {path} ({w}x{h})");
+            el.exit();
+            return;
+        }
+        self.renderer = Some(r);
+        self.window = Some(window);
+        self.start = Instant::now();
+    }
+
+    fn window_event(&mut self, el: &ActiveEventLoop, _id: WindowId, ev: WindowEvent) {
+        match ev {
+            WindowEvent::CloseRequested => el.exit(),
+            WindowEvent::Resized(sz) => {
+                if let Some(r) = &mut self.renderer {
+                    r.resize(sz.width, sz.height);
+                }
+            }
+            WindowEvent::RedrawRequested => {
+                let t = self.start.elapsed().as_secs_f32();
+                if let Some(secs) = self.args.secs {
+                    if t > secs {
+                        println!("ran {} frames in {:.2}s", self.frames, t);
+                        el.exit();
+                        return;
+                    }
+                }
+                let s = fake_state(&self.def, &self.world, t);
+                let cam = camera(&self.args.view, &s, t);
+                if let Some(r) = &mut self.renderer {
+                    r.render(&s, &cam);
+                }
+                self.frames += 1;
+                if let Some(w) = &self.window {
+                    w.request_redraw();
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn main() {
+    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
+    let mut a = Args { secs: None, shot: None, t: 6.0, debug: false, controls: true, view: "chase".into(), size: (1600, 900), car: "assets/cars/rally.toml".into() };
+    let mut it = std::env::args().skip(1);
+    while let Some(arg) = it.next() {
+        match arg.as_str() {
+            "--secs" => a.secs = it.next().and_then(|v| v.parse().ok()),
+            "--screenshot" => a.shot = it.next(),
+            "--t" => a.t = it.next().and_then(|v| v.parse().ok()).unwrap_or(6.0),
+            "--debug" => a.debug = true,
+            "--no-controls" => a.controls = false,
+            "--car" => a.car = it.next().unwrap_or_default(),
+            "--view" => a.view = it.next().unwrap_or_default(),
+            "--size" => {
+                if let Some(v) = it.next() {
+                    if let Some((w, h)) = v.split_once('x') {
+                        a.size = (w.parse().unwrap_or(1600), h.parse().unwrap_or(900));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let def = car_def::CarDef::load(&a.car).expect("load car");
+    let el = EventLoop::new().unwrap();
+    el.set_control_flow(ControlFlow::Poll);
+    let mut app = App { args: a, def, world: world::World::generate(7), window: None, renderer: None, start: Instant::now(), frames: 0 };
+    el.run_app(&mut app).unwrap();
+}
+
+// ---- tiny PNG writer (stored deflate blocks)
+fn crc32(data: &[u8], mut c: u32) -> u32 {
+    static mut TABLE: [u32; 256] = [0; 256];
+    #[allow(static_mut_refs)]
+    unsafe {
+        if TABLE[1] == 0 {
+            for n in 0..256u32 {
+                let mut v = n;
+                for _ in 0..8 {
+                    v = if v & 1 != 0 { 0xEDB88320 ^ (v >> 1) } else { v >> 1 };
+                }
+                TABLE[n as usize] = v;
+            }
+        }
+        for &b in data {
+            c = TABLE[((c ^ b as u32) & 0xff) as usize] ^ (c >> 8);
+        }
+    }
+    c
+}
+
+fn chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
+    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    out.extend_from_slice(kind);
+    out.extend_from_slice(data);
+    let c = crc32(data, crc32(kind, 0xFFFF_FFFF)) ^ 0xFFFF_FFFF;
+    out.extend_from_slice(&c.to_be_bytes());
+}
+
+fn write_png(path: &str, w: u32, h: u32, rgba: &[u8]) {
+    let mut raw = Vec::with_capacity((w * h * 3 + h) as usize);
+    for y in 0..h as usize {
+        raw.push(0);
+        for x in 0..w as usize {
+            let i = (y * w as usize + x) * 4;
+            raw.extend_from_slice(&rgba[i..i + 3]);
+        }
+    }
+    let mut z = vec![0x78, 0x01];
+    let mut chunks = raw.chunks(65535).peekable();
+    while let Some(c) = chunks.next() {
+        z.push(if chunks.peek().is_none() { 1 } else { 0 });
+        z.extend_from_slice(&(c.len() as u16).to_le_bytes());
+        z.extend_from_slice(&(!(c.len() as u16)).to_le_bytes());
+        z.extend_from_slice(c);
+    }
+    let (mut a, mut b) = (1u32, 0u32);
+    for &v in &raw {
+        a = (a + v as u32) % 65521;
+        b = (b + a) % 65521;
+    }
+    z.extend_from_slice(&((b << 16) | a).to_be_bytes());
+    let mut out = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+    let mut ihdr = Vec::new();
+    ihdr.extend_from_slice(&w.to_be_bytes());
+    ihdr.extend_from_slice(&h.to_be_bytes());
+    ihdr.extend_from_slice(&[8, 2, 0, 0, 0]);
+    chunk(&mut out, b"IHDR", &ihdr);
+    chunk(&mut out, b"IDAT", &z);
+    chunk(&mut out, b"IEND", &[]);
+    std::fs::write(path, out).unwrap();
+}

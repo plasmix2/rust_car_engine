@@ -1,0 +1,301 @@
+// ---------------------------------------------------------------- meshes: car, wheels, props
+// Material id in col.w: 0 livery paint (col.rgb = reference position), 1 glass, 2 headlamp, 3 tail lamp,
+// 4 tyre, 5 bare metal, 6 black trim, 7 props, 8 plain paint, 9 cabin, 10 caliper, 11 lettering.
+// Body instance tint: rgb = paint colour, w = lamps: brake(0..15) + 16 * reverse + 32 * night(0..15).
+struct MIn {
+    @location(0) pos: vec3<f32>,
+    @location(1) nrm: vec3<f32>,
+    @location(2) col: vec4<f32>,
+    @location(3) m0: vec4<f32>,
+    @location(4) m1: vec4<f32>,
+    @location(5) m2: vec4<f32>,
+    @location(6) m3: vec4<f32>,
+    @location(7) tint: vec4<f32>,
+};
+struct MOut {
+    @builtin(position) clip: vec4<f32>,
+    @location(0) wpos: vec3<f32>,
+    @location(1) nrm: vec3<f32>,
+    @location(2) col: vec4<f32>,
+    @location(3) @interpolate(flat) tint: vec4<f32>,
+    @location(4) onrm: vec3<f32>,
+};
+
+@vertex
+fn vs_mesh(i: MIn) -> MOut {
+    var m = mat4x4<f32>(i.m0, i.m1, i.m2, i.m3);
+    if (i.col.w > 9.5 && i.col.w < 10.5) {
+        // calipers ride on the wheel matrix but must not spin
+        let bz = normalize(cross(i.m0.xyz, vec3<f32>(0.0, 1.0, 0.0)));
+        m = mat4x4<f32>(i.m0, vec4<f32>(cross(bz, i.m0.xyz), 0.0), vec4<f32>(bz, 0.0), i.m3);
+    }
+    var wp = m * vec4<f32>(i.pos, 1.0);
+    // a loaded tyre flattens against the ground and its sidewall bulges out (tint.w = squash in metres)
+    if (i.col.w > 3.5 && i.col.w < 4.5 && i.tint.w > 0.0) {
+        let low = m[3].y - g.shadow_c.z + i.tint.w;
+        if (wp.y < low) { wp.y = low; }
+        let near = smoothstep(0.10, 0.0, wp.y - low);
+        wp += vec4<f32>(i.m0.xyz * sign(i.pos.x) * near * i.tint.w * 0.55, 0.0);
+    }
+    let s2 = vec3<f32>(dot(m[0].xyz, m[0].xyz), dot(m[1].xyz, m[1].xyz), dot(m[2].xyz, m[2].xyz));
+    let m3 = mat3x3<f32>(m[0].xyz, m[1].xyz, m[2].xyz);
+    var o: MOut;
+    o.wpos = wp.xyz;
+    o.nrm = normalize(m3 * (i.nrm / s2));
+    o.col = i.col;
+    o.tint = i.tint;
+    o.onrm = i.nrm;
+    o.clip = g.view_proj * wp;
+    return o;
+}
+
+// ---- little distance-field font: strokes in a 1 x 1 box per glyph
+fn seg(p: vec2<f32>, a: vec2<f32>, b: vec2<f32>) -> f32 {
+    let d = b - a;
+    return length(p - a - d * clamp(dot(p - a, d) / dot(d, d), 0.0, 1.0));
+}
+fn poly6(p: vec2<f32>, a: vec2<f32>, b: vec2<f32>, c: vec2<f32>, d: vec2<f32>) -> f32 {
+    return min(seg(p, a, b), min(seg(p, b, c), seg(p, c, d)));
+}
+// 0 A, 1 P, 2 E, 3 X, 4 '0', 5 '7'
+fn glyph(id: i32, p: vec2<f32>) -> f32 {
+    let v = vec2<f32>(p.x, p.y);
+    switch id {
+        case 0: { return min(poly6(v, vec2<f32>(0.0, 0.0), vec2<f32>(0.5, 1.0), vec2<f32>(0.5, 1.0), vec2<f32>(1.0, 0.0)), seg(v, vec2<f32>(0.2, 0.32), vec2<f32>(0.8, 0.32))); }
+        case 1: { return min(poly6(v, vec2<f32>(0.1, 0.0), vec2<f32>(0.1, 1.0), vec2<f32>(0.75, 1.0), vec2<f32>(0.95, 0.85)), poly6(v, vec2<f32>(0.95, 0.85), vec2<f32>(0.95, 0.58), vec2<f32>(0.75, 0.43), vec2<f32>(0.1, 0.43))); }
+        case 2: { return min(poly6(v, vec2<f32>(0.9, 0.0), vec2<f32>(0.1, 0.0), vec2<f32>(0.1, 1.0), vec2<f32>(0.9, 1.0)), seg(v, vec2<f32>(0.1, 0.5), vec2<f32>(0.75, 0.5))); }
+        case 3: { return min(seg(v, vec2<f32>(0.0, 0.0), vec2<f32>(1.0, 1.0)), seg(v, vec2<f32>(0.0, 1.0), vec2<f32>(1.0, 0.0))); }
+        case 4: { return min(min(poly6(v, vec2<f32>(0.2, 0.0), vec2<f32>(0.8, 0.0), vec2<f32>(1.0, 0.15), vec2<f32>(1.0, 0.85)), poly6(v, vec2<f32>(1.0, 0.85), vec2<f32>(0.8, 1.0), vec2<f32>(0.2, 1.0), vec2<f32>(0.0, 0.85))), poly6(v, vec2<f32>(0.0, 0.85), vec2<f32>(0.0, 0.15), vec2<f32>(0.0, 0.15), vec2<f32>(0.2, 0.0))); }
+        default: { return poly6(v, vec2<f32>(0.0, 1.0), vec2<f32>(1.0, 1.0), vec2<f32>(0.95, 0.85), vec2<f32>(0.35, 0.0)); }
+    }
+}
+/// Signed distance to "APEX"; p spans 0..1 x 0..1 over the word, in glyph heights.
+fn word_apex(p: vec2<f32>) -> f32 {
+    let x = p.x * 4.0;
+    let i = clamp(i32(floor(x)), 0, 3);
+    let q = vec2<f32>((x - f32(i) - 0.16) / 0.68, (p.y - 0.12) / 0.76);
+    return glyph(i, vec2<f32>(q.x - (q.y - 0.5) * 0.12, q.y));
+}
+/// Distance to a big slanted "07", p in metres from its centre, h = height in metres.
+fn num07(p: vec2<f32>, h: f32) -> f32 {
+    let q = vec2<f32>(p.x - p.y * 0.16, p.y) / h + vec2<f32>(0.0, 0.5);
+    let w = 0.54;
+    let a = (q - vec2<f32>(-0.66, 0.0)) / vec2<f32>(w, 1.0);
+    let b = (q - vec2<f32>(0.12, 0.0)) / vec2<f32>(w, 1.0);
+    // glyph strokes are measured in a box w wide, so undo the squash for even strokes
+    return min(glyph_w(4, a, w), glyph_w(5, b, w)) * h;
+}
+fn glyph_w(id: i32, p: vec2<f32>, w: f32) -> f32 {
+    let s = vec2<f32>(w, 1.0);
+    let v = p * s;
+    if (id == 4) {
+        let d = abs(v - vec2<f32>(w * 0.5, 0.5)) - vec2<f32>(w * 0.5, 0.5);
+        // chamfered box outline
+        let c = (d.x + d.y + 0.16) * 0.7071;
+        return abs(max(max(d.x, d.y), c));
+    }
+    return min(seg(v, vec2<f32>(0.0, 1.0), vec2<f32>(w, 1.0)), seg(v, vec2<f32>(w, 1.0), vec2<f32>(w * 0.38, 0.0)));
+}
+
+/// 1 inside (d < 0), 0 outside, antialiased over pixel size px.
+fn cov(d: f32, px: f32) -> f32 { return clamp(0.5 - d / max(px, 1e-5), 0.0, 1.0); }
+
+/// Deepen a paint colour so it survives a sun of 5 and the tone curve without going pastel.
+fn rich(c: vec3<f32>) -> vec3<f32> {
+    let l = dot(c, vec3<f32>(0.2126, 0.7152, 0.0722));
+    return max(mix(vec3<f32>(l), c, 1.18), vec3<f32>(0.0)) * 0.45;
+}
+
+struct Skin { base: vec3<f32>, dirt: f32, seam: f32 };
+
+/// Colour of the painted shell. rp: reference position, n: body-space normal, px: metres per pixel.
+fn livery(rp: vec3<f32>, n: vec3<f32>, px: f32, paint: vec3<f32>) -> Skin {
+    let white = vec3<f32>(0.60, 0.60, 0.58);
+    let hot = vec3<f32>(0.80, 0.16, 0.012);
+    let deep = paint * 0.25;
+    let ax = abs(rp.x);
+    let top = n.y > 0.55 && rp.y > 0.70;
+    var c = paint;
+
+    // bands that lean back through the whole body, so they meet across every edge
+    let s = rp.z + 0.85 * (rp.y - 0.2);
+    let ahead = rp.z < 2.9;
+    if (ahead) {
+        c = mix(c, deep, cov(max(s - 2.30, 1.78 - s), px));
+        c = mix(c, white, cov(max(s - 2.66, 2.24 - s), px));
+        c = mix(c, hot, cov(max(s - 2.80, 2.69 - s), px));
+    }
+    if (rp.z > 2.7 && rp.y > 1.2 && ax > 0.70) {
+        // wing end plates
+        c = mix(c, white, cov(max(s - 4.12, 3.96 - s), px));
+        c = mix(c, hot, cov(max(s - 4.24, 4.14 - s), px));
+    }
+    // lower edge: dark sill sweep rising to the front wheel
+    let sweep = rp.y - (0.30 + 0.05 * rp.z);
+    if (!top) { c = mix(c, deep, cov(max(sweep, rp.y - 0.46), px) * step(-0.3, rp.z) * step(rp.z, 2.2)); }
+
+    // bonnet and nose: a white blade that narrows towards the screen
+    if (rp.z < 0.55 && rp.y < 1.02) {
+        let half = 0.06 + 0.20 * clamp((0.40 - rp.z) / 1.15, 0.0, 1.0);
+        let e = ax - half;
+        c = mix(c, white, cov(e, px));
+        c = mix(c, hot, cov(abs(e - 0.045) - 0.022, px));
+    }
+    // tailgate chevron
+    if (n.z > 0.4 && rp.z > 2.95 && rp.y > 0.632 && rp.y < 0.86) {
+        let t = rp.y + 0.50 * ax;
+        c = mix(c, white, cov(max(t - 1.035, 0.965 - t), px));
+        c = mix(c, hot, cov(max(t - 0.950, 0.915 - t), px));
+    }
+    // numbers: doors, roof
+    if (abs(n.x) > 0.5 && rp.y < 0.98) {
+        let u = (rp.z - 1.06) * -sign(rp.x);
+        let d = num07(vec2<f32>(u, rp.y - 0.655), 0.30);
+        c = mix(c, deep, cov(d - 0.052, px));
+        c = mix(c, white, cov(d - 0.034, px));
+    }
+    if (top && rp.y > 1.3 && rp.z > 1.85) {
+        let d = num07(vec2<f32>(rp.x, 2.31 - rp.z), 0.44);
+        c = mix(c, white, cov(d - 0.046, px));
+    }
+
+    // panel gaps
+    var gap = 10.0;
+    if (abs(n.x) > 0.35 && rp.y < 1.0 && rp.y > 0.2) {
+        let q = vec2<f32>(rp.z, rp.y);
+        gap = poly6(q, vec2<f32>(0.62, 1.0), vec2<f32>(0.57, 0.50), vec2<f32>(0.66, 0.26), vec2<f32>(1.62, 0.26));
+        gap = min(gap, poly6(q, vec2<f32>(1.64, 1.0), vec2<f32>(1.62, 0.26), vec2<f32>(1.96, 0.26), vec2<f32>(2.06, 0.46)));
+        gap = min(gap, poly6(q, vec2<f32>(2.18, 0.72), vec2<f32>(2.36, 0.90), vec2<f32>(2.42, 1.02), vec2<f32>(2.42, 1.02)));
+        // fuel flap
+        gap = min(gap, abs(max(abs(q.x - 2.62), abs(q.y - 0.935)) - 0.045) + select(0.0, 1.0, rp.x < 0.0));
+    }
+    if (top && rp.y < 1.0 && rp.z < 0.6) { gap = abs(ax - (0.60 + 0.055 * rp.z)); }
+    if (n.z > 0.4 && rp.z > 2.95 && rp.y > 0.3) {
+        gap = min(abs(ax - 0.655 + (rp.y - 0.64) * 0.12) + select(0.0, 1.0, rp.y < 0.63), abs(rp.y - 0.625));
+    }
+    let seam = cov(gap - 0.0045, px) * clamp(0.02 / px, 0.0, 1.0);
+
+    // gravel dust: low down, behind each wheel, all over the tail
+    let q = vec2<f32>(rp.z * 1.0 + rp.x * 0.83, rp.y + rp.x * 0.21);
+    let grain = vnoise(q * vec2<f32>(6.0, 9.0)) * 0.35 + vnoise(q * 24.0) * 0.35 + vnoise(q * 75.0) * 0.30;
+    let plume = max(exp(-pow((rp.z - 0.62) * 2.2, 2.0)), exp(-pow((rp.z - 3.15) * 2.0, 2.0)));
+    let amount = smoothstep(0.78, 0.18, rp.y) * (0.55 + 0.40 * plume);
+    let dirt = smoothstep(0.50, 0.80, amount + (grain - 0.5) * 0.9) * 0.96 + smoothstep(0.70, 0.05, rp.y) * 0.12;
+    var o: Skin;
+    o.base = c;
+    o.dirt = clamp(dirt, 0.0, 0.96);
+    o.seam = seam;
+    return o;
+}
+
+fn lamps(w: f32) -> vec3<f32> {
+    let k = u32(w + 0.5);
+    return vec3<f32>(f32(k & 15u) / 15.0, f32((k >> 4u) & 1u), f32(k >> 5u) / 15.0);
+}
+
+/// Lacquer over colour: saturated diffuse, sharp sky reflection, tight sun glint.
+fn clearcoat(base: vec3<f32>, dirt: f32, N: vec3<f32>, V: vec3<f32>, sun: vec3<f32>, amb: vec3<f32>, ao: f32) -> vec3<f32> {
+    let L = g.sun_dir.xyz;
+    let nl = max(dot(N, L), 0.0);
+    let nv = max(dot(N, V), 0.0);
+    let gloss = 1.0 - dirt;
+    let fres = (0.035 + 0.80 * pow(1.0 - nv, 5.0)) * gloss * gloss;
+    let albedo = mix(base, vec3<f32>(0.112, 0.087, 0.044), dirt);
+    let spec = ggx(N, V, L, 0.10, 0.04) * 0.55 * gloss + ggx(N, V, L, 0.38, 0.04) * 0.20 * gloss * gloss;
+    return albedo * (sun * nl + amb) * (1.0 - fres) + env(reflect(-V, N)) * fres * mix(0.4, 1.0, ao) + min(sun * spec, vec3<f32>(9.0));
+}
+
+@fragment
+fn fs_mesh(in: MOut) -> @location(0) vec4<f32> {
+    // paint carries its position in col.rgb, so this is metres per pixel on the panel
+    let px = max(length(fwidth(in.col.rgb)) * 0.75, 1e-4);
+    let N = normalize(in.nrm);
+    let V = normalize(g.eye.xyz - in.wpos);
+    let L = g.sun_dir.xyz;
+    let hl = headlight(in.wpos, N);
+    let sun = g.sun_color.rgb * sun_shadow(in.wpos, N) * cloud_shadow(in.wpos.xz);
+    let nl = max(dot(N, L), 0.0);
+    let nv = max(dot(N, V), 0.0);
+    let R = reflect(-V, N);
+    let mid = i32(in.col.w + 0.5);
+    let up = in.wpos.y - g.shadow_b.z;
+    let ao = select(mix(0.35, 1.0, smoothstep(0.0, 0.6, up)), 1.0, mid == 7);
+    let amb = ambient(N) * ao;
+    let lamp = lamps(in.tint.w);
+    var col = vec3<f32>(0.0);
+    var alpha = 1.0;
+    switch mid {
+        case 0: {
+            let k = livery(in.col.rgb, normalize(in.onrm), px, rich(in.tint.rgb));
+            col = clearcoat(k.base, k.dirt, N, V, sun, amb, ao) * (1.0 - 0.85 * k.seam);
+        }
+        case 1: {
+            let fr = clamp(0.05 + 0.75 * pow(1.0 - nv, 4.0), 0.0, 1.0);
+            alpha = 0.58 + 0.42 * fr;
+            col = (vec3<f32>(0.006, 0.008, 0.010) * (sun * nl + amb) + env(R) * fr + min(sun * ggx(N, V, L, 0.07, 0.04), vec3<f32>(10.0))) / alpha;
+        }
+        case 2: {
+            let face = 0.45 + 0.55 * nv;
+            if (in.col.r > 0.5) {
+                // lamp: a silvery reflector by day, a lit lens at night
+                let pod = in.col.g;
+                let day = env(R) * mix(0.25, 0.55, pod) + sun * ggx(N, V, L, 0.25, 0.3) * 0.5 + 0.06;
+                col = day * face + vec3<f32>(17.0, 15.0, 11.5) * lamp.z * face;
+            } else {
+                col = vec3<f32>(2.5, 2.7, 3.0) * (0.75 + 1.6 * lamp.z) * face;
+            }
+        }
+        case 3: {
+            let face = 0.5 + 0.5 * nv;
+            let shine = env(R) * (0.04 + 0.5 * pow(1.0 - nv, 5.0)) + sun * ggx(N, V, L, 0.12, 0.04) * 0.4;
+            if (in.col.r > 1.5) {
+                col = vec3<f32>(0.10) * (sun * nl + amb) + vec3<f32>(5.0, 5.0, 4.8) * lamp.y * face;
+            } else if (in.col.r > 0.5) {
+                col = vec3<f32>(0.10, 0.003, 0.002) * (sun * nl + amb) + vec3<f32>(1.0, 0.030, 0.016) * (0.16 + 0.9 * lamp.z + 9.0 * lamp.x) * face;
+            } else {
+                col = vec3<f32>(0.07, 0.003, 0.002) * (sun * nl + amb) + vec3<f32>(1.0, 0.025, 0.012) * (0.03 + 0.35 * lamp.z + 1.4 * lamp.x) * face;
+            }
+            col += shine;
+        }
+        case 4: {
+            col = in.col.rgb * (sun * nl + amb) + sun * ggx(N, V, L, 0.75, 0.04) * 0.25;
+        }
+        case 5: {
+            let alb = in.col.rgb;
+            col = alb * (sun * nl * 0.45 + amb * 0.55 + env(R) * 0.35 * ao + min(sun * ggx(N, V, L, 0.30, 0.9) * 0.5, vec3<f32>(6.0)));
+        }
+        case 6: {
+            let fres = 0.04 + 0.5 * pow(1.0 - nv, 5.0);
+            let dust = smoothstep(0.55, 0.10, up) * 0.35;
+            col = mix(in.col.rgb, vec3<f32>(0.16, 0.12, 0.08), dust) * (sun * nl + amb) + env(R) * fres * 0.6 * ao + min(sun * ggx(N, V, L, 0.45, 0.04) * 0.4, vec3<f32>(3.0));
+        }
+        case 7: {
+            let base = in.col.rgb * in.tint.rgb;
+            let fres = 0.04 + 0.96 * pow(1.0 - nv, 5.0);
+            col = base * (sun * nl + amb + hl) + sun * ggx(N, V, L, 0.6, 0.04) * 0.25 + env(R) * fres * 0.1;
+        }
+        case 8: { col = clearcoat(in.col.rgb, smoothstep(0.5, 0.1, up) * 0.4, N, V, sun, amb, ao); }
+        case 9: { col = in.col.rgb * (sun * nl + amb * 1.1) + sun * ggx(N, V, L, 0.6, 0.04) * 0.1; }
+        case 10: { col = clearcoat(in.col.rgb, 0.35, N, V, sun, amb * 0.6, ao); }
+        default: {
+            let w = 1.0 / 4.0;
+            if (in.col.b > 1.5) {
+                // rally plate: white card, dark figures, coloured edge
+                let p = in.col.rg;
+                let m = (p - 0.5) * vec2<f32>(0.40, 0.10);
+                var c = vec3<f32>(0.62, 0.62, 0.60);
+                c = mix(c, vec3<f32>(0.80, 0.16, 0.012), step(p.x, 0.16));
+                let a = word_apex(vec2<f32>((p.x - 0.22) / 0.44, (p.y - 0.2) / 0.6));
+                c = mix(c, vec3<f32>(0.012), cov(a - 0.13, 0.10));
+                c = mix(c, vec3<f32>(0.012), cov(num07(m - vec2<f32>(0.135, 0.0), 0.058) - 0.0065, px * 0.25));
+                col = clearcoat(c, 0.25, N, V, sun, amb, ao);
+            } else {
+                let d = word_apex(in.col.rg) - 0.15;
+                if (d > 0.0) { discard; }
+                col = clearcoat(vec3<f32>(0.60, 0.60, 0.58), 0.0, N, V, sun, amb, ao);
+            }
+        }
+    }
+    col = apply_fog(col, in.wpos);
+    return vec4<f32>(finish(col, in.clip.xy), alpha);
+}

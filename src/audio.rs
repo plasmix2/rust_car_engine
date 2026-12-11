@@ -1,0 +1,719 @@
+//! Procedural game audio.
+//!
+//!   game thread  : [`AudioEngine`] -> [`director::Director`] (parameters + one-off events)
+//!                      | atomics (continuous values) and a lock-free SPSC ring (events)
+//!   audio thread : [`Mixer`] = engine.rs + tires.rs + world.rs + voice.rs -> reverb -> limiter
+//!
+//! The audio callback takes no locks, allocates nothing and cannot panic on bad input.
+//! All loudness decisions live in [`MIX`] below. Sub-modules use explicit paths so this file can
+//! also be pulled into an example with `#[path]`.
+use crate::car_def::CarDef;
+use crate::common::{Env, Sfx, VehicleState};
+use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use cpal::{FromSample, SampleFormat, SizedSample};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::time::Instant;
+
+#[path = "audio/director.rs"]
+pub mod director;
+#[path = "audio/dsp.rs"]
+pub mod dsp;
+#[path = "audio/engine.rs"]
+pub mod engine;
+#[path = "audio/tires.rs"]
+pub mod tires;
+#[path = "audio/voice.rs"]
+pub mod voice;
+#[path = "audio/world.rs"]
+pub mod world;
+
+use director::{Director, Event, Params};
+use dsp::*;
+
+// ---------------------------------------------------------------------------------------------
+// THE MIX TABLE. Everything in dB. Turn things up or down here.
+// ---------------------------------------------------------------------------------------------
+pub struct Mix {
+    pub master: f32,
+    // engine
+    pub exhaust: f32,
+    pub intake: f32,
+    pub mechanical: f32,
+    pub turbo: f32,
+    pub blow_off: f32,
+    pub gear_whine: f32,
+    // tyres
+    pub stones: f32, // individual crunches
+    pub roar: f32,   // rolling noise bed
+    pub slide: f32,  // ploughing and spray
+    pub wet: f32,
+    // car body
+    pub body: f32, // thumps, pings, crashes, gear clunks
+    pub rattle: f32,
+    pub brakes: f32,
+    pub horn: f32,
+    // world
+    pub wind: f32,
+    pub rain_outside: f32,
+    pub rain_roof: f32,
+    pub thunder: f32,
+    pub birds: f32,
+    pub crickets: f32,
+    pub breeze: f32,
+    pub reverb: f32,
+    // on top
+    pub sfx: f32,
+    pub voice: f32,
+    /// How far the engine / everything else drop while the co-driver talks.
+    pub duck_engine: f32,
+    pub duck_rest: f32,
+    /// In-car camera: level of outside sounds, of the added cabin boom, and boosts for gear whine and body knocks.
+    pub cabin_outside: f32,
+    pub cabin_boom: f32,
+    pub cabin_gear: f32,
+    pub cabin_body: f32,
+}
+pub const MIX: Mix = Mix {
+    master: 1.0,
+    exhaust: -7.5,
+    intake: -16.0,
+    mechanical: -31.0,
+    turbo: -28.0,
+    blow_off: -12.0,
+    gear_whine: -32.0,
+    stones: -11.0,
+    roar: -21.0,
+    slide: -21.5,
+    wet: -18.0,
+    body: -10.0,
+    rattle: -24.0,
+    brakes: -26.0,
+    horn: -14.0,
+    wind: -22.0,
+    rain_outside: -22.0,
+    rain_roof: -18.0,
+    thunder: -8.0,
+    birds: -23.0,
+    crickets: -30.0,
+    breeze: -27.0,
+    reverb: -14.0,
+    sfx: -14.0,
+    voice: -2.0,
+    duck_engine: -8.0,
+    duck_rest: -4.0,
+    cabin_outside: -5.0,
+    cabin_boom: -6.0,
+    cabin_gear: 4.0,
+    cabin_body: 3.0,
+};
+
+/// Control-rate block length in frames.
+const SUB: usize = 32;
+
+// ---------------------------------------------------------------------------------------------
+// Reverb: tree-line echoes plus a short diffuse tail
+// ---------------------------------------------------------------------------------------------
+struct Reverb {
+    line: Line,
+    taps: [[(usize, f32); 5]; 2],
+    lp: [Lp; 2],
+    fdn: [Line; 4],
+    fl: [usize; 4],
+    flp: [Lp; 4],
+    forest: f32,
+}
+impl Reverb {
+    fn new(sr: f32) -> Self {
+        let t = |s: f32| ((s * sr) as usize).max(1);
+        let fl = [t(0.0531), t(0.0617), t(0.0733), t(0.0871)];
+        Reverb {
+            line: Line::new(t(0.4)),
+            taps: [
+                [(t(0.023), 0.45), (t(0.047), -0.38), (t(0.083), 0.34), (t(0.131), 0.28), (t(0.214), 0.22)],
+                [(t(0.029), 0.45), (t(0.041), -0.36), (t(0.097), 0.33), (t(0.149), 0.27), (t(0.187), 0.23)],
+            ],
+            lp: [Lp::new(2600.0, sr); 2],
+            fdn: [Line::new(fl[0]), Line::new(fl[1]), Line::new(fl[2]), Line::new(fl[3])],
+            fl,
+            flp: [Lp::new(2200.0, sr); 4],
+            forest: 0.0,
+        }
+    }
+    fn clear(&mut self) {
+        self.line.clear();
+        self.fdn.iter_mut().for_each(|l| l.clear());
+        self.lp.iter_mut().chain(self.flp.iter_mut()).for_each(|l| l.y = 0.0);
+    }
+    #[inline]
+    fn tick(&mut self, x: f32) -> [f32; 2] {
+        let mut o = [0.0; 2];
+        for c in 0..2 {
+            let mut s = 0.0;
+            for (d, g) in self.taps[c] {
+                s += self.line.read(d) * g;
+            }
+            o[c] = self.lp[c].tick(s) * (0.15 + 0.85 * self.forest);
+        }
+        self.line.push(x + 1e-18);
+        let mut y = [0.0; 4];
+        for i in 0..4 {
+            y[i] = self.flp[i].tick(self.fdn[i].read(self.fl[i]));
+        }
+        let half = 0.5 * (y[0] + y[1] + y[2] + y[3]);
+        let fb = 0.55 + 0.2 * self.forest;
+        for i in 0..4 {
+            self.fdn[i].push(x * 0.35 + fb * (y[i] - half));
+        }
+        o[0] += 0.5 * (y[0] + y[2]);
+        o[1] += 0.5 * (y[1] + y[3]);
+        o
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Mixer: the whole synthesiser, hardware independent and deterministic
+// ---------------------------------------------------------------------------------------------
+
+/// Bits for `Mixer::solo`, used to measure layers separately.
+#[allow(dead_code)]
+pub mod layer {
+    pub const ENGINE: u32 = 1;
+    pub const TURBO: u32 = 2;
+    pub const GEAR: u32 = 4;
+    pub const TIRES: u32 = 8;
+    pub const BODY: u32 = 16;
+    pub const WORLD: u32 = 32;
+    pub const VOICE: u32 = 64;
+    pub const SFX: u32 = 128;
+}
+
+/// `MIX` as linear gains.
+struct G {
+    exhaust: f32,
+    intake: f32,
+    mech: f32,
+    turbo: f32,
+    bov: f32,
+    gear: f32,
+    stones: f32,
+    roar: f32,
+    slide: f32,
+    wet: f32,
+    body: f32,
+    rattle: f32,
+    brakes: f32,
+    horn: f32,
+    wind: f32,
+    rain_out: f32,
+    rain_roof: f32,
+    thunder: f32,
+    birds: f32,
+    crickets: f32,
+    breeze: f32,
+    reverb: f32,
+    sfx: f32,
+    voice: f32,
+    master: f32,
+}
+
+pub struct Mixer {
+    sr: f32,
+    eng: engine::Engine,
+    tires: tires::Tires,
+    world: world::World,
+    voice: voice::Voice,
+    rev: Reverb,
+    p: Params,
+    g: G,
+    solo: u32,
+    /// Skip the limiter (measurements only).
+    raw: bool,
+    talk: f32,
+    duck: [f32; 2],
+    master: f32,
+    run: f32,
+    inside: f32,
+    c_out: f32,
+    c_boom: f32,
+    c_gear: f32,
+    c_body: f32,
+    cab: [Svf; 2],
+    boom: Svf,
+    dc: [Lp; 2],
+    // limiter
+    look: [Line; 2],
+    look_n: usize,
+    env: f32,
+    lim: f32,
+    lim_rel: f32,
+    lim_atk: f32,
+}
+
+impl Mixer {
+    pub fn new(car: &CarDef, sr: f32, clips: Vec<Vec<f32>>) -> Self {
+        let m = &MIX;
+        let look_n = ((0.0015 * sr) as usize).max(2);
+        let eg = sane(car.audio.engine_gain, 1.0).clamp(0.0, 4.0);
+        Mixer {
+            sr,
+            eng: engine::Engine::new(engine::Tuning::from_car(car), sr),
+            tires: tires::Tires::new(sr),
+            world: world::World::new(sr),
+            voice: voice::Voice::new(clips, sr),
+            rev: Reverb::new(sr),
+            p: Params { master: 1.0, rpm: car.engine.idle_rpm, ..Default::default() },
+            g: G {
+                exhaust: db(m.exhaust) * eg,
+                intake: db(m.intake) * eg,
+                mech: db(m.mechanical),
+                turbo: db(m.turbo),
+                bov: db(m.blow_off),
+                gear: db(m.gear_whine),
+                stones: db(m.stones),
+                roar: db(m.roar),
+                slide: db(m.slide),
+                wet: db(m.wet),
+                body: db(m.body),
+                rattle: db(m.rattle),
+                brakes: db(m.brakes),
+                horn: db(m.horn),
+                wind: db(m.wind),
+                rain_out: db(m.rain_outside),
+                rain_roof: db(m.rain_roof),
+                thunder: db(m.thunder),
+                birds: db(m.birds),
+                crickets: db(m.crickets),
+                breeze: db(m.breeze),
+                reverb: db(m.reverb),
+                sfx: db(m.sfx),
+                voice: db(m.voice),
+                master: db(m.master),
+            },
+            solo: !0,
+            raw: false,
+            talk: 0.0,
+            duck: [1.0; 2],
+            master: 1.0,
+            run: 0.0,
+            inside: 0.0,
+            c_out: 1.0,
+            c_boom: 0.0,
+            c_gear: 1.0,
+            c_body: 1.0,
+            cab: [Svf::new(18000.0, 0.7, sr); 2],
+            boom: Svf::new(88.0, 1.2, sr),
+            dc: [Lp::new(12.0, sr); 2],
+            look: [Line::new(look_n), Line::new(look_n)],
+            look_n,
+            env: 0.0,
+            lim: 1.0,
+            lim_rel: 1.0 - alpha(0.18, 1.0 / sr),
+            lim_atk: alpha(0.0004, 1.0 / sr),
+        }
+    }
+
+    pub fn set_params(&mut self, p: &Params) {
+        self.p = p.sanitized();
+    }
+    pub fn voice_pending(&self) -> f32 {
+        self.voice.pending()
+    }
+
+    pub fn event(&mut self, e: Event) {
+        let paused = self.p.paused > 0.5;
+        match e {
+            Event::Sfx(Sfx::Thunder) if paused => {}
+            Event::Sfx(s) => self.world.sfx(s),
+            Event::Voice(i) => self.voice.push(i),
+            Event::VoiceFlush => self.voice.flush(),
+            _ if paused => {}
+            Event::Thump(w, a) => self.world.thump(a.min(2.0), if w & 1 == 0 { -1.0 } else { 1.0 }),
+            Event::Bottom(w, a) => self.world.bottom(a.min(2.0), if w & 1 == 0 { -1.0 } else { 1.0 }),
+            Event::Land(a) => self.world.land(a.min(2.0)),
+            Event::Crash(a) => self.world.crash(a),
+            Event::Handbrake(on) => self.world.handbrake(on),
+            Event::Clunk(a) => self.world.clunk(a.min(2.0)),
+            Event::Shift => {
+                self.eng.shift();
+                self.world.shift();
+            }
+        }
+    }
+
+    fn control(&mut self, n: usize) {
+        let dt = n as f32 / self.sr;
+        let p = self.p;
+        let a = |t| alpha(t, dt);
+        self.master += a(0.03) * (p.master - self.master);
+        self.run = if p.paused > 0.5 { (self.run - dt / 0.15).max(0.0) } else { (self.run + dt / 0.25).min(1.0) };
+        if self.run <= 0.0 {
+            return;
+        }
+        self.inside += a(0.08) * (p.inside - self.inside);
+        let wi = self.inside;
+        let speaking = self.voice.active();
+        self.talk += a(if speaking { 0.05 } else { 0.25 }) * ((speaking as u8) as f32 - self.talk);
+        self.duck = [db(MIX.duck_engine * self.talk), db(MIX.duck_rest * self.talk)];
+        self.c_out = db(MIX.cabin_outside * wi);
+        self.c_boom = db(MIX.cabin_boom) * wi;
+        self.c_gear = db(MIX.cabin_gear * wi);
+        self.c_body = db(MIX.cabin_body * wi);
+        for f in self.cab.iter_mut() {
+            f.set(18000.0 * (1700.0f32 / 18000.0).powf(wi), 0.65, self.sr);
+        }
+        self.rev.forest += a(0.3) * (p.forest - self.rev.forest);
+
+        self.eng.control(
+            &engine::EngIn { rpm: p.rpm, throttle: p.throttle, load: p.load, cut: p.cut, boost: p.boost, speed: p.speed, gear: p.gear },
+            dt,
+        );
+        let w: [tires::WheelIn; 4] =
+            std::array::from_fn(|i| tires::WheelIn { load: p.load4[i], slip: p.slip4[i], surface: p.surf4[i], contact: p.con4[i] });
+        if let Some(e) = self.tires.control(&w, p.speed, p.wet, dt) {
+            self.world.ping(e);
+        }
+        self.world.control(
+            &world::WorldIn {
+                speed: p.speed,
+                brake: p.brake,
+                rough: p.rough * (p.speed / 3.0).min(1.0),
+                grounded: p.grounded,
+                rain: p.rain,
+                night: p.night,
+                inside: wi,
+                forest: p.forest,
+                horn: p.horn,
+            },
+            dt,
+        );
+    }
+
+    fn reset(&mut self) {
+        self.eng.reset();
+        self.tires.reset();
+        self.world.reset();
+        self.rev.clear();
+        self.cab.iter_mut().for_each(|f| f.reset());
+        self.boom.reset();
+        self.dc.iter_mut().for_each(|f| f.y = 0.0);
+        self.look.iter_mut().for_each(|l| l.clear());
+        self.env = 0.0;
+        self.lim = 1.0;
+    }
+
+    /// One stereo frame of everything except the jingles.
+    #[inline]
+    fn world_frame(&mut self) -> [f32; 2] {
+        let g = &self.g;
+        let solo = self.solo;
+        let on = |bit: u32| if solo & bit != 0 { 1.0f32 } else { 0.0 };
+        let (l_eng, l_tur, l_gear) = (on(layer::ENGINE), on(layer::TURBO), on(layer::GEAR));
+        let (l_tire, l_body, l_world) = (on(layer::TIRES), on(layer::BODY), on(layer::WORLD));
+        let e = self.eng.tick();
+        let t = self.tires.tick();
+        let w = self.world.tick();
+        let wi = self.inside;
+        let [de, dr] = self.duck;
+
+        let exhaust = e.exhaust * g.exhaust * l_eng * de;
+        let mech = e.mech * g.mech * l_eng * de;
+        let mono_ext = exhaust
+            + e.intake * g.intake * l_eng * de
+            + mech * (1.0 - 0.6 * wi)
+            + (e.turbo * g.turbo + e.bov * g.bov) * l_tur * de
+            + (w.brake * g.brakes + w.horn * g.horn) * l_body * dr;
+        let boom = self.boom.bp(exhaust) * self.c_boom;
+        let mono_int = boom
+            + e.gear * g.gear * self.c_gear * l_gear * de
+            + mech * 0.8 * wi
+            + w.rattle * g.rattle * l_body * (0.3 + 0.7 * wi) * dr;
+
+        // echoes: only what is loud and outside
+        let send = exhaust
+            + (0.5 * (w.ext[0] + w.ext[1]) * g.body + w.horn * g.horn) * l_body
+            + 0.2 * (t.crunch[0] + t.crunch[1]) * g.stones * l_tire
+            + (0.4 * w.thunder[0] * g.thunder + 1.2 * (w.birds[0] + w.birds[1]) * g.birds) * l_world;
+        let rv = self.rev.tick(send);
+
+        let mut o = [0.0; 2];
+        for c in 0..2 {
+            let tire = t.crunch[c] * g.stones + t.roar[c] * g.roar + t.slide[c] * g.slide + t.wet[c] * g.wet;
+            let amb = w.wind[c] * g.wind
+                + w.rain_out[c] * g.rain_out
+                + w.thunder[c] * g.thunder
+                + w.birds[c] * g.birds
+                + w.crickets[c] * g.crickets
+                + w.breeze[c] * g.breeze;
+            let ext = mono_ext + (tire * l_tire + w.ext[c] * g.body * l_body + amb * l_world) * dr + rv[c] * g.reverb;
+            // cabin: outside sounds have to come through the bodywork
+            let ext = if wi > 0.01 { self.cab[c].lp(ext) * self.c_out } else { ext };
+            let int = mono_int + (w.int[c] * g.body * self.c_body * l_body + w.rain_roof[c] * g.rain_roof * wi * l_world) * dr;
+            o[c] = ext + int;
+        }
+        let v = self.voice.tick() * g.voice * on(layer::VOICE);
+        [o[0] + v, o[1] + v]
+    }
+
+    /// Render interleaved stereo (even length; a trailing odd sample is zeroed).
+    pub fn render(&mut self, out: &mut [f32]) {
+        let frames = out.len() / 2;
+        if out.len() % 2 == 1 {
+            if let Some(l) = out.last_mut() {
+                *l = 0.0;
+            }
+        }
+        let g_sfx = if self.solo & layer::SFX != 0 { self.g.sfx } else { 0.0 };
+        let mut done = 0;
+        while done < frames {
+            let n = (frames - done).min(SUB);
+            let run0 = self.run;
+            self.control(n);
+            let drun = (self.run - run0) / n as f32;
+            let m = self.master * self.g.master;
+            let mut bad = false;
+            for i in 0..n {
+                let mut x = [0.0; 2];
+                if self.run > 0.0 || run0 > 0.0 {
+                    let r = run0 + drun * i as f32;
+                    x = self.world_frame().map(|v| v * r);
+                }
+                let s = self.world.sfx_tick() * g_sfx;
+                for c in 0..2 {
+                    x[c] = (x[c] + s) * m;
+                    x[c] -= self.dc[c].tick(x[c]);
+                }
+                let y = if self.raw { x } else { self.limit(x) };
+                bad |= !(y[0].is_finite() && y[1].is_finite());
+                out[2 * (done + i)] = y[0];
+                out[2 * (done + i) + 1] = y[1];
+            }
+            if bad {
+                self.reset();
+                out[2 * done..2 * (done + n)].fill(0.0);
+            }
+            done += n;
+        }
+    }
+
+    /// Look-ahead peak limiter, then a soft knee that can never exceed 0.98.
+    #[inline]
+    fn limit(&mut self, x: [f32; 2]) -> [f32; 2] {
+        const THR: f32 = 0.82;
+        let pk = x[0].abs().max(x[1].abs());
+        self.env = pk.max(self.env * self.lim_rel);
+        let want = if self.env > THR { THR / self.env } else { 1.0 };
+        let k = if want < self.lim { self.lim_atk } else { 0.02 };
+        self.lim += k * (want - self.lim);
+        let mut o = [0.0; 2];
+        for c in 0..2 {
+            let d = self.look[c].read(self.look_n) * self.lim;
+            self.look[c].push(x[c]);
+            let a = d.abs();
+            o[c] = if a <= 0.85 { d } else { d.signum() * (0.85 + 0.13 * ((a - 0.85) / 0.13).tanh()) };
+        }
+        o
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Lock-free mailbox between the threads
+// ---------------------------------------------------------------------------------------------
+const RING: usize = 128;
+struct Shared {
+    params: [AtomicU32; Params::N],
+    slots: [AtomicU64; RING],
+    head: AtomicUsize,  // written by the game thread
+    tail: AtomicUsize,  // written by the audio thread
+    pending: AtomicU32, // seconds of co-driver speech still queued (f32 bits)
+}
+impl Shared {
+    fn new() -> Self {
+        Shared {
+            params: [const { AtomicU32::new(0) }; Params::N],
+            slots: [const { AtomicU64::new(0) }; RING],
+            head: AtomicUsize::new(0),
+            tail: AtomicUsize::new(0),
+            pending: AtomicU32::new(0),
+        }
+    }
+    fn store(&self, p: &Params) {
+        for (a, v) in self.params.iter().zip(p.to_array()) {
+            a.store(v.to_bits(), Ordering::Relaxed);
+        }
+    }
+    fn load(&self) -> Params {
+        let mut a = [0.0; Params::N];
+        for (v, s) in a.iter_mut().zip(&self.params) {
+            *v = f32::from_bits(s.load(Ordering::Relaxed));
+        }
+        Params::from_array(&a)
+    }
+    /// Game thread only. Events are dropped when the ring is full.
+    fn push(&self, e: Event) {
+        let h = self.head.load(Ordering::Relaxed);
+        if h.wrapping_sub(self.tail.load(Ordering::Acquire)) < RING {
+            self.slots[h % RING].store(e.pack(), Ordering::Relaxed);
+            self.head.store(h.wrapping_add(1), Ordering::Release);
+        }
+    }
+    /// Audio thread only.
+    fn pop(&self) -> Option<Event> {
+        loop {
+            let t = self.tail.load(Ordering::Relaxed);
+            if t == self.head.load(Ordering::Acquire) {
+                return None;
+            }
+            let e = self.slots[t % RING].load(Ordering::Relaxed);
+            self.tail.store(t.wrapping_add(1), Ordering::Release);
+            if let Some(e) = Event::unpack(e) {
+                return Some(e);
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Public interface
+// ---------------------------------------------------------------------------------------------
+pub struct AudioEngine {
+    shared: Arc<Shared>,
+    director: Director,
+    last: Option<Instant>,
+    params: Params,
+    horn: bool,
+    master: f32,
+    paused: bool,
+    _stream: cpal::Stream,
+}
+
+fn build_stream<T>(device: &cpal::Device, cfg: cpal::StreamConfig, shared: Arc<Shared>, mut mixer: Mixer) -> Result<cpal::Stream, cpal::Error>
+where
+    T: SizedSample + FromSample<f32>,
+{
+    let ch = (cfg.channels as usize).max(1);
+    let mut scratch = [0.0f32; 512];
+    device.build_output_stream(
+        cfg,
+        move |data: &mut [T], _: &cpal::OutputCallbackInfo| {
+            for chunk in data.chunks_mut(256 * ch) {
+                mixer.set_params(&shared.load());
+                while let Some(e) = shared.pop() {
+                    mixer.event(e);
+                }
+                let n = chunk.len() / ch;
+                let buf = &mut scratch[..2 * n];
+                mixer.render(buf);
+                for (frame, s) in chunk.chunks_mut(ch).zip(buf.chunks_exact(2)) {
+                    for (c, v) in frame.iter_mut().enumerate() {
+                        *v = match (ch, c) {
+                            (1, _) => T::from_sample(0.5 * (s[0] + s[1])),
+                            (_, 0) => T::from_sample(s[0]),
+                            (_, 1) => T::from_sample(s[1]),
+                            _ => T::EQUILIBRIUM,
+                        };
+                    }
+                }
+            }
+            shared.pending.store(mixer.voice_pending().to_bits(), Ordering::Relaxed);
+        },
+        |e| eprintln!("audio stream error: {e}"),
+        None,
+    )
+}
+
+#[allow(dead_code)]
+impl AudioEngine {
+    /// Returns None if no audio device is available (the game must still run).
+    pub fn new(car: &CarDef) -> Option<Self> {
+        let fail = |what: String| {
+            eprintln!("audio: {what}; running silent");
+            None
+        };
+        let Some(device) = cpal::default_host().default_output_device() else {
+            return fail("no default output device".into());
+        };
+        let supported = match device.default_output_config() {
+            Ok(c) => c,
+            Err(e) => return fail(format!("no output config: {e}")),
+        };
+        let fmt = supported.sample_format();
+        let cfg: cpal::StreamConfig = supported.into();
+        let sr = cfg.sample_rate as f32;
+        let mixer = Mixer::new(car, sr, voice::load_clips(&car.audio.sample_dir, sr));
+        let shared = Arc::new(Shared::new());
+        let params = Params { master: 1.0, rpm: car.engine.idle_rpm, ..Default::default() };
+        shared.store(&params);
+        let (d, sh) = (&device, shared.clone());
+        let stream = match fmt {
+            SampleFormat::F32 => build_stream::<f32>(d, cfg, sh, mixer),
+            SampleFormat::I16 => build_stream::<i16>(d, cfg, sh, mixer),
+            SampleFormat::U16 => build_stream::<u16>(d, cfg, sh, mixer),
+            SampleFormat::I32 => build_stream::<i32>(d, cfg, sh, mixer),
+            SampleFormat::U32 => build_stream::<u32>(d, cfg, sh, mixer),
+            SampleFormat::I8 => build_stream::<i8>(d, cfg, sh, mixer),
+            SampleFormat::U8 => build_stream::<u8>(d, cfg, sh, mixer),
+            SampleFormat::F64 => build_stream::<f64>(d, cfg, sh, mixer),
+            other => return fail(format!("unsupported sample format {other:?}")),
+        };
+        let stream = match stream {
+            Ok(s) => s,
+            Err(e) => return fail(format!("failed to build stream: {e}")),
+        };
+        if let Err(e) = stream.play() {
+            return fail(format!("failed to start stream: {e}"));
+        }
+        Some(AudioEngine { shared, director: Director::new(car), last: None, params, horn: false, master: 1.0, paused: false, _stream: stream })
+    }
+
+    /// Once per frame.
+    pub fn update(&mut self, s: &VehicleState, env: &Env) {
+        let now = Instant::now();
+        let dt = self.last.map_or(0.016, |t| (now - t).as_secs_f32());
+        self.last = Some(now);
+        let sh = &self.shared;
+        self.params = self.director.step(s, env, dt, &mut |e| sh.push(e));
+        self.publish();
+    }
+
+    pub fn sfx(&mut self, s: Sfx) {
+        self.shared.push(Event::Sfx(s));
+    }
+
+    /// Queue co-driver words. If more than two seconds of older notes are still waiting they are
+    /// stale by now and get dropped (the word being spoken finishes).
+    pub fn say(&mut self, words: &[&str]) {
+        if f32::from_bits(self.shared.pending.load(Ordering::Relaxed)) > 2.0 {
+            self.shared.push(Event::VoiceFlush);
+        }
+        for id in words.iter().filter_map(|w| voice::word_id(w)).take(10) {
+            self.shared.push(Event::Voice(id));
+        }
+    }
+
+    pub fn set_horn(&mut self, on: bool) {
+        self.horn = on;
+        self.publish();
+    }
+    /// 0..1
+    pub fn set_master(&mut self, v: f32) {
+        self.master = sane(v, 1.0).clamp(0.0, 1.0);
+        self.publish();
+    }
+    /// Fade the world and the co-driver to silence and freeze them. Jingles and UiTick still play.
+    pub fn set_paused(&mut self, on: bool) {
+        self.paused = on;
+        self.publish();
+    }
+
+    fn publish(&mut self) {
+        self.params.horn = self.horn as u8 as f32;
+        self.params.master = self.master;
+        self.params.paused = self.paused as u8 as f32;
+        self.shared.store(&self.params);
+    }
+}
+
+#[cfg(test)]
+#[path = "audio/tests.rs"]
+mod tests;

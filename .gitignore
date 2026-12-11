@@ -1,0 +1,5 @@
+/target*/
+/dist/
+/saves/
+*.lap
+apex_error.txt

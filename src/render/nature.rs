@@ -1,0 +1,602 @@
+//! Outdoor scene data: physically based sky table, terrain mesh, low-poly trees, rocks, grass.
+use bytemuck::{Pod, Zeroable};
+use glam::{Mat4, Quat, Vec3, Vec4};
+
+use super::geom::{Instance, MeshBuilder, Vertex, M_PROP};
+use crate::world::{World, CELL, HALF_EXTENT, N, ROAD_HALF_WIDTH};
+
+// ------------------------------------------------------------------------------------------ sky
+pub const SKY_W: u32 = 256;
+pub const SKY_H: u32 = 96;
+
+pub struct Sky {
+    /// RGBA16F texels: azimuth across, sqrt(elevation) down (row 0 = horizon).
+    pub texels: Vec<u16>,
+    pub sun_color: Vec3,
+    pub amb_up: Vec3,
+    pub amb_down: Vec3,
+}
+
+fn f16(v: f32) -> u16 {
+    let v = v.clamp(0.0, 60000.0);
+    if v < 6.2e-5 {
+        return 0;
+    }
+    let b = v.to_bits();
+    let e = ((b >> 23) & 0xff) as i32 - 112;
+    ((e as u16) << 10) | ((b >> 13) & 0x3ff) as u16
+}
+
+/// Signed half float.
+pub fn f16s(v: f32) -> u16 {
+    f16(v.abs()) | if v < 0.0 { 0x8000 } else { 0 }
+}
+
+fn exp3(v: Vec3) -> Vec3 {
+    Vec3::new((-v.x).exp(), (-v.y).exp(), (-v.z).exp())
+}
+
+const RE: f32 = 6_360_000.0;
+const RA: f32 = 6_420_000.0;
+const HR: f32 = 7994.0;
+const HM: f32 = 1200.0;
+const BR: Vec3 = Vec3::new(5.8e-6, 13.5e-6, 33.1e-6);
+const BM: f32 = 7.0e-6;
+const BO: Vec3 = Vec3::new(0.65e-6, 1.88e-6, 0.085e-6);
+
+fn exit_dist(o: Vec3, d: Vec3) -> f32 {
+    let b = o.dot(d);
+    let c = o.length_squared() - RA * RA;
+    -b + (b * b - c).max(0.0).sqrt()
+}
+
+/// Optical depths (rayleigh, mie, ozone) along a ray to the edge of the atmosphere.
+fn optical(o: Vec3, d: Vec3, n: usize) -> Vec3 {
+    let ds = exit_dist(o, d) / n as f32;
+    let mut s = Vec3::ZERO;
+    for i in 0..n {
+        let h = (o + d * (ds * (i as f32 + 0.5))).length() - RE;
+        let h = h.max(0.0);
+        s += Vec3::new((-h / HR).exp(), (-h / HM).exp(), (1.0 - ((h - 25_000.0) / 15_000.0).abs()).max(0.0)) * ds;
+    }
+    s
+}
+
+fn extinction(od: Vec3) -> Vec3 {
+    exp3(BR * od.x + Vec3::splat(BM * 1.1 * od.y) + BO * od.z)
+}
+
+fn scatter(dir: Vec3, sun: Vec3, e: f32) -> Vec3 {
+    let o = Vec3::new(0.0, RE + 200.0, 0.0);
+    let n = 28;
+    let far = exit_dist(o, dir);
+    let mu = dir.dot(sun);
+    let pr = 0.0597 * (1.0 + mu * mu);
+    let g = 0.76f32;
+    let pm = 0.1194 * (1.0 - g * g) * (1.0 + mu * mu) / ((2.0 + g * g) * (1.0 + g * g - 2.0 * g * mu).powf(1.5));
+    let (mut od, mut sum) = (Vec3::ZERO, Vec3::ZERO);
+    let mut t0 = 0.0f32;
+    for i in 0..n {
+        // quadratic step distribution: most detail in the dense air near the ground
+        let t1 = far * ((i + 1) as f32 / n as f32).powi(2);
+        let ds = t1 - t0;
+        let p = o + dir * (t0 + t1) * 0.5;
+        t0 = t1;
+        let h = (p.length() - RE).max(0.0);
+        let rho = Vec3::new((-h / HR).exp(), (-h / HM).exp(), (1.0 - ((h - 25_000.0) / 15_000.0).abs()).max(0.0)) * ds;
+        od += rho;
+        let tr = extinction(od - rho * 0.5 + optical(p, sun, 8));
+        // the isotropic term approximates light that has scattered more than once
+        sum += tr * (BR * (rho.x * (pr + 0.028)) + Vec3::splat(BM * rho.y * (pm + 0.02)));
+    }
+    sum * e
+}
+
+/// Time-of-day presets.
+pub struct Tod {
+    pub name: &'static str,
+    pub sun: Vec3,
+    pub energy: f32,
+    pub tint: Vec3,
+    pub night: f32,
+}
+pub fn tods() -> [Tod; 4] {
+    let t = |name, x: f32, y: f32, z: f32, energy, tint, night| Tod { name, sun: Vec3::new(x, y, z).normalize(), energy, tint, night };
+    [
+        t("MORNING", 0.58, 0.42, -0.62, 22.0, Vec3::ONE, 0.0),
+        t("MIDDAY", 0.35, 0.95, -0.40, 19.0, Vec3::ONE, 0.0),
+        t("SUNSET", -0.78, 0.14, -0.55, 26.0, Vec3::new(1.08, 0.98, 0.95), 0.0),
+        t("NIGHT", 0.42, 0.55, 0.50, 0.95, Vec3::new(0.55, 0.82, 1.25), 1.0),
+    ]
+}
+
+pub fn build_sky(tod: &Tod) -> Sky {
+    let sun = tod.sun;
+    let e = tod.energy;
+    let mut texels = Vec::with_capacity((SKY_W * SKY_H * 4) as usize);
+    let (mut up, mut horizon, mut wsum, mut hsum) = (Vec3::ZERO, Vec3::ZERO, 0.0, 0.0);
+    for j in 0..SKY_H {
+        let v = j as f32 / (SKY_H - 1) as f32;
+        let el = v * v * std::f32::consts::FRAC_PI_2;
+        for i in 0..SKY_W {
+            let az = ((i as f32 + 0.5) / SKY_W as f32 - 0.5) * std::f32::consts::TAU;
+            let d = Vec3::new(el.cos() * az.cos(), el.sin().max(0.002), el.cos() * az.sin()).normalize();
+            let c = scatter(d, sun, e) * tod.tint;
+            texels.extend([f16(c.x), f16(c.y), f16(c.z), f16(1.0)]);
+            // solid-angle and cosine weights (d(el) is proportional to v)
+            let w = el.cos() * el.sin() * v;
+            up += c * w;
+            wsum += w;
+            if el < 0.35 {
+                horizon += c * v;
+                hsum += v;
+            }
+        }
+    }
+    let up = up / wsum;
+    let horizon = horizon / hsum;
+    let sun_color = extinction(optical(Vec3::new(0.0, RE + 200.0, 0.0), sun, 32)) * e / std::f32::consts::PI * tod.tint;
+    let bounce = Vec3::new(0.16, 0.15, 0.08) * (sun_color * sun.y + up);
+    Sky { texels, sun_color, amb_up: up, amb_down: bounce * 0.75 + horizon * 0.08 }
+}
+
+// ------------------------------------------------------------------------------------------ terrain
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+pub struct TerrainVert {
+    pub pos: [f32; 3],
+    pub nxz: [i16; 2],
+}
+
+pub const CHUNK: usize = 100; // cells per chunk side
+pub const CHUNKS: usize = (N - 1) / CHUNK;
+pub const LODS: [usize; 3] = [1, 2, 5];
+
+pub struct Terrain {
+    pub verts: Vec<TerrainVert>,
+    pub idx: Vec<u32>,
+    /// index range per LOD
+    pub lods: Vec<std::ops::Range<u32>>,
+    /// (base_vertex, centre, radius)
+    pub chunks: Vec<(i32, Vec3, f32)>,
+}
+
+pub fn build_terrain(w: &World) -> Terrain {
+    let h = w.height_grid();
+    let mut verts = Vec::with_capacity(N * N * 2);
+    for j in 0..N {
+        for i in 0..N {
+            let (i0, i1) = (i.saturating_sub(1), (i + 1).min(N - 1));
+            let (j0, j1) = (j.saturating_sub(1), (j + 1).min(N - 1));
+            let dx = (h[j * N + i1] - h[j * N + i0]) / ((i1 - i0) as f32 * CELL);
+            let dz = (h[j1 * N + i] - h[j0 * N + i]) / ((j1 - j0) as f32 * CELL);
+            let n = Vec3::new(-dx, 1.0, -dz).normalize();
+            verts.push(TerrainVert {
+                pos: [-HALF_EXTENT + i as f32 * CELL, h[j * N + i], -HALF_EXTENT + j as f32 * CELL],
+                nxz: [(n.x * 32767.0) as i16, (n.z * 32767.0) as i16],
+            });
+        }
+    }
+    // second, lowered copy of the grid: feet of the skirts that hide cracks between LODs
+    for k in 0..N * N {
+        let mut v = verts[k];
+        v.pos[1] -= 2.5;
+        verts.push(v);
+    }
+    let drop = (N * N) as u32;
+    let mut idx = Vec::new();
+    let mut lods = Vec::new();
+    for &st in &LODS {
+        let start = idx.len() as u32;
+        let at = |i: usize, j: usize| (j * N + i) as u32;
+        for j in (0..CHUNK).step_by(st) {
+            for i in (0..CHUNK).step_by(st) {
+                let (a, b, c, d) = (at(i, j), at(i + st, j), at(i, j + st), at(i + st, j + st));
+                idx.extend([a, c, b, b, c, d]);
+            }
+        }
+        for k in (0..CHUNK).step_by(st) {
+            for (a, b) in [(at(k, 0), at(k + st, 0)), (at(k, CHUNK), at(k + st, CHUNK)), (at(0, k), at(0, k + st)), (at(CHUNK, k), at(CHUNK, k + st))] {
+                idx.extend([a, b, a + drop, b, b + drop, a + drop]);
+            }
+        }
+        lods.push(start..idx.len() as u32);
+    }
+    let mut chunks = Vec::new();
+    for cj in 0..CHUNKS {
+        for ci in 0..CHUNKS {
+            let (mut lo, mut hi) = (f32::MAX, f32::MIN);
+            for j in 0..=CHUNK {
+                for i in 0..=CHUNK {
+                    let y = h[(cj * CHUNK + j) * N + ci * CHUNK + i];
+                    lo = lo.min(y);
+                    hi = hi.max(y);
+                }
+            }
+            let half = CHUNK as f32 * CELL * 0.5;
+            let c = Vec3::new(-HALF_EXTENT + (ci as f32 * 2.0 + 1.0) * half, (lo + hi) * 0.5, -HALF_EXTENT + (cj as f32 * 2.0 + 1.0) * half);
+            chunks.push((((cj * N + ci) * CHUNK) as i32, c, (half * half * 2.0 + (hi - lo + 5.0).powi(2) * 0.25).sqrt()));
+        }
+    }
+    Terrain { verts, idx, lods, chunks }
+}
+
+/// RG8 map: R = distance to road centre (0..12.75 m), G = tree canopy occlusion.
+pub fn build_ground_map(w: &World, sun: Vec3) -> Vec<u8> {
+    let mut px: Vec<u8> = w.road_dist_grid().iter().flat_map(|d| [(d.min(12.75) * 20.0) as u8, 0]).collect();
+    for t in &w.trees {
+        let r = 3.6 * t.scale;
+        let (cx, cz) = (t.pos.x - sun.x * 2.0 * t.scale + HALF_EXTENT, t.pos.z - sun.z * 2.0 * t.scale + HALF_EXTENT);
+        let ri = r.ceil() as i32;
+        for dj in -ri..=ri {
+            for di in -ri..=ri {
+                let (i, j) = (cx as i32 + di, cz as i32 + dj);
+                if i < 0 || j < 0 || i >= N as i32 || j >= N as i32 {
+                    continue;
+                }
+                let d = ((i as f32 - cx).powi(2) + (j as f32 - cz).powi(2)).sqrt() / r;
+                let a = (1.0 - d * d).max(0.0) * 170.0;
+                let k = (j as usize * N + i as usize) * 2 + 1;
+                px[k] = (px[k] as f32 + a).min(255.0) as u8;
+            }
+        }
+    }
+    px
+}
+
+// ------------------------------------------------------------------------------------------ plants
+/// Vertex colour alpha for the plant shader.
+const P_BARK: f32 = 0.0;
+const P_LEAF: f32 = 1.0;
+const P_GRASS: f32 = 2.0;
+const P_ROCK: f32 = 3.0;
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+pub struct PlantInst {
+    pub pos: [f32; 3],
+    pub scale: f32,
+    pub yaw: f32,
+    pub tint: [f32; 3],
+}
+
+struct Rng(u32);
+impl Rng {
+    fn f(&mut self) -> f32 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 17;
+        self.0 ^= self.0 << 5;
+        (self.0 & 0x00FF_FFFF) as f32 / 16_777_216.0
+    }
+    fn r(&mut self, a: f32, b: f32) -> f32 {
+        a + (b - a) * self.f()
+    }
+}
+
+fn tri(mb: &mut MeshBuilder, p: [Vec3; 3], out: Vec3, c: [[f32; 3]; 3], kind: f32) {
+    let mut n = (p[1] - p[0]).cross(p[2] - p[0]).normalize_or_zero();
+    if n.dot(out) < 0.0 {
+        n = -n;
+    }
+    for k in 0..3 {
+        mb.idx.push(mb.verts.len() as u32);
+        mb.verts.push(Vertex { pos: p[k].to_array(), nrm: n.to_array(), col: [c[k][0], c[k][1], c[k][2], kind] });
+    }
+}
+
+fn scale3(c: [f32; 3], s: f32) -> [f32; 3] {
+    [c[0] * s, c[1] * s, c[2] * s]
+}
+
+fn trunk(mb: &mut MeshBuilder, r0: f32, r1: f32, h: f32, segs: usize, c: [f32; 3], bands: bool) {
+    let rows = if bands { 6 } else { 1 };
+    for k in 0..rows {
+        let (t0, t1) = (k as f32 / rows as f32, (k + 1) as f32 / rows as f32);
+        let col = if bands && k % 2 == 1 { scale3(c, 0.45) } else { c };
+        for i in 0..segs {
+            let at = |q: usize, t: f32| {
+                let a = q as f32 / segs as f32 * std::f32::consts::TAU;
+                let r = r0 + (r1 - r0) * t;
+                Vec3::new(a.cos() * r, h * t, a.sin() * r)
+            };
+            let (a, b, d, e) = (at(i, t0), at(i + 1, t0), at(i, t1), at(i + 1, t1));
+            let out = (a + b) * Vec3::new(1.0, 0.0, 1.0);
+            tri(mb, [a, b, e], out, [col; 3], P_BARK);
+            tri(mb, [a, e, d], out, [col; 3], P_BARK);
+        }
+    }
+}
+
+/// Conifer: drooping jagged skirts of needles stacked up a trunk.
+fn conifer(layers: usize, points: usize, width: f32, height: f32, c: [f32; 3], seed: u32) -> MeshBuilder {
+    let mut mb = MeshBuilder::default();
+    let mut rng = Rng(seed);
+    trunk(&mut mb, 0.20, 0.05, height * 0.9, 5, [0.085, 0.052, 0.032], false);
+    for l in 0..layers {
+        let f = l as f32 / layers as f32;
+        let y0 = height * (0.13 + 0.80 * f);
+        let r = width * (1.0 - f).powf(0.8) * rng.r(0.9, 1.08) + 0.12;
+        let tip = Vec3::new(rng.r(-0.04, 0.04), y0 + height * (0.30 - 0.08 * f), rng.r(-0.04, 0.04));
+        let spin = rng.r(0.0, 6.28);
+        let n = points * 2;
+        let ring: Vec<Vec3> = (0..n)
+            .map(|i| {
+                let a = spin + i as f32 / n as f32 * std::f32::consts::TAU;
+                let outer = i % 2 == 0;
+                let rr = r * if outer { rng.r(0.9, 1.1) } else { rng.r(0.56, 0.68) };
+                Vec3::new(a.cos() * rr, y0 + if outer { -0.16 * r } else { 0.12 * r } + rng.r(-0.06, 0.06), a.sin() * rr)
+            })
+            .collect();
+        let hub = Vec3::new(0.0, y0 + 0.16 * r, 0.0);
+        for i in 0..n {
+            let (a, b) = (ring[i], ring[(i + 1) % n]);
+            let sh = rng.r(0.85, 1.15);
+            let mid = (a + b) * Vec3::new(0.5, 0.0, 0.5) + Vec3::Y * 0.3;
+            let (ca, cb) = if i % 2 == 0 { (1.35, 0.8) } else { (0.8, 1.35) };
+            tri(&mut mb, [tip, a, b], mid, [scale3(c, 0.75 * sh), scale3(c, ca * sh), scale3(c, cb * sh)], P_LEAF);
+            tri(&mut mb, [hub, a, b], -Vec3::Y, [scale3(c, 0.3), scale3(c, 0.6), scale3(c, 0.6)], P_LEAF);
+        }
+    }
+    mb
+}
+
+fn icosphere(sub: usize) -> Vec<[Vec3; 3]> {
+    let t = (1.0 + 5f32.sqrt()) / 2.0;
+    let v: Vec<Vec3> = [(-1.0, t, 0.0), (1.0, t, 0.0), (-1.0, -t, 0.0), (1.0, -t, 0.0), (0.0, -1.0, t), (0.0, 1.0, t), (0.0, -1.0, -t), (0.0, 1.0, -t), (t, 0.0, -1.0), (t, 0.0, 1.0), (-t, 0.0, -1.0), (-t, 0.0, 1.0)]
+        .iter()
+        .map(|&(x, y, z)| Vec3::new(x, y, z).normalize())
+        .collect();
+    let f = [[0, 11, 5], [0, 5, 1], [0, 1, 7], [0, 7, 10], [0, 10, 11], [1, 5, 9], [5, 11, 4], [11, 10, 2], [10, 7, 6], [7, 1, 8], [3, 9, 4], [3, 4, 2], [3, 2, 6], [3, 6, 8], [3, 8, 9], [4, 9, 5], [2, 4, 11], [6, 2, 10], [8, 6, 7], [9, 8, 1]];
+    let mut tris: Vec<[Vec3; 3]> = f.iter().map(|q| [v[q[0]], v[q[1]], v[q[2]]]).collect();
+    for _ in 0..sub {
+        tris = tris
+            .iter()
+            .flat_map(|&[a, b, c]| {
+                let (ab, bc, ca) = ((a + b).normalize(), (b + c).normalize(), (c + a).normalize());
+                [[a, ab, ca], [ab, b, bc], [ca, bc, c], [ab, bc, ca]]
+            })
+            .collect();
+    }
+    tris
+}
+
+/// Deterministic per-position lumpiness, so shared corners move together and no gaps open.
+fn lump(p: Vec3, k: f32, seed: f32) -> f32 {
+    ((p.x * 3.1 + seed).sin() * (p.y * 2.7 + seed * 1.7).cos() + (p.z * 3.7 - seed).sin()) * 0.5 * k
+}
+
+fn blob(mb: &mut MeshBuilder, c: Vec3, r: Vec3, sub: usize, col: [f32; 3], seed: f32, rough: f32, kind: f32) {
+    for t in icosphere(sub) {
+        let p = t.map(|v| c + v * r * (1.0 + lump(v, rough, seed)));
+        let mid = (t[0] + t[1] + t[2]) / 3.0;
+        let cols = t.map(|v| scale3(col, if kind == P_LEAF { 0.75 + 0.4 * v.y } else { 0.9 + 0.1 * v.y } * (1.0 + lump(mid, 0.18, seed * 2.0))));
+        tri(mb, p, mid, cols, kind);
+    }
+}
+
+fn broadleaf(hi: bool) -> MeshBuilder {
+    let mut mb = MeshBuilder::default();
+    let c = [0.105, 0.125, 0.022];
+    trunk(&mut mb, 0.15, 0.06, 5.2, if hi { 6 } else { 4 }, [0.46, 0.43, 0.38], hi);
+    if hi {
+        for (x, y, z, r, s) in [(0.0, 6.0, 0.0, 1.75, 1.0), (1.05, 4.9, 0.35, 1.25, 2.3), (-0.95, 5.1, -0.45, 1.3, 3.1), (0.1, 4.5, -1.05, 1.1, 4.7), (-0.2, 4.7, 1.05, 1.15, 5.9), (0.15, 7.4, 0.1, 1.15, 7.7)] {
+            blob(&mut mb, Vec3::new(x, y, z), Vec3::new(r, r * 0.95, r), 1, c, s, 0.16, P_LEAF);
+        }
+    } else {
+        blob(&mut mb, Vec3::new(0.0, 5.8, 0.0), Vec3::new(2.0, 2.7, 2.0), 1, c, 1.0, 0.14, P_LEAF);
+    }
+    mb
+}
+
+fn rock() -> MeshBuilder {
+    let mut mb = MeshBuilder::default();
+    blob(&mut mb, Vec3::new(0.0, 0.18, 0.0), Vec3::new(0.62, 0.42, 0.5), 1, [0.21, 0.20, 0.185], 3.3, 0.22, P_ROCK);
+    mb
+}
+
+fn grass() -> MeshBuilder {
+    let mut mb = MeshBuilder::default();
+    let mut rng = Rng(0x51F1_5EED);
+    let (lo, hi) = ([0.035, 0.050, 0.012], [0.125, 0.150, 0.045]);
+    for _ in 0..11 {
+        let a = rng.r(0.0, 6.28);
+        let base = Vec3::new(rng.r(-0.22, 0.22), -0.04, rng.r(-0.22, 0.22));
+        let lean = Vec3::new(a.cos(), 0.0, a.sin()) * rng.r(0.06, 0.24);
+        let side = Vec3::new(-a.sin(), 0.0, a.cos()) * 0.017;
+        let h = rng.r(0.20, 0.46);
+        let mid = base + lean * 0.35 + Vec3::Y * h * 0.6;
+        let tip = base + lean + Vec3::Y * h;
+        let mc = [0, 1, 2].map(|i| lo[i] + (hi[i] - lo[i]) * 0.5);
+        tri(&mut mb, [base - side, base + side, mid + side * 0.7], Vec3::Y, [lo, lo, mc], P_GRASS);
+        tri(&mut mb, [base - side, mid + side * 0.7, mid - side * 0.7], Vec3::Y, [lo, mc, mc], P_GRASS);
+        tri(&mut mb, [mid - side * 0.7, mid + side * 0.7, tip], Vec3::Y, [mc, mc, hi], P_GRASS);
+    }
+    for v in &mut mb.verts {
+        v.nrm = [0.0, 1.0, 0.0];
+    }
+    mb
+}
+
+/// One plant species: near mesh, far mesh, and its instances bucketed into chunks.
+pub struct Species {
+    pub hi: MeshBuilder,
+    pub lo: Option<MeshBuilder>,
+    pub insts: Vec<PlantInst>,
+    /// (instance range, centre, radius)
+    pub chunks: Vec<(std::ops::Range<u32>, Vec3, f32)>,
+    pub lod_dist: f32,
+    pub max_dist: f32,
+    pub shadow_dist: f32,
+}
+
+fn species(hi: MeshBuilder, lo: Option<MeshBuilder>, mut insts: Vec<PlantInst>, cell: f32, tall: f32, lod_dist: f32, max_dist: f32, shadow_dist: f32) -> Species {
+    let key = |p: &PlantInst| ((p.pos[0] / cell).floor() as i32, (p.pos[2] / cell).floor() as i32);
+    insts.sort_by_key(key);
+    let mut chunks = Vec::new();
+    let mut i = 0;
+    while i < insts.len() {
+        let k = key(&insts[i]);
+        let start = i;
+        let (mut lo_y, mut hi_y) = (f32::MAX, f32::MIN);
+        while i < insts.len() && key(&insts[i]) == k {
+            lo_y = lo_y.min(insts[i].pos[1]);
+            hi_y = hi_y.max(insts[i].pos[1] + tall);
+            i += 1;
+        }
+        let c = Vec3::new((k.0 as f32 + 0.5) * cell, (lo_y + hi_y) * 0.5, (k.1 as f32 + 0.5) * cell);
+        let r = (cell * cell * 0.5 + (hi_y - lo_y).powi(2) * 0.25).sqrt() + 3.0;
+        chunks.push((start as u32..i as u32, c, r));
+    }
+    Species { hi, lo, insts, chunks, lod_dist, max_dist, shadow_dist }
+}
+
+pub fn build_plants(w: &World) -> Vec<Species> {
+    let mut rng = Rng(0xA5A5_1234);
+    let mut kinds: [Vec<PlantInst>; 3] = Default::default();
+    for t in &w.trees {
+        let b = rng.r(0.78, 1.2);
+        let tint = if t.kind == 2 {
+            // a few turn autumn yellow / orange
+            let a = if rng.f() < 0.3 { rng.r(0.5, 1.6) } else { rng.r(0.0, 0.3) };
+            [b * (1.0 + a), b * (1.0 + a * 0.25), b * (1.0 - a * 0.2)]
+        } else {
+            [b * rng.r(0.9, 1.2), b, b * rng.r(0.85, 1.1)]
+        };
+        kinds[(t.kind as usize).min(2)].push(PlantInst { pos: t.pos.to_array(), scale: t.scale, yaw: t.yaw, tint });
+    }
+    let (mut tufts, mut rocks) = (Vec::new(), Vec::new());
+    let n = w.centerline.len();
+    for i in 0..n {
+        let (a, b) = (w.centerline[i], w.centerline[(i + 1) % n]);
+        let dir = (b - a).normalize();
+        let side = Vec3::new(-dir.z, 0.0, dir.x).normalize();
+        let place = |off: f32, along: f32| {
+            let p = a + side * off + dir * along;
+            let gi = ((p.x + HALF_EXTENT) / CELL).round().clamp(0.0, (N - 1) as f32) as usize;
+            let gj = ((p.z + HALF_EXTENT) / CELL).round().clamp(0.0, (N - 1) as f32) as usize;
+            (Vec3::new(p.x, w.height(p.x, p.z), p.z), w.road_dist_grid()[gj * N + gi])
+        };
+        for s in [-1.0f32, 1.0] {
+            for _ in 0..95 {
+                let off = ROAD_HALF_WIDTH + 0.6 + 20.0 * rng.f().powf(1.6);
+                let (p, d) = place(s * off, rng.r(0.0, 2.0));
+                let patch = crate::world::fbm(p.x * 0.3, p.z * 0.3, 77, 2);
+                if d < ROAD_HALF_WIDTH + 0.5 + patch * 1.3 {
+                    continue;
+                }
+                let dry = crate::world::fbm(p.x * 0.05, p.z * 0.05, 5, 2);
+                let b = rng.r(0.75, 1.2);
+                tufts.push(PlantInst { pos: p.to_array(), scale: rng.r(0.6, 1.25) * (0.6 + patch), yaw: rng.r(0.0, 6.28), tint: [b * (0.8 + dry * 0.9), b * (0.85 + dry * 0.35), b] });
+            }
+        }
+    }
+    for (p, scale, yaw) in &w.rocks {
+        let g = rng.r(0.8, 1.2);
+        rocks.push(PlantInst { pos: p.to_array(), scale: *scale, yaw: *yaw, tint: [g, g, g] });
+    }
+    let pine = [0.040, 0.070, 0.022];
+    let spruce = [0.026, 0.056, 0.026];
+    let [k0, k1, k2] = kinds;
+    vec![
+        species(conifer(5, 7, 2.3, 8.6, pine, 11), Some(conifer(3, 4, 2.3, 8.6, pine, 11)), k0, 70.0, 15.0, 150.0, 1e9, 130.0),
+        species(conifer(8, 6, 1.9, 9.8, spruce, 29), Some(conifer(4, 4, 1.9, 9.8, spruce, 29)), k1, 70.0, 17.0, 150.0, 1e9, 130.0),
+        species(broadleaf(true), Some(broadleaf(false)), k2, 70.0, 14.0, 130.0, 1e9, 130.0),
+        species(rock(), None, rocks, 70.0, 2.0, 1e9, 260.0, 60.0),
+        species(grass(), None, tufts, 30.0, 0.8, 1e9, 95.0, 0.0),
+    ]
+}
+
+// ------------------------------------------------------------------------------------------ stage dressing
+/// Start gate, built in its own local space (road runs along Z).
+pub fn build_gate() -> MeshBuilder {
+    let mut mb = MeshBuilder::default();
+    let hw = ROAD_HALF_WIDTH + 1.3;
+    for s in [-1.0f32, 1.0] {
+        mb.add_box(Vec3::new(s * hw, 2.2, 0.0), Vec3::new(0.22, 3.2, 0.22), Quat::IDENTITY, [0.05, 0.05, 0.055], M_PROP);
+        mb.add_box(Vec3::new(s * hw, 1.2, 0.0), Vec3::new(0.30, 1.0, 0.30), Quat::IDENTITY, [0.62, 0.05, 0.03], M_PROP);
+    }
+    mb.add_box(Vec3::new(0.0, 5.0, 0.0), Vec3::new(hw + 0.3, 0.5, 0.18), Quat::IDENTITY, [0.62, 0.05, 0.03], M_PROP);
+    for row in 0..2 {
+        for k in 0..18 {
+            let c = if (k + row) % 2 == 0 { [0.8; 3] } else { [0.02; 3] };
+            let x = (k as f32 - 8.5) * 0.5;
+            mb.add_box(Vec3::new(x, 4.87 + row as f32 * 0.26, 0.0), Vec3::new(0.25, 0.13, 0.2), Quat::IDENTITY, c, M_PROP);
+        }
+    }
+    mb
+}
+
+pub fn stage_instances(w: &World) -> (Vec<Instance>, Vec<Instance>) {
+    let white = [1.0; 4];
+    let n = w.centerline.len();
+    let frame = |i: usize| {
+        let d = (w.centerline[(i + 1) % n] - w.centerline[i % n]).normalize();
+        (w.centerline[i % n], d)
+    };
+    let mut posts = Vec::new();
+    for i in (0..n).step_by(8) {
+        let (p, d) = frame(i);
+        let (_, d2) = frame(i + 8);
+        // reflector posts mark the outside of bends (and every so often on straights)
+        let turn = d.x * d2.z - d.z * d2.x;
+        let side = Vec3::new(-d.z, 0.0, d.x).normalize();
+        let s = if turn > 0.06 { -1.0 } else if turn < -0.06 { 1.0 } else if i % 24 == 0 { 1.0 } else { continue };
+        let q = p + side * (s * (ROAD_HALF_WIDTH + 1.0));
+        let yaw = (-d.x).atan2(-d.z);
+        posts.push(Instance::new(Mat4::from_rotation_translation(Quat::from_rotation_y(yaw), Vec3::new(q.x, w.height(q.x, q.z) - 0.1, q.z)), white));
+    }
+    let (p, d) = frame(crate::world::GATE_INDEX);
+    let gate = Instance::new(Mat4::from_rotation_translation(Quat::from_rotation_y((-d.x).atan2(-d.z)), p), white);
+    (posts, vec![gate])
+}
+
+// ------------------------------------------------------------------------------------------ culling
+pub struct Frustum([Vec4; 5]);
+impl Frustum {
+    pub fn new(vp: &Mat4) -> Self {
+        let m = vp.transpose(); // columns are now the rows of vp
+        let (x, y, w) = (m.x_axis, m.y_axis, m.w_axis);
+        Frustum([w + x, w - x, w + y, w - y, w].map(|p| p / p.truncate().length().max(1e-6)))
+    }
+    pub fn sees(&self, c: Vec3, r: f32) -> bool {
+        self.0.iter().all(|p| p.truncate().dot(c) + p.w > -r)
+    }
+}
+
+// ------------------------------------------------------------------------------------------ near-ground patch
+/// Half-size (m) of the finely meshed square around the car where ruts are real geometry.
+pub const PATCH_HALF: f32 = 14.0;
+pub const PATCH_STEP: f32 = 0.125;
+
+/// Vertices are (x offset, skirt flag, z offset).
+pub fn build_patch() -> (Vec<[f32; 3]>, Vec<u32>) {
+    let n = (PATCH_HALF * 2.0 / PATCH_STEP) as usize + 1;
+    let mut v = Vec::with_capacity(n * n + 4 * n);
+    for j in 0..n {
+        for i in 0..n {
+            v.push([i as f32 * PATCH_STEP - PATCH_HALF, 0.0, j as f32 * PATCH_STEP - PATCH_HALF]);
+        }
+    }
+    let mut idx = Vec::with_capacity((n - 1) * (n - 1) * 6);
+    for j in 0..n - 1 {
+        for i in 0..n - 1 {
+            let a = (j * n + i) as u32;
+            let (b, c, d) = (a + 1, a + n as u32, a + n as u32 + 1);
+            idx.extend([a, c, b, b, c, d]);
+        }
+    }
+    for edge in 0..4 {
+        for k in 0..n - 1 {
+            let at = |k: usize| match edge { 0 => k, 1 => (n - 1) * n + k, 2 => k * n, _ => k * n + n - 1 };
+            let (p, q) = (at(k), at(k + 1));
+            let base = v.len() as u32;
+            for src in [p, q] {
+                let mut w = v[src];
+                w[1] = 1.0;
+                v.push(w);
+            }
+            idx.extend([p as u32, q as u32, base, q as u32, base + 1, base]);
+        }
+    }
+    (v, idx)
+}

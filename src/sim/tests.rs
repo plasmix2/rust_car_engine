@@ -1,0 +1,680 @@
+//! Physics validation tests. Run with `cargo test --release -- --nocapture`.
+use super::*;
+
+const DT: f32 = 1.0 / 1000.0;
+
+fn rally() -> CarDef {
+    toml::from_str(include_str!("../../assets/cars/rally.toml")).expect("rally.toml")
+}
+
+fn coupe() -> CarDef {
+    toml::from_str(include_str!("../../assets/cars/coupe.toml")).expect("coupe.toml")
+}
+
+fn run(v: &mut Vehicle, inp: &Input, ground: &dyn Ground, secs: f32) {
+    let n = (secs / DT) as usize;
+    for _ in 0..n { v.step(DT, inp, ground); }
+}
+
+fn finite(v: &Vehicle) -> bool {
+    let s = v.state();
+    s.pos.is_finite() && s.vel.is_finite() && s.rot.is_finite() && s.rpm.is_finite()
+        && s.wheels.iter().all(|w| w.pos.is_finite() && w.load.is_finite() && w.slip_ratio.is_finite() && w.slip_angle.is_finite())
+}
+
+/// Put the car in motion at `speed` m/s in `gear`, wheels and engine in sync.
+fn set_speed(v: &mut Vehicle, speed: f32, gear: i32) {
+    v.vel = Vec3::new(0.0, 0.0, -speed);
+    let r = v.c.radius;
+    for w in v.wheels.iter_mut() { w.omega = speed / r; }
+    v.gear = gear;
+    v.pending = gear;
+    let ratio = v.signed_ratio(gear);
+    v.omega_e = (ratio * speed / r).abs().max(v.c.idle);
+    v.since_shift = 10.0;
+    v.write_state();
+}
+
+fn yaw_rate(v: &Vehicle) -> f32 { (v.quat * v.ang).y }
+
+#[test]
+fn settles_at_rest() {
+    let def = coupe();
+    let g = FlatGround;
+    let mut v = Vehicle::new(&def, Vec3::new(0.0, def.body.cg_height + 0.05, 0.0));
+    let inp = Input { brake: 0.0, ..Default::default() };
+    // handbrake-free neutral-ish: just idle in gear with no input would creep; hold with parking brake
+    let inp = Input { handbrake: 1.0, ..inp };
+    run(&mut v, &inp, &g, 6.0);
+    let p0 = v.state().pos;
+    run(&mut v, &inp, &g, 1.0);
+    let p1 = v.state().pos;
+    let drift = (p1 - p0).length();
+    let st = v.state();
+    let total: f32 = st.wheels.iter().map(|w| w.load).sum();
+    let weight = def.body.mass * G;
+    println!("settle: y={:.4} drift={:.5} mm/s load={:.0} weight={:.0} comp={:?}", st.pos.y, drift * 1000.0, total, weight,
+        st.wheels.iter().map(|w| (w.compression * 1000.0).round()).collect::<Vec<_>>());
+    assert!(drift < 0.001, "drift {drift}");
+    assert!((total - weight).abs() / weight < 0.02);
+    assert!((st.pos.y - def.body.cg_height).abs() < 0.005, "ride height {}", st.pos.y);
+    // pitch/roll level
+    let up = st.rot * Vec3::Y;
+    assert!(up.y > 0.9995);
+    // front/rear load split: front axle carries (wb-a)/wb
+    let f = st.wheels[0].load + st.wheels[1].load;
+    let exp = weight * (def.body.wheelbase - def.body.cg_to_front_axle) / def.body.wheelbase;
+    assert!((f - exp).abs() / exp < 0.02);
+}
+
+#[test]
+fn spawn_at_exact_ride_height_is_stable() {
+    let def = coupe();
+    let g = FlatGround;
+    let mut v = Vehicle::new(&def, Vec3::new(0.0, def.body.cg_height, 0.0));
+    run(&mut v, &Input { handbrake: 1.0, ..Default::default() }, &g, 3.0);
+    assert!((v.state().pos.y - def.body.cg_height).abs() < 0.002);
+}
+
+#[test]
+fn idles_without_stalling_and_creeps_gently() {
+    let def = coupe();
+    let g = FlatGround;
+    let mut v = Vehicle::new(&def, Vec3::new(0.0, def.body.cg_height, 0.0));
+    run(&mut v, &Input::default(), &g, 10.0);
+    let s = v.state();
+    println!("idle: rpm={:.0} speed={:.2} km/h gear={}", s.rpm, s.speed_kmh, s.gear);
+    assert!(s.rpm > 750.0 && s.rpm < 1100.0);
+    assert!(s.speed_kmh < 12.0);
+}
+
+#[test]
+fn accel_0_100() {
+    let def = coupe();
+    let g = FlatGround;
+    let mut v = Vehicle::new(&def, Vec3::new(0.0, def.body.cg_height, 0.0));
+    let inp = Input { throttle: 1.0, ..Default::default() };
+    let mut t = 0.0;
+    let mut t60 = 0.0;
+    let mut gears = vec![];
+    while v.state().speed_kmh < 100.0 && t < 15.0 {
+        v.step(DT, &inp, &g);
+        t += DT;
+        if t60 == 0.0 && v.state().speed_kmh >= 60.0 { t60 = t; }
+        let gr = v.state().gear;
+        if gears.last() != Some(&gr) { gears.push(gr); }
+    }
+    let s = v.state();
+    println!("0-100 km/h: {:.2} s (0-60: {:.2} s), gears {:?}, dist {:.0} m, rpm {:.0}", t, t60, gears, -s.pos.z, s.rpm);
+    assert!(t > 4.5 && t < 6.0, "0-100 = {t}");
+    assert!(finite(&v));
+    assert!(s.pos.x.abs() < 1.0, "straight line drift {}", s.pos.x);
+}
+
+#[test]
+fn top_speed() {
+    let def = coupe();
+    let g = FlatGround;
+    let mut v = Vehicle::new(&def, Vec3::new(0.0, def.body.cg_height, 0.0));
+    let inp = Input { throttle: 1.0, ..Default::default() };
+    run(&mut v, &inp, &g, 90.0);
+    let s = v.state();
+    println!("top speed after 90 s: {:.1} km/h gear {} rpm {:.0} lim={}", s.speed_kmh, s.gear, s.rpm, s.on_limiter);
+    assert!(s.speed_kmh > 230.0 && s.speed_kmh < 340.0);
+    assert!(finite(&v));
+}
+
+#[test]
+fn braking_100_to_0() {
+    let def = coupe();
+    let g = FlatGround;
+    let mut v = Vehicle::new(&def, Vec3::new(0.0, def.body.cg_height, 0.0));
+    run(&mut v, &Input { handbrake: 1.0, ..Default::default() }, &g, 1.0);
+    set_speed(&mut v, 100.0 / 3.6, 4);
+    let z0 = v.state().pos.z;
+    let inp = Input { brake: 1.0, ..Default::default() };
+    let mut t = 0.0;
+    let mut max_slip = 0.0f32;
+    while v.state().speed_kmh > 0.5 && t < 10.0 {
+        v.step(DT, &inp, &g);
+        t += DT;
+        for w in v.state().wheels.iter() { max_slip = max_slip.min(w.slip_ratio); }
+    }
+    let d = z0 - v.state().pos.z;
+    println!("braking: {:.1} m in {:.2} s (min slip ratio {:.2})", d, t, max_slip);
+    assert!(d > 28.0 && d < 45.0, "stopping distance {d}");
+}
+
+/// Pure-pursuit driver around a circle of radius `rc` (right-hand turn).
+struct Circle { rc: f32, cx: f32, ei: f32 }
+impl Circle {
+    fn control(&mut self, v: &Vehicle, v_target: f32) -> Input {
+        let s = v.state();
+        let rot = Mat3::from_quat(s.rot);
+        let right = rot.x_axis;
+        let fwd = -rot.z_axis;
+        let rel = Vec3::new(s.pos.x - self.cx, 0.0, s.pos.z);
+        let th = rel.z.atan2(rel.x);
+        let ld = (0.5 * s.vel.length()).max(6.0);
+        let tt = th + ld / self.rc;
+        let target = Vec3::new(self.cx + self.rc * tt.cos(), 0.0, self.rc * tt.sin());
+        let d = Vec3::new(target.x - s.pos.x, 0.0, target.z - s.pos.z);
+        let eta = d.dot(right).atan2(d.dot(fwd));
+        let delta = (2.0 * 2.7 * eta.sin() / d.length().max(1.0)).atan();
+        let sp = s.vel.length();
+        let max_ang = (32f32.to_radians() * (1.0 - 0.7 * (sp * 3.6 / 200.0).clamp(0.0, 1.0))).min((2.7f32 * 10.0 / (sp * sp)).atan() + 0.09);
+        let steer = (delta / max_ang).clamp(-1.0, 1.0);
+        let e = v_target - sp;
+        self.ei = (self.ei + e * DT).clamp(-2.0, 2.0);
+        let u = 0.2 + 0.4 * e + 0.15 * self.ei;
+        Input { throttle: u.clamp(0.0, 1.0), brake: if e < -2.0 { 0.2 } else { 0.0 }, steer, ..Default::default() }
+    }
+    fn radius_err(&self, v: &Vehicle) -> f32 {
+        let p = v.state().pos;
+        (((p.x - self.cx).powi(2) + p.z.powi(2)).sqrt() - self.rc).abs()
+    }
+}
+
+fn start_circle(def: &CarDef, rc: f32, v0: f32) -> (Vehicle, Circle) {
+    let mut v = Vehicle::new(def, Vec3::new(0.0, def.body.cg_height, 0.0));
+    set_speed(&mut v, v0, 3);
+    (v, Circle { rc, cx: rc, ei: 0.0 })
+}
+
+#[test]
+fn skidpad_limit() {
+    let def = coupe();
+    let g = FlatGround;
+    let rc = 50.0;
+    let (mut v, mut drv) = start_circle(&def, rc, 12.0);
+    let mut peak = 0.0f32;
+    let mut max_roll = 0.0f32;
+    let mut t = 0.0;
+    let mut vt = 12.0;
+    let mut v_at_peak = 0.0;
+    let mut a_f = 0.0f32;
+    while t < 200.0 {
+        vt += 0.12 * DT;
+        let inp = drv.control(&v, vt);
+        v.step(DT, &inp, &g);
+        t += DT;
+        let s = v.state();
+        a_f += (s.vel.length() * yaw_rate(&v).abs() / G - a_f) * (DT / 0.5);
+        let a_lat = a_f;
+        if drv.radius_err(&v) < 6.0 && t > 5.0 && a_lat > peak { peak = a_lat; v_at_peak = s.vel.length(); }
+        let up = s.rot * Vec3::Y;
+        max_roll = max_roll.max(up.y.clamp(-1.0, 1.0).acos());
+        assert!(finite(&v), "NaN at t={t}");
+        if (t * 1000.0) as i32 % 5000 == 0 { println!("  t={:.0} v={:.1} a_lat={:.2} rerr={:.1} steer={:.2} kmh={:.0} gear={}", t, s.vel.length(), a_f, drv.radius_err(&v), inp.steer, s.speed_kmh, s.gear); }
+        if drv.radius_err(&v) > 6.0 && t > 10.0 { break; }
+    }
+    println!("skidpad: peak lateral {:.3} g at {:.1} m/s, max tilt {:.1} deg, ended t={:.1}", peak, v_at_peak, max_roll.to_degrees(), t);
+    assert!(peak > 0.95 && peak < 1.25, "peak {peak}");
+    assert!(max_roll.to_degrees() < 15.0);
+}
+
+#[test]
+fn skidpad_steady_hold() {
+    let def = coupe();
+    let g = FlatGround;
+    let rc = 50.0;
+    let vt = (0.9 * 1.05 * G * rc).sqrt();
+    let (mut v, mut drv) = start_circle(&def, rc, 15.0);
+    let mut t = 0.0;
+    let mut v_tgt = 15.0;
+    while t < 40.0 {
+        v_tgt = (v_tgt + 2.0 * DT).min(vt);
+        let inp = drv.control(&v, v_tgt);
+        v.step(DT, &inp, &g);
+        t += DT;
+    }
+    let mut min_r = f32::MAX; let mut max_r = 0.0f32; let mut max_beta = 0.0f32;
+    for _ in 0..10000 {
+        let inp = drv.control(&v, v_tgt);
+        v.step(DT, &inp, &g);
+        let s = v.state();
+        let rel = Vec3::new(s.pos.x - drv.cx, 0.0, s.pos.z).length();
+        min_r = min_r.min(rel); max_r = max_r.max(rel);
+        let fwd = s.rot * -Vec3::Z;
+        let beta = s.vel.dot(s.rot * Vec3::X).atan2(s.vel.dot(fwd)).abs();
+        max_beta = max_beta.max(beta);
+    }
+    println!("steady circle at {:.1} m/s: r in [{:.1},{:.1}], max body slip {:.1} deg", vt, min_r, max_r, max_beta.to_degrees());
+    assert!(max_r - min_r < 3.0);
+    assert!(max_beta.to_degrees() < 10.0);
+}
+
+#[test]
+fn gentle_steer_is_stable_and_understeers() {
+    let def = coupe();
+    let g = FlatGround;
+    let vs = 90.0 / 3.6;
+    let mut v = Vehicle::new(&def, Vec3::new(0.0, def.body.cg_height, 0.0));
+    set_speed(&mut v, vs, 5);
+    run(&mut v, &Input { throttle: 0.2, ..Default::default() }, &g, 1.0);
+        let mut yaws = vec![];
+    let mut sp_hist = vec![];
+    for k in 0..8 {
+        let inp = Input { throttle: 0.25, steer: 0.1, ..Default::default() };
+        run(&mut v, &inp, &g, 0.5);
+        let s = v.state();
+        yaws.push(yaw_rate(&v).abs());
+        sp_hist.push(s.speed_kmh);
+        let _ = k;
+    }
+    let sp = v.state().vel.length();
+    let max_ang = (32f32.to_radians() * (1.0 - 0.7 * (sp * 3.6 / 200.0).clamp(0.0, 1.0))).min((2.7f32 * 10.0 / (sp * sp)).atan() + 0.09);
+    let delta = 0.1 * max_ang;
+    let kin = sp * delta.tan() / 2.7;
+    let meas = *yaws.last().unwrap();
+    let ratio_prev = meas / kin;
+    println!("understeer: yaw {:.4} vs kinematic {:.4} (ratio {:.2}), speed {:.1} km/h, yaws {:?}", meas, kin, ratio_prev, v.state().speed_kmh, yaws);
+    assert!(ratio_prev < 1.0 && ratio_prev > 0.5);
+    // settled: last two samples agree
+    let n = yaws.len();
+    assert!((yaws[n - 1] - yaws[n - 2]).abs() < 0.03 * yaws[n - 1] + 1e-3);
+    assert!(finite(&v));
+}
+
+#[test]
+fn lift_off_and_brake_in_corner_do_not_spin() {
+    let def = coupe();
+    let g = FlatGround;
+    let rc = 60.0;
+    let (mut v, mut drv) = start_circle(&def, rc, 15.0);
+    let vt = 24.0;
+    let mut t = 0.0;
+    let mut vtg = 15.0;
+    while t < 25.0 {
+        vtg = (vtg + 2.0 * DT).min(vt);
+        let inp = drv.control(&v, vtg);
+        v.step(DT, &inp, &g);
+        t += DT;
+    }
+    // lift fully, keep steering
+    let mut max_beta = 0.0f32;
+    for i in 0..4000 {
+        let mut inp = drv.control(&v, vt);
+        inp.throttle = 0.0;
+        inp.brake = if i > 1500 { 0.3 } else { 0.0 };
+        v.step(DT, &inp, &g);
+        let s = v.state();
+        let beta = s.vel.dot(s.rot * Vec3::X).atan2(s.vel.dot(s.rot * -Vec3::Z)).abs();
+        max_beta = max_beta.max(beta);
+    }
+    println!("lift-off/trail-brake: max body slip {:.1} deg", max_beta.to_degrees());
+    assert!(max_beta.to_degrees() < 20.0);
+    assert!(finite(&v));
+}
+
+#[test]
+fn holds_on_slope_with_brake() {
+    struct Slope(f32);
+    impl Ground for Slope {
+        fn height(&self, _x: f32, z: f32) -> f32 { z * self.0 }
+        fn normal(&self, _x: f32, _z: f32) -> Vec3 { Vec3::new(0.0, 1.0, -self.0).normalize() }
+    }
+    let slope = Slope(0.12);
+    for (name, inp, auto) in [
+        ("brake (manual box)", Input { brake: 0.3, ..Default::default() }, false),
+        ("handbrake", Input { handbrake: 1.0, ..Default::default() }, true),
+        ("handbrake, throttle off, auto", Input { handbrake: 1.0, ..Default::default() }, false),
+    ] {
+        let mut def = coupe();
+        def.drivetrain.automatic = auto;
+        // facing -Z, ground rises toward +Z => car faces downhill
+        let mut v = Vehicle::new(&def, Vec3::new(0.0, def.body.cg_height + 0.05, 0.0));
+        // tilt body to slope
+        v.quat = Quat::from_rotation_x(-(0.12f32).atan());
+        run(&mut v, &inp, &slope, 4.0);
+        let p0 = v.state().pos;
+        run(&mut v, &inp, &slope, 6.0);
+        let p1 = v.state().pos;
+        let sp = v.state().speed_kmh;
+        println!("slope {name}: drift over 6 s = {:.2} mm, speed {:.3} km/h, rpm {:.0}", (p1 - p0).length() * 1000.0, sp, v.state().rpm);
+        assert!((p1 - p0).length() < 0.01, "{name} creeping");
+        assert!(finite(&v));
+    }
+}
+
+#[test]
+fn reverse_and_forward_again() {
+    let def = coupe();
+    let g = FlatGround;
+    let mut v = Vehicle::new(&def, Vec3::new(0.0, def.body.cg_height, 0.0));
+    run(&mut v, &Input { brake: 0.6, ..Default::default() }, &g, 4.0);
+    let s = v.state();
+    println!("reverse: gear {} speed {:.1} km/h vz {:.2}", s.gear, s.speed_kmh, s.vel.z);
+    assert_eq!(s.gear, -1);
+    assert!(s.vel.z > 0.5, "should move backwards (+Z)");
+    run(&mut v, &Input { throttle: 1.0, ..Default::default() }, &g, 6.0);
+    let s = v.state();
+    println!("forward again: gear {} vz {:.2}", s.gear, s.vel.z);
+    assert!(s.gear >= 1 && s.vel.z < -1.0);
+}
+
+#[test]
+fn manual_gearbox_shifts() {
+    let mut def = coupe();
+    def.drivetrain.automatic = false;
+    let g = FlatGround;
+    let mut v = Vehicle::new(&def, Vec3::new(0.0, def.body.cg_height, 0.0));
+    run(&mut v, &Input { throttle: 0.6, ..Default::default() }, &g, 3.0);
+    assert_eq!(v.state().gear, 1);
+    v.step(DT, &Input { throttle: 0.6, shift_up: true, ..Default::default() }, &g);
+    run(&mut v, &Input { throttle: 0.6, ..Default::default() }, &g, 1.0);
+    println!("manual: gear {}", v.state().gear);
+    assert_eq!(v.state().gear, 2);
+}
+
+#[test]
+fn awd_and_fwd_layouts_work() {
+    for layout in [DriveLayout::AWD, DriveLayout::FWD] {
+        let mut def = coupe();
+        def.drivetrain.layout = layout.clone();
+        let g = FlatGround;
+        let mut v = Vehicle::new(&def, Vec3::new(0.0, def.body.cg_height, 0.0));
+        let inp = Input { throttle: 1.0, ..Default::default() };
+        let mut t = 0.0;
+        while v.state().speed_kmh < 100.0 && t < 15.0 { v.step(DT, &inp, &g); t += DT; }
+        println!("{:?}: 0-100 {:.2} s", layout, t);
+        assert!(t < 9.0 && finite(&v));
+    }
+}
+
+struct Lcg(u64);
+impl Lcg {
+    fn next(&mut self) -> f32 {
+        self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        ((self.0 >> 40) as f32) / ((1u64 << 24) as f32)
+    }
+}
+
+#[test]
+fn stress_random_inputs_no_nan() {
+    struct Bumpy;
+    impl Ground for Bumpy {
+        fn height(&self, x: f32, z: f32) -> f32 { 0.04 * (x * 0.3).sin() * (z * 0.2).cos() + 0.02 * (z * 1.3).sin() }
+        fn normal(&self, x: f32, z: f32) -> Vec3 {
+            let dx = 0.04 * 0.3 * (x * 0.3).cos() * (z * 0.2).cos();
+            let dz = -0.04 * 0.2 * (x * 0.3).sin() * (z * 0.2).sin() + 0.02 * 1.3 * (z * 1.3).cos();
+            Vec3::new(-dx, 1.0, -dz).normalize()
+        }
+        fn grip(&self, x: f32, _z: f32) -> f32 { if x > 20.0 { 0.5 } else { 1.0 } }
+    }
+    let def = coupe();
+    for (gi, ground) in [&FlatGround as &dyn Ground, &Bumpy as &dyn Ground, &FlatGround as &dyn Ground].into_iter().enumerate() {
+        let mut v = Vehicle::new(&def, Vec3::new(0.0, def.body.cg_height + 0.1, 0.0));
+        if gi == 2 { set_speed(&mut v, 55.0, 5); }
+        let mut rng = Lcg(12345 + gi as u64);
+        let mut inp = Input::default();
+        let mut max_speed = 0.0f32;
+        for i in 0..60_000 {
+            if i % 250 == 0 {
+                inp.throttle = if rng.next() < 0.15 { 0.0 } else { 0.5 + 0.5 * rng.next() };
+                inp.brake = if rng.next() < 0.88 { 0.0 } else { rng.next() };
+                inp.steer = (rng.next() * 2.0 - 1.0) * if rng.next() < 0.5 { 1.0 } else { 0.2 };
+                inp.handbrake = if rng.next() < 0.9 { 0.0 } else { 1.0 };
+            }
+            inp.shift_up = rng.next() < 0.001;
+            inp.shift_down = rng.next() < 0.001;
+            v.step(DT, &inp, ground);
+            assert!(finite(&v), "NaN at step {i}");
+            max_speed = max_speed.max(v.state().speed_kmh);
+            if i % 1000 == 0 {
+                let s = v.state();
+                assert!(s.rpm >= 300.0 && s.rpm < 9000.0, "rpm {}", s.rpm);
+            }
+        }
+        println!("stress ground {gi}: max speed {:.0} km/h, final pos {:?}", max_speed, v.state().pos);
+    }
+}
+
+#[test]
+fn sim_speed() {
+    let def = coupe();
+    let g = FlatGround;
+    let mut v = Vehicle::new(&def, Vec3::new(0.0, def.body.cg_height, 0.0));
+    let inp = Input { throttle: 0.7, steer: 0.1, ..Default::default() };
+    let n = 200_000;
+    let t0 = std::time::Instant::now();
+    for _ in 0..n { v.step(DT, &inp, &g); }
+    let el = t0.elapsed().as_secs_f64();
+    println!("sim speed: {:.0} steps/s at 1 kHz ({:.0}x real time)", n as f64 / el, n as f64 / el / 1000.0);
+    assert!(n as f64 / el > 20_000.0);
+}
+
+#[test]
+#[ignore]
+fn debug_launch() {
+    let def = coupe();
+    let g = FlatGround;
+    let mut v = Vehicle::new(&def, Vec3::new(0.0, def.body.cg_height, 0.0));
+    let inp = Input { throttle: 1.0, ..Default::default() };
+    for i in 0..4000 {
+        v.step(DT, &inp, &g);
+        if i % 200 == 0 {
+            let s = v.state();
+            println!("t={:.1} v={:.1}km/h rpm={:.0} gear={} slipR=[{:.2},{:.2}] load=[{:.0},{:.0}] tc={:.0}", i as f32 * 0.001, s.speed_kmh, s.rpm, s.gear, s.wheels[2].slip_ratio, s.wheels[3].slip_ratio, s.wheels[2].load, s.wheels[3].load, v.last_tc);
+        }
+    }
+}
+
+
+/// Keyboard-style abuse: ramped full-lock steering, throttle on/off. The car must never spin out.
+struct Gravel;
+impl Ground for Gravel {
+    fn height(&self, _: f32, _: f32) -> f32 { 0.0 }
+    fn normal(&self, _: f32, _: f32) -> Vec3 { Vec3::Y }
+    fn grip(&self, _: f32, _: f32) -> f32 { crate::world::SURF_GRIP[0] }
+}
+
+fn keyboard_run(def: &CarDef, speed_kmh: f32, gear: i32, throttle: f32, brake: f32, pattern: u32, g: &dyn Ground) -> (f32, f32) {
+    let mut v = Vehicle::new(def, Vec3::new(0.0, def.body.cg_height, 0.0));
+    run(&mut v, &Input { handbrake: 1.0, ..Default::default() }, g, 1.0);
+    if speed_kmh > 1.0 { set_speed(&mut v, speed_kmh / 3.6, gear); }
+    let mut steer = 0.0f32;
+    let mut max_beta = 0.0f32;
+    let mut t = 0.0f32;
+    while t < 8.0 {
+        // pattern 0: hold right; 1: slalom every 0.7 s; 2: right then lift+brake at 3 s; 3: hold right + handbrake pulse
+        let target = match pattern {
+            0 | 2 | 3 => 1.0,
+            _ => if ((t / 0.7) as u32) % 2 == 0 { 1.0 } else { -1.0 },
+        };
+        steer += (target - steer).clamp(-3.5 * DT, 3.5 * DT);
+        let lifted = pattern == 2 && t > 3.0;
+        let inp = Input {
+            throttle: if lifted { 0.0 } else { throttle },
+            brake: if lifted { brake } else { 0.0 },
+            steer,
+            handbrake: if pattern == 3 && t > 3.0 && t < 3.6 { 1.0 } else { 0.0 },
+            ..Default::default()
+        };
+        v.step(DT, &inp, g);
+        t += DT;
+        let s = v.state();
+        let fwd = s.rot * Vec3::NEG_Z;
+        let vh = Vec3::new(s.vel.x, 0.0, s.vel.z);
+        if vh.length() > 4.0 && s.vel.dot(fwd) > 0.0 && t < if pattern == 2 { 6.0 } else { 99.0 } {
+            let fh = Vec3::new(fwd.x, 0.0, fwd.z).normalize();
+            let ang = fh.dot(vh.normalize()).clamp(-1.0, 1.0).acos();
+            max_beta = max_beta.max(ang);
+        }
+        assert!(finite(&v));
+    }
+    (max_beta.to_degrees(), v.state().speed_kmh)
+}
+
+#[test]
+fn keyboard_abuse_does_not_spin() {
+    let cases: [(f32, i32, f32, f32, u32, &str); 9] = [
+        (0.0, 1, 1.0, 0.0, 0, "standing start full lock"),
+        (60.0, 3, 1.0, 0.0, 0, "60 km/h full throttle full lock"),
+        (100.0, 5, 0.6, 0.0, 0, "100 km/h hold lock + throttle"),
+        (100.0, 5, 1.0, 0.0, 1, "100 km/h slalom full throttle"),
+        (150.0, 6, 0.8, 0.0, 1, "150 km/h slalom"),
+        (150.0, 6, 0.8, 0.0, 0, "150 km/h hold lock"),
+        (120.0, 5, 0.8, 1.0, 2, "120 km/h lock then lift+brake"),
+        (100.0, 4, 0.5, 0.0, 3, "100 km/h handbrake pulse"),
+        (80.0, 3, 0.0, 0.0, 1, "80 km/h coasting slalom"),
+    ];
+    let mut fails = 0;
+    for (sp, gear, th, br, pat, name) in cases {
+        let (beta, end) = keyboard_run(&coupe(), sp, gear, th, br, pat, &FlatGround);
+        let (g1, _) = keyboard_run(&coupe(), sp, gear, th, br, pat, &Gravel);
+        let (g2, _) = keyboard_run(&rally(), sp, gear, th, br, pat, &Gravel);
+        println!("  coupe {g1:.0} / rally {g2:.0}");
+        let gravel = g1.max(g2);
+        println!("{name}: GRAVEL {gravel:.0} deg; tarmac max body slip {beta:.0} deg, end speed {end:.0} km/h");
+        let limit = if pat == 3 { 200.0 } else { 55.0 }; // handbrake pulse is allowed to rotate the car (rally trick)
+        if beta >= limit || gravel >= limit { println!("   ^^^ SPUN"); fails += 1; }
+    }
+    assert_eq!(fails, 0);
+}
+
+#[test]
+#[ignore]
+fn debug_trace() {
+    let def = coupe();
+    let g = FlatGround;
+    let mut v = Vehicle::new(&def, Vec3::new(0.0, def.body.cg_height, 0.0));
+    run(&mut v, &Input { handbrake: 1.0, ..Default::default() }, &g, 1.0);
+    set_speed(&mut v, 120.0 / 3.6, 5);
+    let mut steer = 0.0f32;
+    for k in 0..4600 {
+        steer += (1.0 - steer).clamp(-3.5 * DT, 3.5 * DT);
+        let lifted = k > 3000;
+        v.step(DT, &Input { throttle: if lifted {0.0} else {0.8}, brake: if lifted {1.0} else {0.0}, steer, ..Default::default() }, &g);
+        if k % 100 == 0 && k >= 2800 {
+            let s = v.state();
+            let fwd = s.rot * Vec3::NEG_Z;
+            let beta = (s.vel.dot(s.rot * Vec3::X)).atan2(s.vel.dot(fwd)).to_degrees();
+            println!("t={:.1} v={:.0}kmh beta={:.0} yaw={:.2} steerFL={:.1} cs={:.1} kRL={:.2} kRR={:.2} gear={}", k as f32 * DT, s.speed_kmh, beta, yaw_rate(&v), s.wheels[0].steer_angle.to_degrees(), v.cs.to_degrees(), s.wheels[2].slip_ratio, s.wheels[3].slip_ratio, s.gear);
+        }
+    }
+}
+
+/// An automatic driver laps the real rally stage: stays on the road, upright, all the way round.
+#[test]
+fn drives_a_full_lap_of_the_rally_stage() {
+    for def in [coupe(), rally()] {
+    let mut w = crate::world::World::generate(7);
+    let (p, r) = w.spawn();
+    let mut v = Vehicle::new(&def, p);
+    v.place(p, r);
+    let n = w.centerline.len();
+    let (mut idx, mut travelled, mut t) = (0usize, 0usize, 0.0f32);
+    let (mut max_off, mut min_up, mut max_v, mut air) = (0.0f32, 1.0f32, 0.0f32, 0u32);
+    let mut last = [Vec3::ZERO; 4];
+    while travelled < 2 * n && t < 600.0 {
+        let s = v.state();
+        // advance the nearest-point index
+        let dist = |i: usize| { let c = w.centerline[i % n]; Vec3::new(c.x - s.pos.x, 0.0, c.z - s.pos.z).length() };
+        while dist(idx + 1) < dist(idx) { idx = (idx + 1) % n; travelled += 1; }
+        let look = 4 + (s.speed_kmh / 3.6 * 0.4) as usize;
+        let c = w.centerline[(idx + look) % n];
+        let local = s.rot.inverse() * (c - s.pos);
+        let steer = (local.x.atan2(-local.z) * 3.0).clamp(-1.0, 1.0);
+        let err = 70.0 - s.speed_kmh;
+        let inp = Input { throttle: (err * 0.1).clamp(0.0, 1.0), brake: (-err * 0.05).clamp(0.0, 1.0), steer, ..Default::default() };
+        for _ in 0..10 { v.step(DT, &inp, &w); t += DT; }
+        // second lap runs in the ruts left by the first
+        let st = v.state();
+        for (k, wh) in st.wheels.iter().enumerate() {
+            let c = wh.pos;
+            if t > 0.5 && wh.on_ground {
+                w.deform.stamp(&crate::deform::Stamp { from: last[k], to: c, heading: glam::Vec2::new(-(st.rot * Vec3::Z).x, -(st.rot * Vec3::Z).z), half_width: 0.1, load: wh.load, slip_speed: wh.slip_speed, surface: wh.surface, wet: 0.0, dt: 0.01 });
+            }
+            last[k] = c;
+        }
+        assert!(finite(&v), "NaN at t={t}");
+        if t > 2.0 {
+            max_off = max_off.max(dist(idx));
+            min_up = min_up.min((s.rot * Vec3::Y).y);
+            max_v = max_v.max(s.speed_kmh);
+            if s.wheels.iter().all(|w| !w.on_ground) { air += 1; }
+        }
+    }
+    println!("{} two laps: {t:.0} s, max {max_v:.0} km/h, furthest from centre {max_off:.1} m, lowest up {min_up:.2}, airborne {:.1}%", def.name, air as f32 * 1.0 / t);
+    assert!(travelled >= 2 * n, "did not finish: {travelled}/{n} in {t} s");
+    assert!(max_off < 4.5, "left the road: {max_off}");
+    assert!(min_up > 0.85, "nearly rolled: {min_up}");
+    }
+}
+
+#[test]
+fn hitting_a_tree_stops_the_car() {
+    let def = rally();
+    let mut v = Vehicle::new(&def, Vec3::new(0.0, def.body.cg_height, 0.0));
+    set_speed(&mut v, 20.0, 3);
+    let tree = [(0.5f32, -12.0f32, 0.25f32)];
+    let mut hit = 0.0f32;
+    for _ in 0..3000 {
+        v.step(DT, &Input::default(), &FlatGround);
+        v.collide(tree.iter());
+        hit = hit.max(v.impact);
+        assert!(finite(&v));
+    }
+    println!("tree at 72 km/h: impact {hit:.1} m/s, ends at z {:.1}, {:.0} km/h", v.pos.z, v.state().speed_kmh);
+    assert!(hit > 10.0);
+    assert!((v.quat * Vec3::Y).y > 0.7, "flipped");
+}
+
+#[test]
+fn s_key_brakes_then_reverses() {
+    let def = rally();
+    let mut v = Vehicle::new(&def, Vec3::new(0.0, def.body.cg_height, 0.0));
+    set_speed(&mut v, 15.0, 2);
+    let (mut t, mut t_stop) = (0.0f32, 0.0f32);
+    while t < 8.0 {
+        v.step(DT, &Input { brake: 1.0, ..Default::default() }, &FlatGround);
+        t += DT;
+        let vf = v.vel.dot(v.quat * Vec3::NEG_Z);
+        if t_stop == 0.0 && vf < 1.0 { t_stop = t; }
+        if vf < -2.0 { break; }
+    }
+    println!("S held from 54 km/h: stopped at {t_stop:.2} s, reversing at 7 km/h {:.2} s later", t - t_stop);
+    assert!(t - t_stop < 1.2);
+}
+
+#[test]
+fn rally_car_performance() {
+    let def = rally();
+    let mut v = Vehicle::new(&def, Vec3::new(0.0, def.body.cg_height, 0.0));
+    run(&mut v, &Input { handbrake: 1.0, ..Default::default() }, &FlatGround, 1.0);
+    let mut t = 0.0;
+    while v.state().speed_kmh < 100.0 && t < 20.0 { v.step(DT, &Input { throttle: 1.0, ..Default::default() }, &Gravel); t += DT; }
+    println!("rally car 0-100 on gravel: {t:.2} s, boost {:.2}", v.state().boost);
+    assert!(t < 9.0);
+}
+
+#[test]
+fn can_drive_out_of_its_own_holes() {
+    let def = rally();
+    let mut w = crate::world::World::generate(7);
+    w.wet = 1.0;
+    // on wet grass, 7 m beside the road
+    let (p, r) = w.pose_at(330);
+    let side = r * Vec3::X;
+    let p = p + side * 7.0;
+    for dir in [1.0f32, -1.0] {
+        let mut v = Vehicle::new(&def, p);
+        v.place(Vec3::new(p.x, w.height(p.x, p.z) + 0.75, p.z), r);
+        for _ in 0..1500 { v.step(DT, &Input { handbrake: 1.0, ..Default::default() }, &w); }
+        // dig all four wheels in as deep as it goes
+        let st = v.state();
+        for wh in &st.wheels {
+            for _ in 0..600 {
+                w.deform.stamp(&crate::deform::Stamp { from: wh.pos, to: wh.pos, heading: glam::Vec2::new((r * Vec3::NEG_Z).x, (r * Vec3::NEG_Z).z), half_width: 0.11, load: 3000.0, slip_speed: 10.0, surface: 2, wet: 1.0, dt: 1.0 / 60.0 });
+            }
+        }
+        let start = v.pos;
+        for _ in 0..6000 {
+            let i = if dir > 0.0 { Input { throttle: 1.0, ..Default::default() } } else { Input { brake: 1.0, ..Default::default() } };
+            v.step(DT, &i, &w);
+        }
+        println!("dug in, dir {dir}: hole {:.0} cm, moved {:.1} m", w.deform.felt(st.wheels[2].pos.x, st.wheels[2].pos.z) * 100.0, v.pos.distance(start));
+        assert!(v.pos.distance(start) > 4.0, "stuck");
+    }
+}

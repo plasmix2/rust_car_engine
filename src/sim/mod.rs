@@ -1,0 +1,885 @@
+//! Vehicle simulation. OWNER: physics agent. Pure math, no window/GPU/audio dependencies.
+//!
+//! Model overview
+//! * 6-DOF rigid body (f32, body-frame inertia tensor, gyroscopic term, semi-implicit Euler,
+//!   exponential-map quaternion update).
+//! * 4 massless-hub wheels on raycast struts: spring, bump/rebound damper, bump stop, anti-roll bars.
+//!   Tyre forces are applied at the contact patch, so weight transfer emerges from body dynamics.
+//! * Tyres: Pacejka MF with generalised-slip combination, load sensitivity, per-surface grip and
+//!   relaxation-length lag (implicit). The lag states double as stick-slip anchors at standstill,
+//!   plus a low-speed damping term, so the car can stand on a slope without creeping/jitter.
+//! * Wheel spin handled implicitly (tyre slope linearised), brakes are exact Coulomb clamps.
+//! * Engine with torque curve, throttle map, friction, limiter, idle controller, slipping clutch with
+//!   implicit engine/driveline coupling, automatic/manual gearbox, RWD/FWD/AWD, LSD on each driven axle.
+//! * Aero drag + downforce (split front/rear).
+use crate::car_def::{CarDef, DriveLayout};
+use crate::common::*;
+use glam::{Mat3, Quat, Vec3};
+
+mod tire;
+use tire::TireModel;
+#[cfg(test)]
+mod tests;
+
+const G: f32 = 9.81;
+const RPM_PER_RAD: f32 = 60.0 / std::f32::consts::TAU;
+const RAD_PER_RPM: f32 = std::f32::consts::TAU / 60.0;
+const MAX_SUBSTEP: f32 = 0.0011;
+
+#[inline]
+fn smoothstep(a: f32, b: f32, x: f32) -> f32 {
+    let t = ((x - a) / (b - a)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// Scalar constants derived once from the CarDef.
+#[derive(Clone, Copy, Default)]
+struct Consts {
+    mass: f32,
+    inertia: Vec3,
+    inv_inertia: Vec3,
+    #[allow(dead_code)]
+    cg_h: f32,
+    a: f32, // cg to front axle
+    wb: f32,
+    track_f: f32,
+    // suspension
+    rest_len: f32,
+    travel: f32,
+    arb_f: f32,
+    arb_r: f32,
+    // tyre
+    radius: f32,
+    iw: f32,
+    crr: f32,
+    sigma: f32,
+    // engine
+    idle: f32,
+    redline: f32,
+    limiter: f32,
+    ie: f32,
+    f0: f32,
+    f1: f32,
+    // drivetrain
+    final_drive: f32,
+    rev_ratio: f32,
+    eff: f32,
+    shift_time: f32,
+    clutch_max: f32,
+    preload: f32,
+    lock_ratio: f32,
+    shares: [f32; 4],
+    automatic: bool,
+    // brakes
+    brk_f: f32,
+    brk_r: f32,
+    brk_hand: f32,
+    // aero
+    cda_half: f32, // 0.5 rho Cd A
+    cla_half: f32, // 0.5 rho Cl A (negative = downforce)
+    // steering
+    max_steer: f32,
+    steer_red: f32,
+    steer_red_speed: f32,
+    ackermann: f32,
+    steer_rate: f32,
+}
+
+#[derive(Clone, Copy, Default)]
+struct Wheel {
+    // geometry/constant
+    mount: Vec3,
+    front: bool,
+    k: f32,
+    c_bump: f32,
+    c_reb: f32,
+    // dynamic
+    omega: f32,
+    spin: f32,
+    kappa: f32,   // lagged longitudinal slip
+    alpha: f32,   // lagged tan(slip angle)
+    comp: f32,    // clamped compression (m)
+    steer: f32,
+    // outputs
+    load: f32,
+    hub: Vec3,
+    on_ground: bool,
+    // scratch
+    xu: f32,
+    xd: f32,
+    cp: Vec3,
+    n: Vec3,
+    grip: f32,
+    soft: f32, // extra rolling resistance of the ground
+    surface: u8,
+    slip_v: f32,
+    fg: Vec3,
+    lg: Vec3,
+    fx: f32,
+    fy: f32,
+    kk: f32,
+}
+
+pub struct Vehicle {
+    def: CarDef,
+    c: Consts,
+    tire: TireModel,
+    torque_curve: Vec<[f32; 2]>,
+    gear_ratios: Vec<f32>,
+    // rigid body
+    pos: Vec3,
+    quat: Quat,
+    vel: Vec3,
+    ang: Vec3, // body frame angular velocity
+    wheels: [Wheel; 4],
+    static_comp: [f32; 4],
+    // steering
+    steer_n: f32,
+    cs: f32,
+    boost: f32,
+    shifts: u32,
+    impact: f32,
+    brake_out: f32,
+    hand_out: f32,
+    // engine / drivetrain
+    omega_e: f32,
+    idle_i: f32,
+    cut_timer: f32,
+    gear: i32,
+    pending: i32,
+    shift_timer: f32,
+    since_shift: f32,
+    ramp: f32,
+    rev_timer: f32,
+    last_tc: f32,
+    thr_eff: f32,
+    thr_cmd: f32,
+    state: VehicleState,
+}
+
+fn interp_curve(curve: &[[f32; 2]], x: f32) -> f32 {
+    let n = curve.len();
+    if n == 0 { return 0.0; }
+    if x <= curve[0][0] { return curve[0][1]; }
+    for i in 1..n {
+        if x <= curve[i][0] {
+            let (x0, y0) = (curve[i - 1][0], curve[i - 1][1]);
+            let (x1, y1) = (curve[i][0], curve[i][1]);
+            let t = (x - x0) / (x1 - x0).max(1e-6);
+            return y0 + (y1 - y0) * t;
+        }
+    }
+    curve[n - 1][1]
+}
+
+impl Vehicle {
+    /// Spawn the car at `pos` (body origin = CG), facing -Z, resting on the ground.
+    pub fn new(def: &CarDef, pos: Vec3) -> Self {
+        let b = &def.body;
+        let s = &def.suspension;
+        let t = &def.tires;
+        let e = &def.engine;
+        let d = &def.drivetrain;
+        let inertia = Vec3::from_array(b.inertia);
+        let front_bias = d.awd_front_bias.clamp(0.0, 1.0);
+        let shares = match d.layout {
+            DriveLayout::RWD => [0.0, 0.0, 0.5, 0.5],
+            DriveLayout::FWD => [0.5, 0.5, 0.0, 0.0],
+            DriveLayout::AWD => [front_bias * 0.5, front_bias * 0.5, (1.0 - front_bias) * 0.5, (1.0 - front_bias) * 0.5],
+        };
+        let c = Consts {
+            mass: b.mass,
+            inertia,
+            inv_inertia: Vec3::new(1.0 / inertia.x, 1.0 / inertia.y, 1.0 / inertia.z),
+            cg_h: b.cg_height,
+            a: b.cg_to_front_axle,
+            wb: b.wheelbase,
+            track_f: b.track_front,
+            rest_len: s.rest_length,
+            travel: s.travel,
+            arb_f: s.anti_roll_front,
+            arb_r: s.anti_roll_rear,
+            radius: t.radius,
+            iw: t.wheel_inertia,
+            crr: t.rolling_resistance,
+            sigma: t.relaxation_length.max(0.05),
+            idle: e.idle_rpm * RAD_PER_RPM,
+            redline: e.redline_rpm * RAD_PER_RPM,
+            limiter: e.limiter_rpm * RAD_PER_RPM,
+            ie: e.inertia,
+            f0: e.friction_torque,
+            f1: e.friction_per_krpm,
+            final_drive: d.final_drive,
+            rev_ratio: d.reverse_ratio,
+            eff: d.efficiency,
+            shift_time: d.shift_time.max(0.02),
+            clutch_max: d.clutch_max_torque,
+            preload: d.diff_preload,
+            lock_ratio: d.diff_lock_ratio,
+            shares,
+            automatic: d.automatic,
+            brk_f: def.brakes.max_torque_front,
+            brk_r: def.brakes.max_torque_rear,
+            brk_hand: def.brakes.handbrake_torque,
+            cda_half: 0.5 * def.aero.air_density * def.aero.drag_cd * def.aero.frontal_area,
+            cla_half: 0.5 * def.aero.air_density * def.aero.lift_cl * def.aero.frontal_area,
+            max_steer: def.steering.max_angle_deg.to_radians(),
+            steer_red: def.steering.speed_reduction,
+            steer_red_speed: def.steering.reduction_speed_kmh.max(1.0),
+            ackermann: def.steering.ackermann,
+            // `rate` is steering-wheel slew; map to normalised steer units per second.
+            steer_rate: def.steering.rate * 0.5,
+        };
+
+        // Static ride height: mount points chosen so that the body sits level at cg_height.
+        let l_rear = b.wheelbase - b.cg_to_front_axle;
+        let w_front = b.mass * G * l_rear / b.wheelbase * 0.5;
+        let w_rear = b.mass * G * b.cg_to_front_axle / b.wheelbase * 0.5;
+        let xs_f = w_front / s.spring_front;
+        let xs_r = w_rear / s.spring_rear;
+        let my_f = -b.cg_height + t.radius + s.rest_length - xs_f;
+        let my_r = -b.cg_height + t.radius + s.rest_length - xs_r;
+        let zf = -b.cg_to_front_axle;
+        let zr = l_rear;
+        let mut wheels = [Wheel::default(); 4];
+        let tf = b.track_front * 0.5;
+        let tr = b.track_rear * 0.5;
+        let geo = [
+            (Vec3::new(-tf, my_f, zf), true, s.spring_front, s.damper_bump_front, s.damper_rebound_front),
+            (Vec3::new(tf, my_f, zf), true, s.spring_front, s.damper_bump_front, s.damper_rebound_front),
+            (Vec3::new(-tr, my_r, zr), false, s.spring_rear, s.damper_bump_rear, s.damper_rebound_rear),
+            (Vec3::new(tr, my_r, zr), false, s.spring_rear, s.damper_bump_rear, s.damper_rebound_rear),
+        ];
+        for i in 0..4 {
+            wheels[i].mount = geo[i].0;
+            wheels[i].front = geo[i].1;
+            wheels[i].k = geo[i].2;
+            wheels[i].c_bump = geo[i].3;
+            wheels[i].c_reb = geo[i].4;
+        }
+        let static_comp = [xs_f, xs_f, xs_r, xs_r];
+
+        let mut v = Vehicle {
+            def: def.clone(),
+            c,
+            tire: TireModel::new(t),
+            torque_curve: e.torque_curve.clone(),
+            gear_ratios: d.gear_ratios.clone(),
+            pos,
+            quat: Quat::IDENTITY,
+            vel: Vec3::ZERO,
+            ang: Vec3::ZERO,
+            wheels,
+            static_comp,
+            steer_n: 0.0,
+            cs: 0.0,
+            boost: 0.0,
+            shifts: 0,
+            impact: 0.0,
+            brake_out: 0.0,
+            hand_out: 0.0,
+            omega_e: c.idle,
+            idle_i: 0.12,
+            cut_timer: 0.0,
+            gear: 1,
+            pending: 1,
+            shift_timer: 0.0,
+            since_shift: 10.0,
+            ramp: 1.0,
+            rev_timer: 0.0,
+            last_tc: 0.0,
+            thr_eff: 0.0,
+            thr_cmd: 0.0,
+            state: VehicleState::default(),
+        };
+        v.reset(pos);
+        v
+    }
+
+    /// Advance by `dt` seconds (caller uses a fixed small dt, e.g. 1/1000 s; substeps internally if needed).
+    pub fn step(&mut self, dt: f32, input: &Input, ground: &dyn Ground) {
+        if dt <= 0.0 { return; }
+        let n = ((dt / MAX_SUBSTEP).ceil() as usize).max(1);
+        let h = dt / n as f32;
+        let mut inp = *input;
+        inp.throttle = inp.throttle.clamp(0.0, 1.0);
+        inp.brake = inp.brake.clamp(0.0, 1.0);
+        inp.handbrake = inp.handbrake.clamp(0.0, 1.0);
+        for _ in 0..n {
+            self.substep(h, &inp, ground);
+            inp.shift_up = false;
+            inp.shift_down = false;
+        }
+        self.write_state();
+    }
+
+    pub fn state(&self) -> VehicleState { self.state }
+
+    /// Call once per frame after reading `state()`: clears latched one-off events.
+    pub fn clear_events(&mut self) {
+        self.impact = 0.0;
+    }
+
+    /// Crash response against upright solid posts (trees, boulders): (x, z, radius) each.
+    /// The car is treated as a box seen from above.
+    pub fn collide<'a>(&mut self, posts: impl Iterator<Item = &'a (f32, f32, f32)>) {
+        let [w, _, l] = self.def.body.size;
+        let (hx, hz) = (w * 0.5, l * 0.5);
+        let zc = -self.c.a + self.c.wb * 0.5; // body centre relative to the centre of gravity
+        for &(px, pz, r) in posts {
+            let inv = self.quat.inverse();
+            let local = inv * (Vec3::new(px, self.pos.y, pz) - self.pos);
+            let (x, z) = (local.x, local.z - zc);
+            if x.abs() > hx + r || z.abs() > hz + r { continue; }
+            let (qx, qz) = (x.clamp(-hx, hx), z.clamp(-hz, hz));
+            let (dx, dz) = (x - qx, z - qz);
+            let d = (dx * dx + dz * dz).sqrt();
+            // outward normal (car -> post) and penetration, in body axes
+            let (n, depth, cx, cz) = if d > 1e-4 {
+                if d >= r { continue; }
+                (Vec3::new(dx / d, 0.0, dz / d), r - d, qx, qz)
+            } else {
+                let (ex, ez) = (hx - x.abs(), hz - z.abs());
+                if ex < ez { (Vec3::X * x.signum(), ex + r, hx * x.signum(), z) } else { (Vec3::Z * z.signum(), ez + r, x, hz * z.signum()) }
+            };
+            // trees stand upright, so push sideways only
+            let mut nw = self.quat * n;
+            nw.y = 0.0;
+            let nw = nw.normalize_or_zero();
+            let arm_b = Vec3::new(cx, 0.0, cz + zc);
+            let arm = self.quat * arm_b;
+            self.pos -= nw * depth;
+            let v = self.vel + (self.quat * self.ang).cross(arm);
+            let vn = v.dot(nw);
+            if vn <= 0.0 { continue; }
+            let inv_mass = |dir: Vec3| {
+                let t = inv * arm.cross(dir);
+                1.0 / self.c.mass + t.dot(self.c.inv_inertia * t)
+            };
+            let jn = 1.22 * vn / inv_mass(nw);
+            // scraping along the trunk
+            let vt = v - nw * vn;
+            let td = vt.normalize_or_zero();
+            let jt = (vt.length() / inv_mass(td).max(1e-6)).min(0.35 * jn);
+            let j = -nw * jn - td * jt;
+            self.vel += j / self.c.mass;
+            self.ang += self.c.inv_inertia * (inv * arm.cross(j));
+            self.impact += vn;
+        }
+    }
+
+    /// Reset and place the car at `pos` with orientation `rot` (e.g. on a stage start line).
+    pub fn place(&mut self, pos: Vec3, rot: Quat) {
+        self.reset(pos);
+        self.quat = rot;
+        self.write_state();
+    }
+
+    pub fn reset(&mut self, pos: Vec3) {
+        self.pos = pos;
+        self.quat = Quat::IDENTITY;
+        self.vel = Vec3::ZERO;
+        self.ang = Vec3::ZERO;
+        self.steer_n = 0.0;
+        self.cs = 0.0;
+        for i in 0..4 {
+            let w = &mut self.wheels[i];
+            w.omega = 0.0;
+            w.kappa = 0.0;
+            w.alpha = 0.0;
+            w.comp = self.static_comp[i];
+            w.steer = 0.0;
+            w.load = 0.0;
+            w.on_ground = true;
+            w.fx = 0.0;
+            w.fy = 0.0;
+        }
+        self.omega_e = self.c.idle;
+        self.idle_i = 0.12;
+        self.cut_timer = 0.0;
+        self.gear = 1;
+        self.pending = 1;
+        self.shift_timer = 0.0;
+        self.since_shift = 10.0;
+        self.ramp = 1.0;
+        self.rev_timer = 0.0;
+        self.last_tc = 0.0;
+        self.thr_eff = 0.0;
+        self.thr_cmd = 0.0;
+        self.write_state();
+    }
+
+    fn signed_ratio(&self, gear: i32) -> f32 {
+        if gear > 0 {
+            let i = (gear as usize - 1).min(self.gear_ratios.len().saturating_sub(1));
+            self.gear_ratios.get(i).copied().unwrap_or(1.0) * self.c.final_drive
+        } else if gear < 0 {
+            -self.c.rev_ratio * self.c.final_drive
+        } else {
+            0.0
+        }
+    }
+
+    fn gear_ratio_abs(&self, gear: i32) -> f32 { self.signed_ratio(gear).abs() }
+
+    fn start_shift(&mut self, to: i32) {
+        if to == self.gear { return; }
+        self.pending = to;
+        self.shift_timer = self.c.shift_time;
+        self.shifts += 1;
+        self.since_shift = 0.0;
+        self.ramp = 0.0;
+    }
+
+    /// Gearbox state machine. `w_wheel` = signed sum(share_i * omega_i), vf = forward speed.
+    fn gearbox(&mut self, h: f32, input: &Input, vf: f32, w_wheel: f32) {
+        let ng = self.gear_ratios.len() as i32;
+        self.since_shift += h;
+        if self.shift_timer > 0.0 {
+            self.shift_timer -= h;
+            if self.pending != self.gear && self.shift_timer < 0.5 * self.c.shift_time {
+                self.gear = self.pending;
+            }
+            if self.shift_timer <= 0.0 {
+                self.gear = self.pending;
+            }
+            self.ramp = 0.0;
+            return;
+        }
+        self.ramp = (self.ramp + h * 10.0).min(1.0);
+
+        if !self.c.automatic {
+            if input.shift_up {
+                let to = (self.gear + 1).min(ng);
+                // reverse -> neutral -> 1st
+                self.start_shift(to);
+            } else if input.shift_down {
+                let to = if self.gear <= 0 {
+                    if self.gear == 0 && vf.abs() < 2.0 { -1 } else { self.gear }
+                } else {
+                    self.gear - 1
+                };
+                self.start_shift(to);
+            }
+            return;
+        }
+
+        // Automatic
+        let thr = input.throttle;
+        if self.gear >= 1 {
+            // Brake held at standstill with no throttle -> reverse
+            // (near enough stopped: go straight into reverse)
+            if input.brake > 0.05 && thr < 0.05 && vf < 1.2 {
+                self.rev_timer += h;
+                if self.rev_timer > 0.06 {
+                    self.rev_timer = 0.0;
+                    self.start_shift(-1);
+                    return;
+                }
+            } else {
+                self.rev_timer = 0.0;
+            }
+            if self.since_shift < 0.35 { return; }
+            let r_cur = self.gear_ratio_abs(self.gear);
+            let _ = w_wheel;
+            let rpm = vf.abs() / self.c.radius * r_cur * RPM_PER_RAD;
+            // rally style: hang on to the revs, and drop down the box under braking
+            let lazy = self.def.engine.redline_rpm * 0.60;
+            let up_rpm = lazy + (self.def.engine.redline_rpm - 400.0 - lazy) * thr.powf(0.8);
+            let down_rpm = 2000.0 + 1400.0 * thr.max(input.brake);
+            if self.gear < ng {
+                let r_next = self.gear_ratio_abs(self.gear + 1);
+                let rpm_after = rpm * r_next / r_cur;
+                if rpm > up_rpm && rpm_after > down_rpm + 800.0 && input.brake < 0.5 {
+                    self.start_shift(self.gear + 1);
+                    return;
+                }
+            }
+            if self.gear > 1 {
+                let r_prev = self.gear_ratio_abs(self.gear - 1);
+                let rpm_after = rpm * r_prev / r_cur;
+                if rpm < down_rpm && rpm_after < self.def.engine.redline_rpm * 0.9 {
+                    self.start_shift(self.gear - 1);
+                }
+            }
+        } else if self.gear == -1 {
+            if input.throttle > 0.05 && vf > -1.2 {
+                self.start_shift(1);
+            }
+        } else {
+            self.start_shift(1);
+        }
+    }
+
+    fn substep(&mut self, h: f32, input: &Input, ground: &dyn Ground) {
+        let c = self.c;
+        let rot = Mat3::from_quat(self.quat);
+        let omega_w = rot * self.ang;
+        let up = rot.y_axis;
+        let fwd = -rot.z_axis;
+        let vf = self.vel.dot(fwd);
+        let speed = self.vel.length();
+
+        // ---------------------------------------------------------------- steering
+        let a = &self.def.assists;
+        let right = rot.x_axis;
+        let vlat = self.vel.dot(right);
+        let beta = if vf > 1.5 { (vlat / vf).atan() } else { 0.0 }; // body slip, + = velocity right of heading
+        let v_ms = speed.max(0.1);
+        let mut max_ang = c.max_steer * (1.0 - c.steer_red * (speed * 3.6 / c.steer_red_speed).clamp(0.0, 1.0));
+        if a.steer_limit > 0.0 {
+            // angle at which the front tyres reach their peak slip angle at this speed
+            // (less grip underfoot = less cornering to ask for)
+            let grip_f = (0.5 * (self.wheels[0].grip + self.wheels[1].grip)).clamp(0.2, 1.2);
+            let lim = ((c.wb * 10.0 * grip_f / (v_ms * v_ms)).atan() + a.steer_margin).min(c.max_steer);
+            max_ang = max_ang + (max_ang.min(lim) - max_ang) * a.steer_limit.min(1.0);
+        }
+        let target = input.steer.clamp(-1.0, 1.0);
+        let dmax = c.steer_rate * h;
+        self.steer_n += (target - self.steer_n).clamp(-dmax, dmax);
+        // automatic counter-steer into a slide
+        let dz = a.counter_deadzone_deg.to_radians();
+        let cs_t = if a.counter_steer > 0.0 { (a.counter_steer * beta.signum() * (beta.abs() - dz).max(0.0)).clamp(-0.5, 0.5) } else { 0.0 };
+        self.cs += (cs_t - self.cs) * (1.0 - (-h / 0.05).exp());
+        let d = (self.steer_n * max_ang + self.cs).clamp(-c.max_steer, c.max_steer);
+        let td = d.tan();
+        let dl = (c.wb * td / (c.wb + 0.5 * c.track_f * td)).atan();
+        let dr = (c.wb * td / (c.wb - 0.5 * c.track_f * td)).atan();
+        self.wheels[0].steer = d + (dl - d) * c.ackermann;
+        self.wheels[1].steer = d + (dr - d) * c.ackermann;
+        self.wheels[2].steer = 0.0;
+        self.wheels[3].steer = 0.0;
+
+        // ---------------------------------------------------------------- gearbox / pedals
+        let mut w_wheel = 0.0;
+        for i in 0..4 { w_wheel += c.shares[i] * self.wheels[i].omega; }
+        self.gearbox(h, input, vf, w_wheel);
+        let reverse_auto = c.automatic && self.gear == -1;
+        let (thr_cmd, brk_cmd) = if reverse_auto {
+            (input.brake, if vf < -0.5 { input.throttle } else { 0.0 })
+        } else {
+            (input.throttle, input.brake)
+        };
+        self.thr_cmd = thr_cmd;
+        self.brake_out = brk_cmd;
+        self.hand_out = input.handbrake;
+
+        // ---------------------------------------------------------------- suspension geometry
+        let a_dir = -up;
+        for i in 0..4 {
+            let w = &mut self.wheels[i];
+            let mount_w = self.pos + rot * w.mount;
+            let vm = self.vel + omega_w.cross(mount_w - self.pos);
+            let mut gp = Vec3::new(mount_w.x, ground.height(mount_w.x, mount_w.z), mount_w.z);
+            let mut n = ground.normal(mount_w.x, mount_w.z);
+            let mut t = c.rest_len;
+            let mut ok = true;
+            for _ in 0..2 {
+                let an = a_dir.dot(n);
+                if an > -0.2 { ok = false; break; }
+                t = ((gp - mount_w).dot(n) + c.radius) / an;
+                let p = mount_w + a_dir * t;
+                gp = Vec3::new(p.x, ground.height(p.x, p.z), p.z);
+                n = ground.normal(p.x, p.z);
+            }
+            let an = a_dir.dot(n);
+            if !ok || an > -0.2 {
+                w.xu = -1.0;
+                w.xd = 0.0;
+                w.on_ground = false;
+                w.comp = 0.0;
+                w.hub = mount_w + a_dir * c.rest_len;
+                continue;
+            }
+            w.xu = c.rest_len - t;
+            w.xd = n.dot(vm) / an;
+            w.n = n;
+            w.cp = mount_w + a_dir * t - n * c.radius;
+            w.grip = ground.grip(w.cp.x, w.cp.z).max(0.0);
+            w.soft = ground.drag(w.cp.x, w.cp.z);
+            w.surface = ground.surface(w.cp.x, w.cp.z);
+            w.on_ground = w.xu > 0.0;
+            w.comp = w.xu.clamp(0.0, c.travel);
+            w.hub = mount_w + a_dir * (c.rest_len - w.comp);
+        }
+
+        // ---------------------------------------------------------------- suspension forces
+        let mut arb = [0.0f32; 4];
+        {
+            let tf = self.wheels[1].mount.x - self.wheels[0].mount.x;
+            let tr = self.wheels[3].mount.x - self.wheels[2].mount.x;
+            let df = (self.wheels[0].comp - self.wheels[1].comp) * c.arb_f / (tf * tf);
+            let dr = (self.wheels[2].comp - self.wheels[3].comp) * c.arb_r / (tr * tr);
+            arb[0] = df;
+            arb[1] = -df;
+            arb[2] = dr;
+            arb[3] = -dr;
+        }
+        let mut f_tot = Vec3::new(0.0, -c.mass * G, 0.0);
+        let mut tq_tot = Vec3::ZERO;
+
+        // ---------------------------------------------------------------- tyres
+        let mut rest = [0.0f32; 4];
+        let mut fx_s = [0.0f32; 4];
+        let r = c.radius;
+        for i in 0..4 {
+            let w = &mut self.wheels[i];
+            w.fx = 0.0;
+            w.fy = 0.0;
+            w.kk = 0.0;
+            w.load = 0.0;
+            w.slip_v = 0.0;
+            if !w.on_ground {
+                w.kappa *= 0.98;
+                w.alpha *= 0.98;
+                rest[i] = 0.0;
+                continue;
+            }
+            // suspension normal force
+            let damp = if w.xd > 0.0 { w.c_bump } else { w.c_reb };
+            let mut fz = w.k * w.comp + damp * w.xd + arb[i];
+            let pen = w.xu - (c.travel - 0.02);
+            if pen > 0.0 {
+                fz += 250_000.0 * pen;
+                if w.xu > c.travel { fz += 1_200_000.0 * (w.xu - c.travel); }
+                if w.xd > 0.0 { fz += 6000.0 * w.xd * (pen / 0.02).min(1.0); }
+            }
+            let fz = fz.max(0.0);
+            w.load = fz;
+
+            // wheel frame
+            let (ss, cs) = w.steer.sin_cos();
+            let hf = rot * Vec3::new(ss, 0.0, -cs);
+            let mut fg = hf - w.n * hf.dot(w.n);
+            let l = fg.length();
+            fg = if l > 1e-4 { fg / l } else { fwd };
+            let lg = fg.cross(w.n);
+            w.fg = fg;
+            w.lg = lg;
+            let vc = self.vel + omega_w.cross(w.cp - self.pos);
+            let vx = vc.dot(fg);
+            let vy = vc.dot(lg);
+            let r_om = w.omega * r;
+            w.slip_v = ((r_om - vx).powi(2) + vy * vy).sqrt();
+
+            // relaxation (implicit)
+            let sig_x = 0.5 * c.sigma;
+            let sig_y = c.sigma;
+            let ax = vx.abs() / sig_x;
+            let ay = vx.abs() / sig_y;
+            w.kappa = ((w.kappa + h * (r_om - vx) / sig_x) / (1.0 + ax * h)).clamp(-1.5, 1.5);
+            w.alpha = ((w.alpha + h * vy / sig_y) / (1.0 + ay * h)).clamp(-4.0, 4.0);
+
+            let out = self.tire.eval(w.kappa, w.alpha, fz, w.grip);
+            // low-speed damping blend (stand-still stability)
+            let vt = (vx * vx + vy * vy).sqrt();
+            let wls = 1.0 - smoothstep(1.5, 5.0, vt);
+            let cd = 2.5 * fz * wls;
+            let mut fx = out.fx + cd * (r_om - vx);
+            let mut fy = out.fy - cd * vy;
+            let mag = (fx * fx + fy * fy).sqrt();
+            if mag > out.fmax && mag > 1e-6 {
+                let s = out.fmax / mag;
+                fx *= s;
+                fy *= s;
+            }
+            w.fx = fx;
+            w.fy = fy;
+            w.kk = out.slope_x * h * r / (sig_x * (1.0 + ax * h)) + cd * r;
+            let rr = (c.crr + w.soft) * fz * r * (r_om / 0.5).tanh();
+            rest[i] = -rr - r * fx;
+            fx_s[i] = fx;
+        }
+
+        // ---------------------------------------------------------------- engine
+        let rpm = self.omega_e * RPM_PER_RAD;
+        let ratio = if self.shift_timer > 0.0 && self.pending != self.gear {
+            0.0
+        } else {
+            self.signed_ratio(self.gear)
+        };
+        let shifting = self.shift_timer > 0.0;
+        // limiter
+        if self.cut_timer > 0.0 { self.cut_timer -= h; }
+        if self.omega_e >= c.limiter && self.cut_timer <= 0.0 { self.cut_timer = 0.05; }
+        let cut = self.cut_timer > 0.0;
+        // idle controller
+        let err = self.def.engine.idle_rpm - rpm;
+        self.idle_i = (self.idle_i + h * 0.0025 * err).clamp(0.0, 0.4);
+        let idle_thr = (self.idle_i + 0.0008 * err).clamp(0.0, 0.5);
+        // Stability control: how badly is the car over-rotating? (0..1). The handbrake switches it off so
+        // deliberate rally turns still work.
+        let yaw = omega_w.dot(up);
+        let beta = if vf > 3.0 { (self.vel.dot(rot.x_axis) / vf).atan() } else { 0.0 };
+        let grip_av = 0.25 * self.wheels.iter().map(|w| w.grip).sum::<f32>();
+        let yaw_max = grip_av.max(0.2) * 9.81 / speed.max(6.0);
+        let mut esc_lvl = 0.0f32;
+        if vf > 4.0 && input.handbrake < 0.1 {
+            let sliding = if beta * yaw > 0.0 { smoothstep(0.07, 0.25, beta.abs()) } else { 0.0 };
+            let spinning = smoothstep(0.05, 0.35, yaw.abs() - yaw_max);
+            esc_lvl = self.def.assists.stability.clamp(0.0, 1.0) * sliding.max(spinning);
+        }
+        // brake the outside front wheel to pull the nose back towards the direction of travel
+        let esc_wheel = if yaw < 0.0 { 0 } else { 1 };
+        let mut kmax = 0.0f32;
+        for i in 0..4 { if c.shares[i] > 0.0 { kmax = kmax.max(self.wheels[i].kappa); } }
+        let tcs = 1.0 - self.def.assists.traction_control * smoothstep(0.10, 0.24, kmax);
+        let esc = (1.0 - self.def.assists.stability * smoothstep(0.20, 0.50, if input.handbrake > 0.1 { 0.0 } else { beta.abs() })) * (1.0 - 0.9 * esc_lvl);
+        let pedal = (thr_cmd * tcs * esc).powf(0.85);
+        let mut thr_eff = 1.0 - (1.0 - pedal) * (1.0 - idle_thr);
+        if cut || (shifting && ratio == 0.0 && self.gear >= 1 && self.pending > self.gear) { thr_eff = 0.0; }
+        self.thr_eff = thr_eff;
+        let t_fric = c.f0 + c.f1 * ((rpm - self.def.engine.idle_rpm).max(0.0) * 0.001);
+        let t_wot = interp_curve(&self.torque_curve, rpm);
+        // turbo: spools with exhaust flow, collapses as soon as the throttle closes
+        let turbo = self.def.engine.turbo;
+        if turbo > 0.0 {
+            let want = smoothstep(1900.0, 3900.0, rpm) * thr_eff;
+            let tau = if want > self.boost { self.def.engine.turbo_lag.max(0.05) } else { 0.12 };
+            self.boost += (want - self.boost) * (1.0 - (-h / tau).exp());
+        }
+        let t_wot = t_wot * (1.0 + turbo * self.boost);
+        let t_net = (t_wot + t_fric) * thr_eff - t_fric;
+
+        // clutch capacity
+        let mut w_in0 = 0.0;
+        for i in 0..4 { w_in0 += c.shares[i] * self.wheels[i].omega; }
+        let rpm_in = (ratio * w_in0).abs() * RPM_PER_RAD;
+        let cen = smoothstep(1000.0, 3400.0, rpm);
+        let lock_rpm = 1100.0 + 1900.0 * thr_cmd;
+        let lock = smoothstep(lock_rpm, lock_rpm + 300.0, rpm_in);
+        let eng = 0.028f32.max(cen).max(lock) * smoothstep(500.0, 800.0, rpm);
+        let cap = c.clutch_max * eng * self.ramp;
+
+        // ---------------------------------------------------------------- LSD (explicit, bounded)
+        let t_axle_f = (c.shares[0] + c.shares[1]) * ratio * c.eff * self.last_tc;
+        let t_axle_r = (c.shares[2] + c.shares[3]) * ratio * c.eff * self.last_tc;
+        let kd = 500.0f32.min(0.3 * c.iw / h);
+        for (l, rr_, ta, sh) in [(0usize, 1usize, t_axle_f, c.shares[0] + c.shares[1]), (2, 3, t_axle_r, c.shares[2] + c.shares[3])] {
+            if sh <= 0.0 { continue; }
+            let lim = c.preload + c.lock_ratio * ta.abs();
+            let tl = (kd * (self.wheels[l].omega - self.wheels[rr_].omega)).clamp(-lim, lim);
+            rest[l] -= tl;
+            rest[rr_] += tl;
+        }
+
+        // ---------------------------------------------------------------- clutch + implicit driveline solve
+        let mut ie_w = [0.0f32; 4];
+        for i in 0..4 { ie_w[i] = c.iw + h * r * self.wheels[i].kk; }
+        let mut tc = 0.0f32;
+        if ratio != 0.0 && cap > 0.0 && !shifting {
+            let mut sum_a = 0.0;
+            let mut b = 0.0;
+            for i in 0..4 {
+                let s = c.shares[i];
+                if s > 0.0 {
+                    sum_a += s * rest[i] / ie_w[i];
+                    b += s * s / ie_w[i];
+                }
+            }
+            let a_ = ratio * (w_in0 + h * sum_a);
+            let bb = ratio * ratio * c.eff * h * b;
+            let x = self.omega_e + h * t_net / c.ie - a_;
+            let k = 5000.0;
+            tc = (k * x / (1.0 + k * (h / c.ie + bb))).clamp(-cap, cap);
+        }
+        self.last_tc = tc;
+        self.omega_e += h * (t_net - tc) / c.ie;
+        if shifting && self.pending != 0 {
+            // synchroniser / rev-match: engine speed follows the target of the new gear
+            let tgt = (self.signed_ratio(self.pending) * w_in0).abs().clamp(c.idle, c.redline);
+            self.omega_e += (tgt - self.omega_e) * (1.0 - (-h / 0.04).exp());
+        }
+        self.omega_e = self.omega_e.max(0.5 * c.idle);
+
+        // ---------------------------------------------------------------- wheels
+        let handbrake = input.handbrake;
+        let mut body_f = [Vec3::ZERO; 4];
+        for i in 0..4 {
+            let w = &mut self.wheels[i];
+            let drive = c.shares[i] * ratio * c.eff * tc;
+            let dw = h * (rest[i] + drive) / ie_w[i];
+            let mut om = w.omega + dw;
+            // brake torque (exact Coulomb clamp)
+            let abs_f = if self.def.assists.abs && speed > 3.0 { ((w.kappa + 0.26) / 0.07).clamp(0.0, 1.0) } else { 1.0 };
+            let brk_cmd = (if i == esc_wheel { brk_cmd.max(0.7 * esc_lvl) } else if i >= 2 { brk_cmd * (1.0 - 0.85 * esc_lvl) } else { brk_cmd }) * abs_f;
+            let tb = if w.front {
+                brk_cmd * c.brk_f
+            } else {
+                brk_cmd * c.brk_r + handbrake * c.brk_hand
+            };
+            if tb > 0.0 {
+                let dec = tb * h / c.iw;
+                om = om.signum() * (om.abs() - dec).max(0.0);
+            }
+            w.omega = om;
+            w.spin += om * h;
+            if w.on_ground {
+                let fx = fx_s[i] + w.kk * dw;
+                body_f[i] = w.n * w.load + w.fg * fx + w.lg * w.fy;
+            }
+        }
+        for i in 0..4 {
+            let w = &self.wheels[i];
+            if w.on_ground {
+                f_tot += body_f[i];
+                tq_tot += (w.cp - self.pos).cross(body_f[i]);
+            }
+        }
+
+        // ---------------------------------------------------------------- aero
+        let v2 = self.vel.length_squared();
+        f_tot += -self.vel * (c.cda_half * speed);
+        let down = up * (c.cla_half * v2 * 0.5);
+        let pf = self.pos + rot * Vec3::new(0.0, 0.0, -c.a);
+        let pr = self.pos + rot * Vec3::new(0.0, 0.0, c.wb - c.a);
+        f_tot += down * 2.0;
+        tq_tot += (pf - self.pos).cross(down) + (pr - self.pos).cross(down);
+
+        // ---------------------------------------------------------------- integrate body
+        self.vel += f_tot * (h / c.mass);
+        let tq_b = rot.transpose() * tq_tot;
+        let iw_b = self.ang * c.inertia;
+        let gyro = self.ang.cross(iw_b);
+        self.ang += (tq_b - gyro) * c.inv_inertia * h;
+        self.pos += self.vel * h;
+        let dq = Quat::from_scaled_axis(self.ang * h);
+        self.quat = (self.quat * dq).normalize();
+    }
+
+    fn write_state(&mut self) {
+        let c = &self.c;
+        let s = &mut self.state;
+        s.pos = self.pos;
+        s.rot = self.quat;
+        s.vel = self.vel;
+        s.speed_kmh = self.vel.length() * 3.6;
+        s.rpm = self.omega_e * RPM_PER_RAD;
+        s.gear = self.gear;
+        s.throttle = self.thr_cmd;
+        s.engine_load = if self.cut_timer > 0.0 { 0.0 } else { self.thr_eff.clamp(0.0, 1.0) };
+        s.on_limiter = self.cut_timer > 0.0;
+        s.brake = self.brake_out;
+        s.handbrake = self.hand_out;
+        s.boost = self.boost;
+        s.shift_count = self.shifts;
+        s.impact = self.impact;
+        let _ = c;
+        for i in 0..4 {
+            let w = &self.wheels[i];
+            s.wheels[i] = WheelState {
+                pos: w.hub,
+                steer_angle: w.steer,
+                spin_angle: w.spin,
+                compression: w.comp,
+                load: w.load,
+                slip_ratio: w.kappa.clamp(-1.0, 1.0),
+                slip_angle: w.alpha.atan(),
+                on_ground: w.on_ground,
+                surface: w.surface,
+                slip_speed: w.slip_v,
+                susp_vel: if w.on_ground { w.xd } else { 0.0 },
+            };
+        }
+    }
+}

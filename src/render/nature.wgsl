@@ -1,0 +1,310 @@
+// ---------------------------------------------------------------- terrain
+struct TOut {
+    @builtin(position) clip: vec4<f32>,
+    @location(0) wpos: vec3<f32>,
+    @location(1) nxz: vec2<f32>,
+};
+
+@vertex
+fn vs_terrain(@location(0) pos: vec3<f32>, @location(1) nxz: vec2<f32>) -> TOut {
+    var o: TOut;
+    o.wpos = pos;
+    o.nxz = nxz;
+    o.clip = g.view_proj * vec4<f32>(pos, 1.0);
+    return o;
+}
+
+fn base_h(p: vec2<f32>) -> f32 {
+    let q = clamp(p + 700.0, vec2<f32>(0.0), vec2<f32>(1399.99));
+    let i = vec2<i32>(floor(q));
+    let f = fract(q);
+    let a = mix(textureLoad(base_tex, i, 0).r, textureLoad(base_tex, i + vec2<i32>(1, 0), 0).r, f.x);
+    let b = mix(textureLoad(base_tex, i + vec2<i32>(0, 1), 0).r, textureLoad(base_tex, i + vec2<i32>(1, 1), 0).r, f.x);
+    return mix(a, b, f.y);
+}
+
+// the finely meshed square around the car, where ruts are real geometry
+@vertex
+fn vs_patch(@location(0) pos: vec3<f32>) -> TOut {
+    let p = g.patch_c.xy + pos.xz;
+    let e = max(abs(pos.x), abs(pos.z));
+    let k = 1.0 - smoothstep(g.patch_c.z - 3.0, g.patch_c.z - 0.3, e);
+    let y = base_h(p) + deform_at(p).x * k - pos.y * 0.6;
+    let n = normalize(vec3<f32>(base_h(p - vec2<f32>(1.0, 0.0)) - base_h(p + vec2<f32>(1.0, 0.0)), 2.0, base_h(p - vec2<f32>(0.0, 1.0)) - base_h(p + vec2<f32>(0.0, 1.0))));
+    var o: TOut;
+    o.wpos = vec3<f32>(p.x, y, p.y);
+    o.nxz = n.xz;
+    o.clip = g.view_proj * vec4<f32>(o.wpos, 1.0);
+    return o;
+}
+
+// nearest cell: distance, random id, and the offset from its centre (which gives a smooth stone normal)
+fn voro(p: vec2<f32>) -> vec4<f32> {
+    let i = floor(p);
+    let f = fract(p);
+    var best = vec4<f32>(9.0, 0.0, 0.0, 0.0);
+    for (var y = -1; y <= 1; y++) {
+        for (var x = -1; x <= 1; x++) {
+            let o = vec2<f32>(f32(x), f32(y));
+            let h = hash21(i + o);
+            let h2 = hash21(i + o + vec2<f32>(41.3, 17.7));
+            let v = f - (o + vec2<f32>(h, h2) * 0.8 + 0.1);
+            let d = length(v);
+            if (d < best.x) { best = vec4<f32>(d, fract(h * 7.31 + h2), v); }
+        }
+    }
+    return best;
+}
+
+@fragment
+fn fs_patch(in: TOut) -> @location(0) vec4<f32> { return shade_ground(in); }
+
+@fragment
+fn fs_terrain(in: TOut) -> @location(0) vec4<f32> {
+    let c = shade_ground(in);
+    let e = abs(in.wpos.xz - g.patch_c.xy);
+    if (max(e.x, e.y) < g.patch_c.z - 0.15) { discard; }
+    return c;
+}
+
+fn shade_ground(in: TOut) -> vec4<f32> {
+    let p = in.wpos.xz;
+    let toeye = g.eye.xyz - in.wpos;
+    let dist = length(toeye);
+    let V = toeye / dist;
+    let gt = textureSample(ground_tex, lin_samp, (p + 700.5) / 1401.0).rg;
+    let d = gt.r * 12.75;
+    let canopy = gt.g;
+    let Nb = normalize(vec3<f32>(in.nxz.x, sqrt(max(1.0 - dot(in.nxz, in.nxz), 0.01)), in.nxz.y));
+
+    // ---- tyre ruts
+    let df = deform_at(p);
+    let e1 = 0.07;
+    var ruts = vec2<f32>(0.0);
+    if (length(p - g.patch_c.xy) < 60.0) { ruts = vec2<f32>(deform_at(p + vec2<f32>(e1, 0.0)).x - deform_at(p - vec2<f32>(e1, 0.0)).x, deform_at(p + vec2<f32>(0.0, e1)).x - deform_at(p - vec2<f32>(0.0, e1)).x) / (2.0 * e1); }
+    let N0 = normalize(Nb + vec3<f32>(-ruts.x, 0.0, -ruts.y) * 1.6);
+    let rutd = smoothstep(0.004, 0.034, -df.x);
+    let pile = smoothstep(0.003, 0.022, df.x);
+
+    let nb = fbm(p * 0.03);
+    let nm = fbm(p * 0.45);
+    let ns = vnoise(p * 3.3);
+    let nf = vnoise(p * 13.0);
+
+    // ---- where the road is
+    let de = d + (nm - 0.47) * 1.7;
+    let road = 1.0 - smoothstep(3.5, 4.3, de);
+    let verge = 1.0 - smoothstep(4.2, 6.2, de);
+    let rw = (nm - 0.47) * 0.35;
+    let rut = exp(-pow((d - 1.0 + rw) / 0.42, 2.0)) + 0.55 * exp(-pow((d - 2.15 + rw) / 0.38, 2.0));
+    let loose = clamp(1.0 - rut, 0.0, 1.0);
+
+    // ---- loose stones (three sizes) shape both colour and surface relief
+    let near = clamp(1.0 - dist / 45.0, 0.0, 1.0);
+    let v1 = voro(p * 7.0);
+    let v2 = voro(p * 19.0);
+    let v3 = voro(p * 47.0);
+    let s1 = (1.0 - smoothstep(0.16, 0.36, v1.x)) * step(0.80, v1.y) * loose;
+    let s2 = (1.0 - smoothstep(0.22, 0.46, v2.x)) * step(0.50, v2.y) * mix(0.35, 1.0, loose);
+    let s3 = 1.0 - smoothstep(0.2, 0.6, v3.x);
+    let stony = max(road, verge * 0.6) * near;
+
+    // ---- materials
+    var gravel = mix(vec3<f32>(0.235, 0.190, 0.140), vec3<f32>(0.315, 0.262, 0.200), ns) * (0.78 + 0.45 * nb);
+    gravel = mix(gravel, gravel * vec3<f32>(0.72, 0.70, 0.68), clamp(rut, 0.0, 1.0) * 0.8);
+    gravel *= 0.90 + 0.20 * nf;
+    gravel *= mix(1.0, 0.72 + 0.50 * s3, near);
+    gravel = mix(gravel, vec3<f32>(0.33, 0.31, 0.285) * (0.55 + 0.8 * fract(v2.y * 5.7)), s2 * stony * 0.8);
+    gravel = mix(gravel, vec3<f32>(0.38, 0.36, 0.33) * (0.55 + 0.8 * fract(v1.y * 9.1)), s1 * stony);
+    let dirt = vec3<f32>(0.155, 0.112, 0.074) * (0.7 + 0.6 * nm) * (0.85 + 0.3 * nf);
+    var grass = mix(vec3<f32>(0.060, 0.080, 0.020), vec3<f32>(0.150, 0.140, 0.048), smoothstep(0.3, 0.65, nb + (nm - 0.47) * 0.5));
+    grass *= (0.70 + 0.35 * ns + 0.30 * nf * clamp(1.0 - dist / 120.0, 0.0, 1.0));
+    let litter = vec3<f32>(0.070, 0.048, 0.027) * (0.6 + 0.9 * ns);
+    grass = mix(grass, litter, clamp(canopy * 1.1 + (nm - 0.6), 0.0, 0.85));
+    let rockc = vec3<f32>(0.19, 0.18, 0.165) * (0.6 + 0.8 * fbm(vec2<f32>(p.x + p.y, in.wpos.y * 2.0) * 0.8));
+    grass = mix(grass, rockc, smoothstep(0.80, 0.68, N0.y + (nm - 0.47) * 0.15));
+    var alb = mix(grass, dirt, verge);
+    alb = mix(alb, gravel, road);
+    // sparse growth down the middle of the track
+    let mid_g = (1.0 - smoothstep(0.05, 0.42, d)) * smoothstep(0.50, 0.66, nm + (nf - 0.5) * 0.2) * road;
+    alb = mix(alb, grass * 0.9, mid_g * 0.7);
+
+    // freshly turned earth: dark and damp in the rut, pale loose stuff thrown up beside it
+    alb = mix(alb, alb * vec3<f32>(0.46, 0.41, 0.36), rutd * 0.95);
+    alb = mix(alb, mix(vec3<f32>(0.21, 0.155, 0.105), vec3<f32>(0.34, 0.28, 0.21), road) * (0.7 + 0.6 * nf), pile * 0.75);
+    // rain darkens everything and collects in ruts and dips
+    let wet = g.wx.y;
+    let puddle = wet * max(smoothstep(0.012, 0.030, -df.x), road * smoothstep(0.56, 0.63, nb * 0.6 + nm * 0.4 + rut * 0.06)) * smoothstep(0.93, 0.985, Nb.y);
+    alb *= 1.0 - wet * 0.42 - puddle * 0.25;
+
+    // ---- relief: stones tilt the normal away from their centres, dirt gets soft bumps
+    var tilt = (v1.zw * s1 * 2.6 + v2.zw * s2 * 1.5 + v3.zw * s3 * 0.5) * stony;
+    let bump = clamp(1.0 - dist / 50.0, 0.0, 1.0) * (1.0 - road * 0.6);
+    tilt -= (vec2<f32>(vnoise((p + vec2<f32>(0.04, 0.0)) * 5.0), vnoise((p + vec2<f32>(0.0, 0.04)) * 5.0)) - vnoise(p * 5.0)) * bump * 1.6;
+    var ripple = vec2<f32>(0.0);
+    if (puddle > 0.0) { ripple = (vec2<f32>(vnoise(p * 9.0 + g.eye.w * 3.0), vnoise(p * 9.0 - g.eye.w * 3.0 + 40.0)) - 0.5) * 0.05 * g.wx.x; }
+    let N = normalize(mix(N0 + vec3<f32>(tilt.x, 0.0, tilt.y), Nb + vec3<f32>(ripple.x, 0.0, ripple.y), puddle * 0.95));
+
+    // ---- light
+    let L = g.sun_dir.xyz;
+    let baked = 1.0 - canopy * 0.75 * smoothstep(95.0, 135.0, dist);
+    let sh = sun_shadow(in.wpos, N0) * baked * cloud_shadow(p);
+    let nl = max(dot(N, L), 0.0) * smoothstep(-0.05, 0.1, dot(N0, L));
+    // soft darkening underneath the car
+    let rel = p - g.shadow_a.xy;
+    let f = g.shadow_a.zw;
+    let q = abs(vec2<f32>(dot(rel, vec2<f32>(-f.y, f.x)), dot(rel, f))) - (g.shadow_c.xy - vec2<f32>(0.5));
+    let bd = length(max(q, vec2<f32>(0.0))) + min(max(q.x, q.y), 0.0) - 0.5;
+    let under = 1.0 - g.shadow_b.w * (1.0 - smoothstep(-0.55, 0.45, bd)) * step(abs(in.wpos.y - g.shadow_b.z), 2.0);
+    let ao = (1.0 - canopy * 0.45) * under * (1.0 - rutd * 0.35);
+    var col = alb * (g.sun_color.rgb * nl * sh + ambient(N) * ao + headlight(in.wpos, N));
+    // dry ground has a faint sheen at grazing angles towards the sun
+    col += g.sun_color.rgb * ggx(N, V, L, mix(mix(0.78, 0.42, wet), 0.10, puddle), 0.03) * mix(0.25, 0.8, wet) * sh * (0.35 + 0.65 * road);
+    let fres = 0.03 + 0.97 * pow(1.0 - max(dot(N, V), 0.0), 5.0);
+    col += env(reflect(-V, N)) * fres * (wet * 0.22 * (0.4 + 0.6 * road) + puddle * 0.85) * under;
+    col = apply_fog(col, in.wpos);
+    return vec4<f32>(col, 1.0);
+}
+
+// ---------------------------------------------------------------- trees, grass, rocks
+struct PIn {
+    @location(0) pos: vec3<f32>,
+    @location(1) nrm: vec3<f32>,
+    @location(2) col: vec4<f32>,
+    @location(3) ip: vec4<f32>,
+    @location(4) yt: vec4<f32>,
+};
+struct POut {
+    @builtin(position) clip: vec4<f32>,
+    @location(0) wpos: vec3<f32>,
+    @location(1) nrm: vec3<f32>,
+    @location(2) col: vec3<f32>,
+    @location(3) @interpolate(flat) kind: f32,
+    @location(4) up: f32,
+};
+
+@vertex
+fn vs_plant(i: PIn) -> POut {
+    let c = cos(i.yt.x);
+    let s = sin(i.yt.x);
+    var sc = i.ip.w;
+    let kind = i.col.w;
+    if (kind > 1.5 && kind < 2.5) {
+        sc *= 1.0 - smoothstep(55.0, 85.0, length(i.ip.xyz - g.eye.xyz));
+        // flattened where a wheel has run over it
+        sc *= 1.0 - 0.78 * smoothstep(0.006, 0.02, -deform_at(i.ip.xz).x);
+    }
+    var lp = vec3<f32>(i.pos.x * c + i.pos.z * s, i.pos.y, -i.pos.x * s + i.pos.z * c) * sc;
+    lp += sway(i.ip.xyz, lp, kind, g.eye.w);
+    var o: POut;
+    o.wpos = i.ip.xyz + lp;
+    o.nrm = vec3<f32>(i.nrm.x * c + i.nrm.z * s, i.nrm.y, -i.nrm.x * s + i.nrm.z * c);
+    var t = i.yt.yzw;
+    if (kind < 0.5) { t = vec3<f32>(1.0); }
+    o.col = i.col.rgb * t;
+    o.kind = kind;
+    o.up = lp.y;
+    o.clip = g.view_proj * vec4<f32>(o.wpos, 1.0);
+    return o;
+}
+
+@fragment
+fn fs_plant(in: POut) -> @location(0) vec4<f32> {
+    let N = normalize(in.nrm);
+    let V = normalize(g.eye.xyz - in.wpos);
+    let L = g.sun_dir.xyz;
+    let sh = sun_shadow(in.wpos, N) * cloud_shadow(in.wpos.xz);
+    let ndl = dot(N, L);
+    var direct = max(ndl, 0.0);
+    var ao = 1.0;
+    var glow = vec3<f32>(0.0);
+    let back = pow(max(dot(V, -L), 0.0), 3.0);
+    if (in.kind > 0.5 && in.kind < 1.5) {
+        direct = max((ndl + 0.25) / 1.25, 0.0);
+        ao = 0.55 + 0.45 * smoothstep(0.0, 6.0, in.up);
+        // sun shining through the leaves
+        glow = in.col * vec3<f32>(1.35, 1.25, 0.5) * (max(-ndl, 0.0) * 0.35 + back * 0.55);
+    } else if (in.kind > 1.5 && in.kind < 2.5) {
+        direct = 0.75;
+        ao = 0.45 + 0.55 * smoothstep(0.0, 0.3, in.up);
+        glow = in.col * vec3<f32>(1.4, 1.25, 0.5) * back * 0.55;
+    }
+    var col = in.col * (g.sun_color.rgb * direct * sh + ambient(N) * ao + headlight(in.wpos, N) * 0.8) + glow * g.sun_color.rgb * sh;
+    col = apply_fog(col, in.wpos);
+    return vec4<f32>(col, 1.0);
+}
+
+// ---------------------------------------------------------------- dust
+struct DOut {
+    @builtin(position) clip: vec4<f32>,
+    @location(0) wpos: vec3<f32>,
+    @location(1) uva: vec4<f32>,
+};
+
+@vertex
+fn vs_dust(@location(0) pos: vec3<f32>, @location(1) uva: vec4<f32>) -> DOut {
+    var o: DOut;
+    o.wpos = pos;
+    o.uva = uva;
+    o.clip = g.view_proj * vec4<f32>(pos, 1.0);
+    return o;
+}
+
+@fragment
+fn fs_dust(in: DOut) -> @location(0) vec4<f32> {
+    let r = length(in.uva.xy);
+    let n = fbm(in.uva.xy * 1.6 + vec2<f32>(in.uva.w * 37.0, in.uva.w * 11.0));
+    let body = smoothstep(1.0, 0.15, r + (n - 0.47) * 0.9);
+    let V = normalize(g.eye.xyz - in.wpos);
+    let fwd = pow(max(dot(V, -g.sun_dir.xyz), 0.0), 4.0);
+    let sh = sun_shadow(in.wpos, vec3<f32>(0.0, 1.0, 0.0)) * cloud_shadow(in.wpos.xz);
+    let lit = g.sun_color.rgb * sh * (0.45 + 0.9 * fwd + 0.25 * in.uva.y) + ambient(vec3<f32>(0.0, 1.0, 0.0)) + headlight(in.wpos, V) * 0.6;
+    var col = mix(vec3<f32>(0.36, 0.295, 0.225), vec3<f32>(0.30, 0.28, 0.26), g.wx.y) * lit;
+    col = apply_fog(col, in.wpos);
+    return vec4<f32>(col, clamp(body * in.uva.z * (1.0 - 0.45 * g.wx.y), 0.0, 1.0));
+}
+
+// ---------------------------------------------------------------- rain
+struct ROut {
+    @builtin(position) clip: vec4<f32>,
+    @location(0) wpos: vec3<f32>,
+    @location(1) u: vec2<f32>,
+};
+
+@vertex
+fn vs_rain(@builtin(vertex_index) vi: u32) -> ROut {
+    let k = f32(vi / 6u);
+    var c = array<vec2<f32>, 6>(vec2<f32>(-1.0, 0.0), vec2<f32>(1.0, 0.0), vec2<f32>(1.0, 1.0), vec2<f32>(-1.0, 0.0), vec2<f32>(1.0, 1.0), vec2<f32>(-1.0, 1.0));
+    let q = c[vi % 6u];
+    let h = vec3<f32>(hash21(vec2<f32>(k, 1.7)), hash21(vec2<f32>(k, 5.3)), hash21(vec2<f32>(k, 9.1)));
+    let box = 18.0;
+    let fall = vec3<f32>(1.2, -9.5 - 2.0 * h.x, 0.6);
+    let p = g.eye.xyz + (fract(h + fall * g.eye.w / box - g.eye.xyz / box) - 0.5) * box;
+    // drops smear along their motion relative to the camera
+    let rel = fall - g.mot.xyz;
+    let ax = rel * 0.016;
+    let V = normalize(p - g.eye.xyz);
+    let side = normalize(cross(ax, V)) * 0.0045;
+    var o: ROut;
+    o.wpos = p + ax * q.y + side * q.x;
+    o.u = q;
+    o.clip = g.view_proj * vec4<f32>(o.wpos, 1.0);
+    if (length(p - g.eye.xyz) < mix(0.8, 1.9, g.patch_c.w)) { o.clip = vec4<f32>(2.0, 2.0, 2.0, 1.0); }
+    return o;
+}
+
+@fragment
+fn fs_rain(in: ROut) -> @location(0) vec4<f32> {
+    let col = horizon(in.wpos - g.eye.xyz) * 1.1 + headlight(in.wpos, normalize(g.eye.xyz - in.wpos)) * 0.8;
+    return vec4<f32>(col, 0.30 * (1.0 - abs(in.u.x)) * g.wx.x);
+}
+
+// ---------------------------------------------------------------- best-lap ghost
+@fragment
+fn fs_ghost(in: MOut) -> @location(0) vec4<f32> {
+    let N = normalize(in.nrm);
+    let V = normalize(g.eye.xyz - in.wpos);
+    let f = pow(1.0 - abs(dot(N, V)), 2.0);
+    let near = smoothstep(4.0, 12.0, length(in.wpos - g.eye.xyz));
+    return vec4<f32>(vec3<f32>(0.15, 0.75, 1.3) * (0.5 + 2.0 * f), (0.16 + 0.45 * f) * near);
+}

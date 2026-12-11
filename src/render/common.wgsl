@@ -1,0 +1,208 @@
+struct Globals {
+    view_proj: mat4x4<f32>,
+    inv_view_proj: mat4x4<f32>,
+    eye: vec4<f32>,       // xyz, time
+    sun_dir: vec4<f32>,   // direction towards the sun
+    sun_color: vec4<f32>,
+    car_color: vec4<f32>,
+    shadow_a: vec4<f32>,  // centre.xz, forward.xz
+    shadow_b: vec4<f32>,  // quad half width, half length, y, strength
+    shadow_c: vec4<f32>,  // body half width, half length
+    screen: vec4<f32>,    // w, h, srgb_target, _
+    amb_up: vec4<f32>,
+    amb_down: vec4<f32>,
+    csm0: mat4x4<f32>,
+    csm1: mat4x4<f32>,
+    wx: vec4<f32>,      // rain, wetness, night, lightning
+    patch_c: vec4<f32>, // fine ground patch: centre xz, half size
+    lamp_p: vec4<f32>,  // headlight position, brightness
+    lamp_d: vec4<f32>,  // headlight direction
+    mot: vec4<f32>,     // camera velocity, speed-blur amount
+};
+@group(0) @binding(0) var<uniform> g: Globals;
+@group(0) @binding(1) var sky_tex: texture_2d<f32>;
+@group(0) @binding(2) var lin_samp: sampler;
+@group(0) @binding(3) var shadow_tex: texture_depth_2d_array;
+@group(0) @binding(4) var shadow_samp: sampler_comparison;
+@group(0) @binding(5) var ground_tex: texture_2d<f32>;
+@group(0) @binding(6) var base_tex: texture_2d<f32>;    // terrain height, one texel per metre
+@group(0) @binding(7) var deform_tex: texture_2d<f32>;  // tyre ruts: height, swept
+
+const PI: f32 = 3.14159265;
+const FOG_DENSITY: f32 = 0.0011;
+const EXPOSURE: f32 = 0.62;
+
+fn hash21(p: vec2<f32>) -> f32 {
+    var p3 = fract(vec3<f32>(p.x, p.y, p.x) * 0.1031);
+    p3 += dot(p3, p3.yzx + 33.33);
+    return fract((p3.x + p3.y) * p3.z);
+}
+
+fn aces(x: vec3<f32>) -> vec3<f32> {
+    let a = 2.51; let b = 0.03; let c = 2.43; let d = 0.59; let e = 0.14;
+    return clamp((x * (a * x + b)) / (x * (c * x + d) + e), vec3<f32>(0.0), vec3<f32>(1.0));
+}
+
+// Scene shaders now write linear HDR; tone mapping happens once, in the post pass.
+fn finish(c: vec3<f32>, frag: vec2<f32>) -> vec3<f32> { return c; }
+
+fn tonemap(c: vec3<f32>, frag: vec2<f32>) -> vec3<f32> {
+    var o = aces(c * EXPOSURE);
+    // dither in display space to hide 8-bit banding on smooth gradients
+    let d = (hash21(frag + vec2<f32>(g.eye.w * 37.0, 0.0)) - 0.5) * (1.5 / 255.0);
+    if (g.screen.z < 0.5) {
+        o = pow(o, vec3<f32>(1.0 / 2.2)) + d;
+    } else {
+        o = pow(max(pow(o, vec3<f32>(1.0 / 2.2)) + d, vec3<f32>(0.0)), vec3<f32>(2.2));
+    }
+    return o;
+}
+
+fn sky_base(d: vec3<f32>) -> vec3<f32> {
+    let az = atan2(d.z, d.x) / (2.0 * PI) + 0.5;
+    let v = sqrt(asin(clamp(d.y, 0.0, 1.0)) / (0.5 * PI));
+    let c = textureSampleLevel(sky_tex, lin_samp, vec2<f32>(az, (v * 95.0 + 0.5) / 96.0), 0.0).rgb;
+    let grey = vec3<f32>(0.80, 0.90, 1.0) * dot(c, vec3<f32>(0.3, 0.5, 0.2)) * 0.75;
+    return mix(c, grey, g.wx.x * 0.88) + vec3<f32>(0.8, 0.9, 1.2) * g.wx.w;
+}
+
+fn horizon(d: vec3<f32>) -> vec3<f32> {
+    return sky_base(normalize(vec3<f32>(d.x, 0.0, d.z) + vec3<f32>(1e-4, 0.03, 0.0)));
+}
+
+fn sky_full(d: vec3<f32>) -> vec3<f32> {
+    let L = g.sun_dir.xyz;
+    let sd = dot(d, L);
+    var c = sky_base(d);
+    c += g.sun_color.rgb * 14.0 * smoothstep(0.99985, 0.99995, sd);
+    c *= 1.0 - 0.9 * g.wx.x * smoothstep(0.99, 1.0, sd);
+    if (g.wx.z > 0.0 && d.y > 0.02) {
+        // stars, and a moon with a visible disc
+        let q = d.xz / (d.y + 0.35) * 70.0;
+        let h = hash21(floor(q));
+        let r = length(fract(q) - 0.5);
+        c += vec3<f32>(0.75, 0.85, 1.0) * step(0.982, h) * smoothstep(0.22, 0.0, r) * (0.10 + 0.5 * fract(h * 771.0)) * smoothstep(0.02, 0.25, d.y) * (1.0 - g.wx.x);
+        c += vec3<f32>(0.9, 0.95, 1.0) * 1.5 * smoothstep(0.99972, 0.99978, sd) * (0.7 + 0.5 * vnoise(d.xz * 160.0)) * g.wx.z * (1.0 - g.wx.x);
+    }
+    // clouds on a flat layer, lit from the sun side
+    if (d.y > 0.015) {
+        let uv = d.xz / (d.y + 0.09) * 0.85 + vec2<f32>(g.eye.w * 0.004, 3.7);
+        let n = fbm(uv) + 0.35 * (fbm(uv * 4.1) - 0.47);
+        let n2 = fbm(uv + normalize(L.xz) * 0.16) + 0.35 * (fbm((uv + normalize(L.xz) * 0.06) * 4.1) - 0.47);
+        let den = smoothstep(0.47 - 0.30 * g.wx.x, 0.70 - 0.25 * g.wx.x, n);
+        let lit = clamp(0.55 + (n - n2) * 2.8, 0.0, 1.0);
+        let thick = smoothstep(0.55, 0.85, n);
+        let silver = pow(max(sd, 0.0), 10.0) * (1.0 - thick);
+        let cc = g.amb_up.rgb * mix(1.15, 0.75, thick) + g.sun_color.rgb * (0.10 + 0.26 * lit) * mix(1.0, 0.75, thick) + g.sun_color.rgb * silver * 0.5;
+        let a = den * smoothstep(0.02, 0.22, d.y) * 0.92;
+        c = mix(c, cc, a);
+    }
+    // hazy ridgelines past the edge of the map
+    let dir = normalize(d.xz + vec2<f32>(1e-5, 0.0));
+    let hz = horizon(d);
+    let r1 = 0.050 + 0.085 * fbm(dir * 3.1 + 5.0) + 0.010 * vnoise(dir * 60.0);
+    let r2 = 0.018 + 0.075 * fbm(dir * 5.3 + 11.0) + 0.008 * vnoise(dir * 90.0);
+    c = mix(c, mix(hz, vec3<f32>(0.10, 0.14, 0.20), 0.30), smoothstep(0.0025, -0.0025, d.y - r1));
+    c = mix(c, mix(hz, vec3<f32>(0.05, 0.08, 0.07), 0.50), smoothstep(0.0025, -0.0025, d.y - r2));
+    return c;
+}
+
+fn env(r: vec3<f32>) -> vec3<f32> {
+    let gcol = g.amb_down.rgb * 1.2;
+    // soft treeline in reflections
+    let trees = mix(vec3<f32>(0.03, 0.04, 0.02) * g.sun_color.rgb * 0.5, horizon(r), 0.25);
+    var c = sky_base(r);
+    c = mix(c, trees, smoothstep(0.24, 0.08, r.y));
+    return mix(c, gcol, smoothstep(0.02, -0.10, r.y));
+}
+
+fn apply_fog(col: vec3<f32>, wp: vec3<f32>) -> vec3<f32> {
+    let v = wp - g.eye.xyz;
+    let dist = length(v);
+    let f = 1.0 - exp(-dist * FOG_DENSITY * (1.0 + 2.2 * g.wx.x) - pow(dist * 0.0006, 2.0));
+    return mix(col, horizon(v) * 0.85, f);
+}
+
+fn ambient(n: vec3<f32>) -> vec3<f32> {
+    return mix(g.amb_down.rgb, g.amb_up.rgb, n.y * 0.5 + 0.5);
+}
+
+fn headlight(wp: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
+    if (g.lamp_p.w <= 0.0) { return vec3<f32>(0.0); }
+    let v = wp - g.lamp_p.xyz;
+    let d = length(v);
+    let dir = v / max(d, 0.01);
+    let c = dot(dir, g.lamp_d.xyz);
+    let beam = smoothstep(0.55, 0.95, c) * 0.35 + smoothstep(0.93, 0.993, c);
+    let nd = max(dot(n, -dir), 0.0) * 0.80 + 0.20;
+    return vec3<f32>(1.0, 0.94, 0.82) * g.lamp_p.w * beam * nd / (1.0 + pow(d / 22.0, 2.0)) * smoothstep(0.2, 1.5, d);
+}
+
+fn deform_at(p: vec2<f32>) -> vec2<f32> {
+    let m = 1.0 - smoothstep(48.0, 60.0, length(p - g.patch_c.xy));
+    if (m <= 0.0) { return vec2<f32>(0.0); }
+    return textureSampleLevel(deform_tex, lin_samp, (p + 700.0) / 128.0, 0.0).rg * m;
+}
+
+fn cloud_shadow(p: vec2<f32>) -> f32 {
+    let n = vnoise(p * 0.006 + vec2<f32>(g.eye.w * 0.012, 0.0)) * 0.65 + vnoise(p * 0.017 + vec2<f32>(g.eye.w * 0.03, 9.0)) * 0.35;
+    return 1.0 - 0.45 * smoothstep(0.52, 0.74, n);
+}
+
+fn cascade(i: i32, m: mat4x4<f32>, wp: vec3<f32>) -> vec2<f32> {
+    let c = m * vec4<f32>(wp, 1.0);
+    let edge = max(abs(c.x), abs(c.y));
+    if (edge > 0.99) { return vec2<f32>(1.0, 0.0); }
+    let uv = vec2<f32>(c.x, -c.y) * 0.5 + 0.5;
+    var s = 0.0;
+    let t = 1.0 / 2048.0;
+    for (var y = -1; y <= 1; y++) {
+        for (var x = -1; x <= 1; x++) {
+            s += textureSampleCompareLevel(shadow_tex, shadow_samp, uv + vec2<f32>(f32(x), f32(y)) * t * 1.2, i, c.z);
+        }
+    }
+    return vec2<f32>(s / 9.0, 1.0 - smoothstep(0.85, 0.98, edge));
+}
+
+fn sun_shadow(wp: vec3<f32>, n: vec3<f32>) -> f32 {
+    let a = cascade(0, g.csm0, wp + n * 0.035);
+    if (a.y >= 1.0) { return a.x; }
+    let b = cascade(1, g.csm1, wp + n * 0.16);
+    return mix(mix(1.0, b.x, b.y), a.x, a.y);
+}
+
+fn ggx(N: vec3<f32>, V: vec3<f32>, L: vec3<f32>, rough: f32, f0: f32) -> f32 {
+    let H = normalize(V + L);
+    let nl = max(dot(N, L), 0.0);
+    let nv = max(dot(N, V), 1e-3);
+    let nh = max(dot(N, H), 0.0);
+    let vh = max(dot(V, H), 0.0);
+    let a = rough * rough;
+    let a2 = a * a;
+    let d = nh * nh * (a2 - 1.0) + 1.0;
+    let D = a2 / (PI * d * d);
+    let k = (rough + 1.0) * (rough + 1.0) / 8.0;
+    let G = (nl / (nl * (1.0 - k) + k)) * (nv / (nv * (1.0 - k) + k));
+    let F = f0 + (1.0 - f0) * pow(1.0 - vh, 5.0);
+    return min(D * G * F / (4.0 * nv), 40.0);
+}
+
+fn vnoise(p: vec2<f32>) -> f32 {
+    let i = floor(p);
+    let f = fract(p);
+    let u = f * f * (3.0 - 2.0 * f);
+    return mix(mix(hash21(i), hash21(i + vec2<f32>(1.0, 0.0)), u.x),
+               mix(hash21(i + vec2<f32>(0.0, 1.0)), hash21(i + vec2<f32>(1.0, 1.0)), u.x), u.y);
+}
+
+fn fbm(p: vec2<f32>) -> f32 {
+    var a = 0.5;
+    var s = 0.0;
+    var q = p;
+    for (var i = 0; i < 4; i++) {
+        s += a * vnoise(q);
+        q = q * 2.03 + vec2<f32>(17.1, 9.2);
+        a *= 0.5;
+    }
+    return s;
+}

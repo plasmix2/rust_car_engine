@@ -1,0 +1,52 @@
+@group(1) @binding(0) var hdr: texture_2d<f32>;
+@group(1) @binding(1) var bloom: texture_2d<f32>;
+@group(1) @binding(2) var post_s: sampler;
+struct PV { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };
+
+@vertex
+fn vs_post(@builtin(vertex_index) i: u32) -> PV {
+    let uv = vec2<f32>(f32((i << 1u) & 2u), f32(i & 2u));
+    var o: PV;
+    o.uv = uv;
+    o.pos = vec4<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, 0.0, 1.0);
+    return o;
+}
+
+@fragment
+fn fs_post(in: PV) -> @location(0) vec4<f32> {
+    var c = textureSampleLevel(hdr, post_s, in.uv, 0.0).rgb;
+    // speed blur: streaks outwards at the edges of the view, the car itself stays sharp
+    if (g.mot.w > 0.001) {
+        let v = in.uv - vec2<f32>(0.5, 0.48);
+        let k = g.mot.w * smoothstep(0.18, 0.75, length(v * vec2<f32>(1.0, 0.8)));
+        let j = hash21(in.pos.xy + 7.0);
+        for (var i = 1; i <= 6; i++) {
+            c += textureSampleLevel(hdr, post_s, in.uv - v * k * 0.07 * (f32(i) - j) / 6.0, 0.0).rgb;
+        }
+        c /= 7.0;
+    }
+    c += textureSampleLevel(bloom, post_s, in.uv, 0.0).rgb * 0.045;
+
+    // light shafts: march towards the sun through the bright-pass image
+    let sc = g.view_proj * vec4<f32>(g.sun_dir.xyz, 0.0);
+    if (sc.w > 0.05) {
+        let sun_uv = vec2<f32>(sc.x, -sc.y) / sc.w * 0.5 + 0.5;
+        let off = length((sun_uv - 0.5) * 1.1);
+        let vis = 1.0 - smoothstep(0.55, 1.1, off);
+        if (vis > 0.0) {
+            let dv = (sun_uv - in.uv) / 28.0;
+            var uv = in.uv + dv * hash21(in.pos.xy);
+            var acc = vec3<f32>(0.0);
+            var w = 1.0;
+            for (var k = 0; k < 26; k++) {
+                acc += min(textureSampleLevel(hdr, post_s, uv, 0.0).rgb, vec3<f32>(6.0)) * smoothstep(1.6, 4.0, textureSampleLevel(hdr, post_s, uv, 0.0).r) * w;
+                w *= 0.95;
+                uv += dv;
+            }
+            c += acc / 26.0 * 0.10 * vis * vec3<f32>(1.0, 0.9, 0.75);
+        }
+    }
+    let q = in.uv - 0.5;
+    c *= 1.0 - dot(q, q) * 0.45;
+    return vec4<f32>(tonemap(c, in.pos.xy), 1.0);
+}

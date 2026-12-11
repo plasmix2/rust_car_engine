@@ -1,0 +1,90 @@
+name = "Apex RS Rally"
+
+[body]
+mass = 1260.0
+inertia = [1500.0, 1700.0, 480.0]
+cg_height = 0.53
+cg_to_front_axle = 1.14
+wheelbase = 2.54
+track_front = 1.60
+track_rear = 1.60
+size = [1.86, 1.43, 4.02]
+color = [0.03, 0.10, 0.42]
+
+[engine]
+idle_rpm = 1100.0
+redline_rpm = 7300.0
+limiter_rpm = 7600.0
+inertia = 0.16
+torque_curve = [[1000,150],[2000,215],[3000,260],[4000,285],[5000,290],[6000,275],[7000,240],[7600,200]]
+friction_torque = 20.0
+friction_per_krpm = 6.0
+cylinders = 4
+turbo = 0.55
+turbo_lag = 0.45
+
+[drivetrain]
+layout = "AWD"
+awd_front_bias = 0.42
+gear_ratios = [3.30, 2.25, 1.68, 1.33, 1.08, 0.90]
+reverse_ratio = 3.40
+final_drive = 3.9
+efficiency = 0.92
+shift_time = 0.10
+clutch_max_torque = 900.0
+diff_preload = 110.0
+diff_lock_ratio = 0.40
+
+[brakes]
+max_torque_front = 2200.0
+max_torque_rear = 1400.0
+handbrake_torque = 2500.0
+
+[suspension]
+spring_front = 34000.0
+spring_rear = 32000.0
+damper_bump_front = 3000.0
+damper_rebound_front = 4500.0
+damper_bump_rear = 2800.0
+damper_rebound_rear = 4500.0
+rest_length = 0.48
+travel = 0.27
+anti_roll_front = 16000.0
+anti_roll_rear = 14000.0
+
+[tires]
+radius = 0.325
+width = 0.215
+wheel_inertia = 1.4
+rolling_resistance = 0.013
+lat_b = 10.0
+lat_c = 1.45
+lat_d = 1.25
+lat_e = -0.5
+long_b = 14.0
+long_c = 1.45
+long_d = 1.30
+long_e = -0.3
+load_sensitivity = 0.08
+nominal_load = 4000.0
+relaxation_length = 0.4
+
+[aero]
+drag_cd = 0.36
+frontal_area = 2.05
+lift_cl = -0.10
+air_density = 1.225
+
+[steering]
+max_angle_deg = 36.0
+speed_reduction = 0.7
+reduction_speed_kmh = 200.0
+ackermann = 0.7
+rate = 4.0
+
+[audio]
+sample_dir = "assets/audio"
+engine_gain = 1.0
+open_exhaust = true
+gear_whine = 1.0
+pops = 1.0
