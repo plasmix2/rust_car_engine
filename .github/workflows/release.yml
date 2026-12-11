@@ -1,0 +1,32 @@
+name: Release
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    env:
+      APEX_BUILD: ${{ github.run_number }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release
+      - name: Package
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory dist/apex | Out-Null
+          Copy-Item target/release/apex.exe dist/apex/apex.exe
+          Copy-Item assets dist/apex/assets -Recurse
+          Compress-Archive -Path dist/apex/* -DestinationPath dist/apex-windows.zip
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: build-${{ github.run_number }}
+          name: Apex Rally build ${{ github.run_number }}
+          files: dist/apex-windows.zip
+          make_latest: true

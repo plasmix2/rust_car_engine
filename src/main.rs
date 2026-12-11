@@ -7,6 +7,7 @@ mod png;
 mod render;
 mod sim;
 mod stage;
+mod update;
 mod world;
 
 use std::path::PathBuf;
@@ -849,6 +850,10 @@ fn find_car_path(arg: Option<String>) -> String {
 
 fn main() {
     env_logger::init();
+    if update::apply_staged() {
+        return;
+    }
+    update::check_in_background();
     let mut car = None;
     let mut demo: Option<Demo> = None;
     let mut it = std::env::args().skip(1);
