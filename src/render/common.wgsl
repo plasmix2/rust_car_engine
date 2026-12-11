@@ -6,7 +6,7 @@ struct Globals {
     sun_color: vec4<f32>,
     car_color: vec4<f32>,
     shadow_a: vec4<f32>,  // centre.xz, forward.xz
-    shadow_b: vec4<f32>,  // quad half width, half length, y, strength
+    shadow_b: vec4<f32>,  // car damage 0..1, angle of the worst hit, ground y, shadow strength
     shadow_c: vec4<f32>,  // body half width, half length
     screen: vec4<f32>,    // w, h, srgb_target, upscale sharpening
     amb_up: vec4<f32>,

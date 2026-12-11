@@ -148,6 +148,8 @@ pub struct Renderer {
     pub fx: SceneFx,
     /// Other cars to draw, see-through: the best-lap ghost and other players.
     pub others: Vec<(Vec3, Quat)>,
+    /// crash damage: how much (0..1) and where the worst hit was (angle round the car, 0 = front)
+    pub damage: [f32; 2],
     _window: Arc<Window>,
     surface: wgpu::Surface<'static>,
     device: wgpu::Device,
@@ -706,6 +708,7 @@ impl Renderer {
         let mut this = Renderer {
             fx: SceneFx::default(),
             others: Vec::new(),
+            damage: [0.0; 2],
             _window: window,
             surface,
             device,
@@ -1269,7 +1272,7 @@ impl Renderer {
             sun_color: (sky.sun_color * (1.0 - 0.82 * fx.rain)).extend(0.0).to_array(),
             car_color: [self.car_color[0], self.car_color[1], self.car_color[2], self.car_mud],
             shadow_a: [centre.x, centre.z, f2.x, f2.y],
-            shadow_b: [0.0, 0.0, ground_y, 0.8 * height_fade],
+            shadow_b: [self.damage[0], self.damage[1], ground_y, 0.8 * height_fade],
             shadow_c: [hw0, hl0, self.tire_r, self.snow],
             screen: [w, h, if self.srgb { 1.0 } else { 0.0 }, ((1.0 - self.scale) * 1.6).clamp(0.0, 0.8)],
             amb_up: (overcast(sky.amb_up) + Vec3::new(1.0, 1.1, 1.5) * fx.flash).extend(0.0).to_array(),
@@ -1298,7 +1301,7 @@ impl Renderer {
         insts[5] = Instance::new(body_m * car::steering_wheel_matrix(&self.car_def, turn), [1.0; 4]);
         self.queue.write_buffer(&self.car_inst, 0, bytemuck::cast_slice(&insts));
         // other cars fade out of the way when they sit right on top of ours
-        let others: Vec<Instance> = self.others.iter().filter(|(p, _)| p.distance(s.pos) > 2.5).take(MAX_OTHERS).map(|(p, q)| Instance::new(Mat4::from_rotation_translation(*q, *p), [1.0; 4])).collect();
+        let others: Vec<Instance> = self.others.iter().filter(|(p, _)| p.distance(s.pos) > 2.5).take(MAX_OTHERS).map(|(p, q)| Instance::new(Mat4::from_rotation_translation(*q, *p), [1.0, 1.0, 1.0, -1.0])).collect();
         if !others.is_empty() {
             self.queue.write_buffer(&self.car_inst, (6 * std::mem::size_of::<Instance>()) as u64, bytemuck::cast_slice(&others));
         }

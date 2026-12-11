@@ -64,6 +64,7 @@ pub struct VehicleState {
     pub boost: f32,        // turbo pressure 0..1 (always 0 on cars without a turbo)
     pub shift_count: u32,  // goes up by one on every gear change
     pub impact: f32,       // m/s of speed lost in body collisions since the previous frame (0 = none)
+    pub impact_at: Vec3,   // where on the car the hardest of those hits landed (body space)
     pub wheels: [WheelState; 4],
 }
 

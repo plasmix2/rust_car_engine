@@ -210,10 +210,35 @@ struct Demo {
     mouse: Option<Vec2>,
     /// start this far round the lap (0..1)
     at: Option<f32>,
+    /// crash damage to show: amount, angle of the hit
+    damage: Option<Vec2>,
+}
+
+fn smoothstep(a: f32, b: f32, x: f32) -> f32 {
+    let t = ((x - a) / (b - a)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// Seconds added for being put back on the road in Time Attack.
+const RECOVER_PENALTY: f32 = 5.0;
+
+/// What crashes have done to the car.
+#[derive(Default, Clone, Copy)]
+struct Damage {
+    /// 0 = like new, 1 = barely holding together
+    amount: f32,
+    /// where the worst hit landed, as an angle round the car (0 = front, + = right)
+    angle: f32,
+    worst: f32,
+    /// bent steering arms pull the car this way (-1 left .. 1 right)
+    pull: f32,
+    /// seconds the car has been on its roof or side, stuck
+    stuck: f32,
 }
 
 struct Game {
     def: CarDef,
+    damage: Damage,
     /// multiplayer room (offline until there is a server to talk to)
     net: net::Session,
     world: World,
@@ -416,6 +441,7 @@ impl Game {
             .collect();
         let bests = (0..stages::STAGES.len()).map(|i| save_file(i, &def).and_then(|p| stage::saved_time(&p))).collect();
         let mut g = Game {
+            damage: Damage::default(),
             net: net::Session::offline(),
             def,
             world,
@@ -695,8 +721,20 @@ impl Game {
     }
 
     /// Put the car on the line and start the chosen mode.
+    /// Put the car back on the road where it left it, for a time penalty.
+    fn recover(&mut self) {
+        let (p, r) = self.world.pose_at(self.stage.idx);
+        self.place(p, r);
+        self.damage.stuck = 0.0;
+        if self.mode == GameMode::TimeAttack && self.stage.running() {
+            self.stage.penalty(RECOVER_PENALTY);
+            self.banner(&format!("RECOVERED  +{RECOVER_PENALTY:.0}s"), 2.0, [1.0, 0.55, 0.2, 1.0]);
+        }
+    }
+
     fn start_stage(&mut self) {
         let (p, r) = self.world.spawn();
+        self.damage = Damage::default();
         self.place(p, r);
         self.stage.restart();
         self.screen = Screen::Playing;
@@ -830,6 +868,7 @@ impl Game {
         self.world = World::generate_with(sd.seed, sd.layout());
         let (p, r) = self.world.spawn();
         self.vehicle.place(p, r);
+        self.damage = Damage::default();
         self.cam_init = true;
         self.last_wheels = None;
         self.stage = Stage::new(&self.world, save_file(i, &self.def));
@@ -866,6 +905,7 @@ impl Game {
         self.def = self.cars[i].1.clone();
         let st = self.vehicle.state();
         self.vehicle = sim::Vehicle::new(&self.def, st.pos);
+        self.damage = Damage::default();
         self.vehicle.place(st.pos, st.rot);
         self.last_wheels = None;
         self.stage = Stage::new(&self.world, if self.demo.is_some() { None } else { save_file(self.stage_idx, &self.def) });
@@ -1044,10 +1084,7 @@ impl Game {
         match c {
             Cmd::ShiftUp => self.keys.shift_up = true,
             Cmd::ShiftDown => self.keys.shift_down = true,
-            Cmd::Recover => {
-                let (p, r) = self.world.pose_at(self.stage.idx);
-                self.place(p, r);
-            }
+            Cmd::Recover => self.recover(),
             Cmd::Restart => self.start_stage(),
             Cmd::Camera => {
                 self.camera = (self.camera + 1) % CAMERAS.len();
@@ -1214,6 +1251,10 @@ impl Game {
         if let Some(d) = &self.demo {
             input = self.autopilot(&self.vehicle.state(), d);
         }
+        // a battered car has less power and pulls to one side
+        let d = self.damage;
+        input.throttle *= 1.0 - 0.4 * smoothstep(0.15, 1.0, d.amount);
+        input.steer = (input.steer + d.pull * 0.07 * smoothstep(0.2, 1.0, d.amount)).clamp(-1.0, 1.0);
         let in_menu = self.screen != Screen::Playing;
         if (self.stage.held() && self.mode == GameMode::TimeAttack) || in_menu {
             input = Input { handbrake: 1.0, ..Default::default() };
@@ -1253,6 +1294,30 @@ impl Game {
             }
         }
         self.last_wheels = Some(pos);
+
+        // ---- crash damage; a car stuck on its roof or side is put back on the road
+        if state.impact > 3.0 && !in_menu {
+            let before = self.damage.amount;
+            let hit = ((state.impact - 3.0) / 32.0).min(0.6);
+            self.damage.amount = (self.damage.amount + hit).min(1.0);
+            if state.impact > self.damage.worst {
+                self.damage.worst = state.impact;
+                self.damage.angle = state.impact_at.x.atan2(-state.impact_at.z);
+                self.damage.pull = state.impact_at.x.signum();
+            }
+            if before < 0.5 && self.damage.amount >= 0.5 {
+                self.banner("HEAVY DAMAGE", 2.0, [1.0, 0.3, 0.25, 1.0]);
+            }
+        }
+        let upright = (state.rot * Vec3::Y).y;
+        if upright < 0.35 && state.vel.length() < 2.0 && !in_menu && !self.paused {
+            self.damage.stuck += dt;
+            if self.damage.stuck > 3.0 {
+                self.recover();
+            }
+        } else {
+            self.damage.stuck = 0.0;
+        }
 
         // ---- other players
         let lights = self.lights_on();
@@ -1420,6 +1485,7 @@ impl Game {
                 r.others.push(g);
             }
             r.others.extend(self.net.cars().iter().map(|c| c.pose()));
+            r.damage = [self.damage.amount, self.damage.angle];
             r.sync_ground(&mut self.world.deform, state.pos);
             r.set_hud_input(input.throttle, input.brake, input.steer);
             r.set_debug(self.debug);
@@ -1518,6 +1584,9 @@ impl Game {
 
     /// Run the demo drive and save the picture.
     fn run_demo(&mut self, d: Demo) {
+        if let Some(v) = d.damage {
+            self.damage = Damage { amount: v.x, angle: v.y, worst: 99.0, pull: v.y.signum(), stuck: 0.0 };
+        }
         if let Some(r) = self.renderer.as_mut() {
             r.set_controls_visible(false);
             r.set_tod(self.tod);
@@ -1727,7 +1796,7 @@ fn main() {
             car = Some(a);
             continue;
         }
-        let d = demo.get_or_insert(Demo { secs: 12.0, shot: "shot.png".into(), tod: 0, rain: false, camera: 0, speed: 24.0, weave: 0.0, look: Vec2::ZERO, menu: false, wander: 0.0, quality: None, hud: None, free: false, screen: None, at: None, stage: None, car: None, paint: None, mouse: None });
+        let d = demo.get_or_insert(Demo { secs: 12.0, shot: "shot.png".into(), tod: 0, rain: false, camera: 0, speed: 24.0, weave: 0.0, look: Vec2::ZERO, menu: false, wander: 0.0, quality: None, hud: None, free: false, screen: None, at: None, stage: None, car: None, paint: None, mouse: None, damage: None });
         let mut num = || it.next().and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.0);
         match a.as_str() {
             "--secs" => d.secs = num(),
@@ -1753,6 +1822,7 @@ fn main() {
             "--car" => d.car = Some(num() as usize),
             "--paint" => d.paint = Some(num() as usize),
             "--mouse" => d.mouse = Some(Vec2::new(num(), num())),
+            "--damage" => d.damage = Some(Vec2::new(num(), num())),
             _ => {}
         }
     }

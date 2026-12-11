@@ -19,6 +19,7 @@ struct MOut {
     @location(2) col: vec4<f32>,
     @location(3) @interpolate(flat) tint: vec4<f32>,
     @location(4) onrm: vec3<f32>,
+    @location(5) opos: vec3<f32>,
 };
 
 @vertex
@@ -30,6 +31,19 @@ fn vs_mesh(i: MIn) -> MOut {
         m = mat4x4<f32>(i.m0, vec4<f32>(cross(bz, i.m0.xyz), 0.0), vec4<f32>(bz, 0.0), i.m3);
     }
     var wp = m * vec4<f32>(i.pos, 1.0);
+    // crash damage: the shell is pushed in, most around the worst hit (not on other cars: tint.w < 0)
+    let mid = i32(i.col.w + 0.5);
+    let dmg = g.shadow_b.x;
+    if (dmg > 0.0 && i.tint.w > -0.5 && (mid == 0 || mid == 1 || mid == 2 || mid == 3 || mid == 6)) {
+        let hit = vec2<f32>(sin(g.shadow_b.y), -cos(g.shadow_b.y));
+        let dir = normalize(i.pos.xz + vec2<f32>(1e-4, 0.0));
+        let near = smoothstep(0.05, 0.85, dot(dir, hit));
+        let crumple = vnoise(i.pos.xz * 3.3 + i.pos.y * 2.1) * 0.65 + vnoise(i.pos.xz * 9.0 - i.pos.y * 4.0) * 0.35;
+        let dent = dmg * (0.2 + 0.8 * near) * crumple * 0.05;
+        // pushed in towards the middle of the car: one smooth direction, so thin parts bend, not tear
+        let inward = -vec3<f32>(dir.x, 0.0, dir.y);
+        wp = m * vec4<f32>(i.pos + inward * dent, 1.0);
+    }
     // a loaded tyre flattens against the ground and its sidewall bulges out (tint.w = squash in metres)
     if (i.col.w > 3.5 && i.col.w < 4.5 && i.tint.w > 0.0) {
         let low = m[3].y - g.shadow_c.z + i.tint.w;
@@ -45,6 +59,7 @@ fn vs_mesh(i: MIn) -> MOut {
     o.col = i.col;
     o.tint = i.tint;
     o.onrm = i.nrm;
+    o.opos = i.pos;
     o.clip = g.view_proj * wp;
     return o;
 }
@@ -243,6 +258,17 @@ fn fs_mesh(in: MOut) -> @location(0) vec4<f32> {
             let fr = clamp(0.05 + 0.75 * pow(1.0 - nv, 4.0), 0.0, 1.0);
             alpha = 0.58 + 0.42 * fr;
             col = (vec3<f32>(0.006, 0.008, 0.010) * (sun * nl + amb) + env(R) * fr + min(sun * ggx(N, V, L, 0.07, 0.04), vec3<f32>(10.0))) / alpha;
+            // cracked glass after a big hit: wandering lines that catch the light
+            let dmg = g.shadow_b.x;
+            if (dmg > 0.25 && in.tint.w > -0.5) {
+                let q = in.opos.xy * 7.0 + in.opos.z * 3.0;
+                let c1 = abs(vnoise(q) - 0.5);
+                let c2 = abs(vnoise(q * 2.3 + 17.0) - 0.5);
+                let w = 0.012 * smoothstep(0.25, 1.0, dmg);
+                let crack = max(1.0 - smoothstep(0.0, w, c1), (1.0 - smoothstep(0.0, w * 0.7, c2)) * smoothstep(0.5, 1.0, dmg));
+                col = mix(col, vec3<f32>(0.55, 0.58, 0.6) * (sun * 0.3 + amb + 0.15), crack * 0.85);
+                alpha = mix(alpha, 1.0, crack * 0.8);
+            }
         }
         case 2: {
             let face = 0.45 + 0.55 * nv;

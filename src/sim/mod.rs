@@ -139,6 +139,8 @@ pub struct Vehicle {
     boost: f32,
     shifts: u32,
     impact: f32,
+    /// hardest hit this frame: (speed, where on the car)
+    hit: (f32, Vec3),
     brake_out: f32,
     hand_out: f32,
     // engine / drivetrain
@@ -276,6 +278,7 @@ impl Vehicle {
             boost: 0.0,
             shifts: 0,
             impact: 0.0,
+            hit: (0.0, Vec3::ZERO),
             brake_out: 0.0,
             hand_out: 0.0,
             omega_e: c.idle,
@@ -318,6 +321,7 @@ impl Vehicle {
     /// Call once per frame after reading `state()`: clears latched one-off events.
     pub fn clear_events(&mut self) {
         self.impact = 0.0;
+        self.hit.0 = 0.0;
     }
 
     /// Crash response against solid posts: (x, z, radius, top) each. Trees are taller than the car
@@ -384,6 +388,9 @@ impl Vehicle {
                 self.vel.y = self.vel.y.min(6.0);
             }
             self.impact += vn;
+            if vn > self.hit.0 {
+                self.hit = (vn, arm_b);
+            }
         }
     }
 
@@ -883,6 +890,7 @@ impl Vehicle {
         s.boost = self.boost;
         s.shift_count = self.shifts;
         s.impact = self.impact;
+        s.impact_at = self.hit.1;
         let _ = c;
         for i in 0..4 {
             let w = &self.wheels[i];
