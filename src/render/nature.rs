@@ -2,7 +2,7 @@
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Quat, Vec3, Vec4};
 
-use super::geom::{Instance, MeshBuilder, Vertex, M_PROP};
+use super::geom::{Instance, MeshBuilder, Vertex, M_PROP, M_WATER};
 use crate::world::{World, CELL, HALF_EXTENT, N, ROAD_HALF_WIDTH};
 
 // ------------------------------------------------------------------------------------------ sky
@@ -544,11 +544,77 @@ pub fn stage_instances(w: &World) -> (Vec<Instance>, Vec<Instance>) {
         let s = if turn > 0.06 { -1.0 } else if turn < -0.06 { 1.0 } else if i % 24 == 0 { 1.0 } else { continue };
         let q = p + side * (s * (ROAD_HALF_WIDTH + 1.0));
         let yaw = (-d.x).atan2(-d.z);
+        // bridges have railings instead
+        if w.deck_height(p.x, p.z).is_some() || w.river_dist(q.x, q.z) < 24.0 {
+            continue;
+        }
         posts.push(Instance::new(Mat4::from_rotation_translation(Quat::from_rotation_y(yaw), Vec3::new(q.x, w.height(q.x, q.z) - 0.1, q.z)), white));
     }
     let (p, d) = frame(crate::world::GATE_INDEX);
     let gate = Instance::new(Mat4::from_rotation_translation(Quat::from_rotation_y((-d.x).atan2(-d.z)), p), white);
     (posts, vec![gate])
+}
+
+/// Bridges and rivers, in world space.
+pub fn build_structures(w: &World) -> MeshBuilder {
+    use crate::world::DECK_HALF;
+    let mut mb = MeshBuilder::default();
+    let plank = [0.115, 0.095, 0.075];
+    let beam = [0.12, 0.10, 0.08];
+    let steel = [0.42, 0.11, 0.05];
+    let concrete = [0.36, 0.355, 0.33];
+    for b in &w.bridges {
+        let d = &b.deck;
+        let side = |i: usize| {
+            let f = (d[(i + 1).min(d.len() - 1)] - d[i.saturating_sub(1)]) * Vec3::new(1.0, 0.0, 1.0);
+            Vec3::new(-f.z, 0.0, f.x).normalize_or_zero()
+        };
+        let (top, under) = (0.04, 0.65);
+        for i in 0..d.len() - 1 {
+            let (a, c) = (d[i], d[i + 1]);
+            let (sa, sc) = (side(i) * DECK_HALF, side(i + 1) * DECK_HALF);
+            let up = Vec3::Y;
+            // deck, its edges and underside
+            mb.quad([a - sa + up * top, c - sc + up * top, c + sc + up * top, a + sa + up * top], [up; 4], plank, M_PROP);
+            mb.quad([a - sa - up * under, c - sc - up * under, c + sc - up * under, a + sa - up * under], [-up; 4], beam, M_PROP);
+            for s in [-1.0f32, 1.0] {
+                let n = (sa * s).normalize_or_zero();
+                mb.quad([a + sa * s + up * top, c + sc * s + up * top, c + sc * s - up * under, a + sa * s - up * under], [n; 4], beam, M_PROP);
+                // railing: posts and two rails
+                let pa = a + sa * s * 0.97;
+                let pc = c + sc * s * 0.97;
+                mb.beam(pa, pa + up * 1.05, 0.06, steel, M_PROP);
+                mb.beam(pa + up * 1.0, pc + up * 1.0, 0.05, steel, M_PROP);
+                mb.beam(pa + up * 0.55, pc + up * 0.55, 0.035, steel, M_PROP);
+            }
+            if i + 2 == d.len() {
+                for s in [-1.0f32, 1.0] {
+                    let pc = c + sc * s * 0.97;
+                    mb.beam(pc, pc + up * 1.05, 0.06, steel, M_PROP);
+                }
+            }
+            // a pier every 8 m, from the river bed up to the deck
+            if i % 4 == 2 && i + 3 < d.len() {
+                let bed = w.height(a.x, a.z);
+                if a.y - bed > 1.5 {
+                    let yaw = Quat::from_rotation_arc(Vec3::X, side(i));
+                    let h = (a.y - under - bed + 1.0) * 0.5;
+                    mb.add_box(Vec3::new(a.x, bed - 1.0 + h, a.z), Vec3::new(DECK_HALF - 0.6, h, 0.45), yaw, concrete, M_PROP);
+                }
+            }
+        }
+    }
+    for run in &w.water {
+        for pair in run.windows(2) {
+            let ((a, sa), (c, sc)) = (pair[0], pair[1]);
+            mb.quad([a - sa, c - sc, c + sc, a + sa], [Vec3::Y; 4], [0.0; 3], M_WATER);
+        }
+    }
+    if mb.idx.is_empty() {
+        // GPU buffers cannot be empty: one invisible triangle
+        mb.quad([Vec3::ZERO; 4], [Vec3::Y; 4], [0.0; 3], M_PROP);
+    }
+    mb
 }
 
 // ------------------------------------------------------------------------------------------ culling

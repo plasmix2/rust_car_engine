@@ -404,6 +404,26 @@ pub struct UpdateNote {
     pub busy: bool,
 }
 
+/// One setting on the tuning screen.
+pub struct TuneRow {
+    pub name: String,
+    pub low: String,
+    pub high: String,
+    pub help: String,
+    /// -steps..=steps
+    pub value: i8,
+}
+
+/// The setup screen in the garage.
+pub struct TuneHud {
+    pub car: String,
+    pub rows: Vec<TuneRow>,
+    pub steps: i8,
+    pub sel: usize,
+    /// where the chosen part of the car is on screen
+    pub anchor: Option<[f32; 2]>,
+}
+
 /// Screens before the stage starts.
 pub enum Front {
     /// logo and "press enter"
@@ -411,8 +431,8 @@ pub enum Front {
     /// the main menu; `sub` is the line under the logo
     Home { tiles: Vec<Tile>, sel: usize, sub: String },
     Stages { cards: Vec<StageCard>, sel: usize, current: usize },
-    /// `row`: 0 car list, 1 paint
-    Garage { cars: Vec<CarCard>, sel: usize, paints: Vec<Paint>, paint: usize, row: u8 },
+    /// `row`: 0 car list, 1 paint, 2 the tune button; `tune` while the setup screen is open
+    Garage { cars: Vec<CarCard>, sel: usize, paints: Vec<Paint>, paint: usize, row: u8, tune: Option<TuneHud> },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -897,7 +917,10 @@ impl Hud {
                 Some(Front::Title) => menus::title(&mut ui),
                 Some(Front::Home { tiles, sel, sub }) => menus::home(&mut ui, tiles, *sel, sub),
                 Some(Front::Stages { cards, sel, current }) => menus::stages(&mut ui, cards, *sel, *current),
-                Some(Front::Garage { cars, sel, paints, paint, row }) => menus::garage(&mut ui, cars, *sel, paints, *paint, *row),
+                Some(Front::Garage { cars, sel, paints, paint, row, tune }) => match tune {
+                    Some(tn) => menus::tuning(&mut ui, tn),
+                    None => menus::garage(&mut ui, cars, *sel, paints, *paint, *row),
+                },
                 None => {}
             }
             if let Some(menu) = &stage.menu {

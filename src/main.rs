@@ -3,6 +3,8 @@ mod audio;
 mod car_def;
 mod common;
 mod deform;
+mod tuning;
+mod net;
 mod png;
 mod quality;
 mod stages;
@@ -26,7 +28,7 @@ use winit::window::{CursorGrabMode, Fullscreen, Window, WindowId};
 use car_def::CarDef;
 use common::{Env, Input, Sfx, VehicleState};
 use quality::Preset;
-use render::hud::{CarCard, Front, Hit, HudMode, MenuHud, MenuRow, Paint, StageCard, Tile, UpdateNote};
+use render::hud::{CarCard, Front, Hit, HudMode, MenuHud, MenuRow, Paint, StageCard, Tile, TuneHud, TuneRow, UpdateNote};
 use render::{Camera, Renderer};
 use stage::{Event, Stage};
 use world::World;
@@ -179,6 +181,9 @@ struct Settings {
     paint: Option<usize>,
     /// stage id
     stage: Option<String>,
+    /// car setups: car file name -> one step per tuning knob
+    #[serde(default)]
+    tunes: std::collections::BTreeMap<String, Vec<i8>>,
 }
 
 fn settings_path() -> Option<PathBuf> {
@@ -188,6 +193,8 @@ fn settings_path() -> Option<PathBuf> {
 /// `--demo`: the car drives itself and a screenshot is saved. Used for testing.
 #[derive(Clone)]
 struct Demo {
+    /// open the tuning screen on this setting
+    tune: Option<usize>,
     secs: f32,
     shot: String,
     tod: usize,
@@ -209,10 +216,42 @@ struct Demo {
     mouse: Option<Vec2>,
     /// start this far round the lap (0..1)
     at: Option<f32>,
+    /// crash damage to show: amount, angle of the hit
+    damage: Option<Vec2>,
+}
+
+fn smoothstep(a: f32, b: f32, x: f32) -> f32 {
+    let t = ((x - a) / (b - a)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// Seconds added for being put back on the road in Time Attack.
+const RECOVER_PENALTY: f32 = 5.0;
+
+/// What crashes have done to the car.
+#[derive(Default, Clone, Copy)]
+struct Damage {
+    /// 0 = like new, 1 = barely holding together
+    amount: f32,
+    /// where the worst hit landed, as an angle round the car (0 = front, + = right)
+    angle: f32,
+    worst: f32,
+    /// bent steering arms pull the car this way (-1 left .. 1 right)
+    pull: f32,
+    /// seconds the car has been on its roof or side, stuck
+    stuck: f32,
 }
 
 struct Game {
     def: CarDef,
+    /// car setups by car file name
+    tunes: std::collections::BTreeMap<String, Vec<i8>>,
+    /// the garage's tuning page is open, and which knob is picked
+    tuning: bool,
+    tune_sel: usize,
+    damage: Damage,
+    /// multiplayer room (offline until there is a server to talk to)
+    net: net::Session,
     world: World,
     vehicle: sim::Vehicle,
     stage: Stage,
@@ -377,7 +416,8 @@ impl Game {
         if let Some(i) = demo.as_ref().and_then(|d| d.car) {
             car_idx = i % cars.len();
         }
-        let def = cars[car_idx].1.clone();
+        let tunes = saved.as_ref().map(|s| s.tunes.clone()).unwrap_or_default();
+        let def = tuning::apply(&cars[car_idx].1, stem(&cars[car_idx].0).and_then(|k| tunes.get(&k)).map(|v| v.as_slice()).unwrap_or(&[]));
         let mut stage_idx = saved.as_ref().and_then(|s| s.stage.as_deref()).and_then(|id| stages::STAGES.iter().position(|st| st.id == id)).unwrap_or(0);
         if let Some(i) = demo.as_ref().and_then(|d| d.stage) {
             stage_idx = i % stages::STAGES.len();
@@ -393,7 +433,7 @@ impl Game {
         let previews = stages::STAGES
             .iter()
             .map(|st| {
-                let (pts, len) = world::track_outline(st.seed, 160);
+                let (pts, len) = world::track_outline(st.seed, st.shape, 160);
                 let (mut lo, mut hi) = (Vec2::splat(f32::MAX), Vec2::splat(f32::MIN));
                 for p in &pts {
                     lo = lo.min(*p);
@@ -413,6 +453,11 @@ impl Game {
             .collect();
         let bests = (0..stages::STAGES.len()).map(|i| save_file(i, &def).and_then(|p| stage::saved_time(&p))).collect();
         let mut g = Game {
+            tunes,
+            tuning: false,
+            tune_sel: 0,
+            damage: Damage::default(),
+            net: net::Session::offline(),
             def,
             world,
             vehicle,
@@ -493,6 +538,10 @@ impl Game {
         }
         if let Some(d) = g.demo.clone() {
             g.screen = d.screen.unwrap_or(Screen::Playing);
+            if let Some(k) = d.tune {
+                g.tuning = true;
+                g.tune_sel = k % tuning::KNOBS.len();
+            }
             if d.free {
                 g.mode = GameMode::FreeRoam;
             }
@@ -571,7 +620,7 @@ impl Game {
             return;
         }
         let car = std::path::Path::new(&self.cars[self.car_idx].0).file_stem().map(|s| s.to_string_lossy().into_owned());
-        let st = Settings { graphics: Some(self.preset.name().into()), hud: Some(self.hud_mode.name().into()), camera: Some(self.camera), car, paint: Some(self.paint), stage: Some(stages::STAGES[self.stage_idx].id.into()) };
+        let st = Settings { graphics: Some(self.preset.name().into()), hud: Some(self.hud_mode.name().into()), camera: Some(self.camera), car, paint: Some(self.paint), stage: Some(stages::STAGES[self.stage_idx].id.into()), tunes: self.tunes.clone() };
         if let (Some(p), Ok(t)) = (settings_path(), toml::to_string(&st)) {
             let _ = std::fs::write(p, t);
         }
@@ -691,8 +740,20 @@ impl Game {
     }
 
     /// Put the car on the line and start the chosen mode.
+    /// Put the car back on the road where it left it, for a time penalty.
+    fn recover(&mut self) {
+        let (p, r) = self.world.pose_at(self.stage.idx);
+        self.place(p, r);
+        self.damage.stuck = 0.0;
+        if self.mode == GameMode::TimeAttack && self.stage.running() {
+            self.stage.penalty(RECOVER_PENALTY);
+            self.banner(&format!("RECOVERED  +{RECOVER_PENALTY:.0}s"), 2.0, [1.0, 0.55, 0.2, 1.0]);
+        }
+    }
+
     fn start_stage(&mut self) {
         let (p, r) = self.world.spawn();
+        self.damage = Damage::default();
         self.place(p, r);
         self.stage.restart();
         self.screen = Screen::Playing;
@@ -725,7 +786,8 @@ impl Game {
                 Some(Hit::Tile(i)) if self.screen == Screen::Home => std::mem::replace(&mut self.home_sel, i as usize) != i as usize,
                 Some(Hit::Card(i)) if self.screen == Screen::Stages => std::mem::replace(&mut self.stage_sel, i as usize) != i as usize,
                 Some(Hit::Row(i) | Hit::Arrow(i, _)) if (i as usize) < self.items().len() => std::mem::replace(&mut self.menu_sel, i as usize) != i as usize,
-                Some(Hit::Tab(_) | Hit::Car(_) | Hit::Paint(_)) => true,
+                Some(Hit::Tune(i) | Hit::TuneArrow(i, _)) => std::mem::replace(&mut self.tune_sel, i as usize) != i as usize,
+                Some(Hit::Tab(_) | Hit::Car(_) | Hit::Paint(_) | Hit::TuneOpen) => true,
                 _ => false,
             };
             if moved {
@@ -771,6 +833,17 @@ impl Game {
             Hit::Paint(i) => {
                 self.garage_row = 1;
                 self.set_paint(i as usize);
+            }
+            Hit::TuneOpen => {
+                self.garage_row = 2;
+                self.tuning = true;
+                self.sfx(Sfx::UiTick);
+            }
+            Hit::Tune(i) => self.tune_sel = i as usize,
+            Hit::TuneArrow(i, right) => {
+                self.tune_sel = i as usize;
+                let v = self.tune()[self.tune_sel] + if right { 1 } else { -1 };
+                self.set_tune(self.tune_sel, v);
             }
         }
     }
@@ -826,6 +899,7 @@ impl Game {
         self.world = World::generate_with(sd.seed, sd.layout());
         let (p, r) = self.world.spawn();
         self.vehicle.place(p, r);
+        self.damage = Damage::default();
         self.cam_init = true;
         self.last_wheels = None;
         self.stage = Stage::new(&self.world, save_file(i, &self.def));
@@ -853,15 +927,46 @@ impl Game {
         self.last = Instant::now();
     }
 
+    /// Key for the current car's setup.
+    fn car_key(&self) -> String {
+        std::path::Path::new(&self.cars[self.car_idx].0).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default()
+    }
+
+    fn tune(&self) -> Vec<i8> {
+        let mut t = self.tunes.get(&self.car_key()).cloned().unwrap_or_default();
+        t.resize(tuning::KNOBS.len(), 0);
+        t
+    }
+
+    /// Change one knob of the current car's setup and rebuild the car's physics with it.
+    fn set_tune(&mut self, knob: usize, value: i8) {
+        let mut t = self.tune();
+        let value = value.clamp(-tuning::STEPS, tuning::STEPS);
+        if t[knob] == value {
+            return;
+        }
+        t[knob] = value;
+        let key = self.car_key();
+        self.tunes.insert(key, t.clone());
+        self.def = tuning::apply(&self.cars[self.car_idx].1, &t);
+        let st = self.vehicle.state();
+        self.vehicle = sim::Vehicle::new(&self.def, st.pos);
+        self.vehicle.place(st.pos, st.rot);
+        self.last_wheels = None;
+        self.sfx(Sfx::UiTick);
+        self.save_settings();
+    }
+
     fn set_car(&mut self, i: usize) {
         let i = i % self.cars.len();
         if i == self.car_idx {
             return;
         }
         self.car_idx = i;
-        self.def = self.cars[i].1.clone();
+        self.def = tuning::apply(&self.cars[i].1, &self.tune());
         let st = self.vehicle.state();
         self.vehicle = sim::Vehicle::new(&self.def, st.pos);
+        self.damage = Damage::default();
         self.vehicle.place(st.pos, st.rot);
         self.last_wheels = None;
         self.stage = Stage::new(&self.world, if self.demo.is_some() { None } else { save_file(self.stage_idx, &self.def) });
@@ -983,10 +1088,34 @@ impl Game {
                 self.sfx(Sfx::UiTick);
                 true
             }
+            Screen::Garage if self.tuning => {
+                let n = tuning::KNOBS.len();
+                match c {
+                    Cmd::Up | Cmd::Down => {
+                        self.tune_sel = (self.tune_sel + if c == Cmd::Up { n - 1 } else { 1 }) % n;
+                        self.sfx(Sfx::UiTick);
+                    }
+                    Cmd::Left | Cmd::Right => {
+                        let v = self.tune()[self.tune_sel] + if c == Cmd::Left { -1 } else { 1 };
+                        self.set_tune(self.tune_sel, v);
+                    }
+                    Cmd::Recover => self.set_tune(self.tune_sel, 0),
+                    Cmd::Pause | Cmd::Select | Cmd::Restart => {
+                        self.tuning = false;
+                        self.sfx(Sfx::UiTick);
+                    }
+                    _ => {}
+                }
+                true
+            }
             Screen::Garage => {
                 match c {
                     Cmd::Up | Cmd::Down => {
-                        self.garage_row ^= 1;
+                        self.garage_row = (self.garage_row + if c == Cmd::Up { 2 } else { 1 }) % 3;
+                        self.sfx(Sfx::UiTick);
+                    }
+                    Cmd::Select if self.garage_row == 2 => {
+                        self.tuning = true;
                         self.sfx(Sfx::UiTick);
                     }
                     Cmd::Left | Cmd::Right => {
@@ -994,6 +1123,7 @@ impl Game {
                         if self.garage_row == 0 {
                             let n = self.cars.len() as i32;
                             self.set_car((self.car_idx as i32 + d).rem_euclid(n) as usize);
+                        } else if self.garage_row == 2 {
                         } else {
                             self.set_paint((self.paint as i32 + d).rem_euclid(PAINTS.len() as i32) as usize);
                         }
@@ -1040,10 +1170,7 @@ impl Game {
         match c {
             Cmd::ShiftUp => self.keys.shift_up = true,
             Cmd::ShiftDown => self.keys.shift_down = true,
-            Cmd::Recover => {
-                let (p, r) = self.world.pose_at(self.stage.idx);
-                self.place(p, r);
-            }
+            Cmd::Recover => self.recover(),
             Cmd::Restart => self.start_stage(),
             Cmd::Camera => {
                 self.camera = (self.camera + 1) % CAMERAS.len();
@@ -1210,6 +1337,10 @@ impl Game {
         if let Some(d) = &self.demo {
             input = self.autopilot(&self.vehicle.state(), d);
         }
+        // a battered car has less power and pulls to one side
+        let d = self.damage;
+        input.throttle *= 1.0 - 0.4 * smoothstep(0.15, 1.0, d.amount);
+        input.steer = (input.steer + d.pull * 0.07 * smoothstep(0.2, 1.0, d.amount)).clamp(-1.0, 1.0);
         let in_menu = self.screen != Screen::Playing;
         if (self.stage.held() && self.mode == GameMode::TimeAttack) || in_menu {
             input = Input { handbrake: 1.0, ..Default::default() };
@@ -1249,6 +1380,34 @@ impl Game {
             }
         }
         self.last_wheels = Some(pos);
+
+        // ---- crash damage; a car stuck on its roof or side is put back on the road
+        if state.impact > 3.0 && !in_menu {
+            let before = self.damage.amount;
+            let hit = ((state.impact - 3.0) / 32.0).min(0.6);
+            self.damage.amount = (self.damage.amount + hit).min(1.0);
+            if state.impact > self.damage.worst {
+                self.damage.worst = state.impact;
+                self.damage.angle = state.impact_at.x.atan2(-state.impact_at.z);
+                self.damage.pull = state.impact_at.x.signum();
+            }
+            if before < 0.5 && self.damage.amount >= 0.5 {
+                self.banner("HEAVY DAMAGE", 2.0, [1.0, 0.3, 0.25, 1.0]);
+            }
+        }
+        let upright = (state.rot * Vec3::Y).y;
+        if upright < 0.35 && state.vel.length() < 2.0 && !in_menu && !self.paused {
+            self.damage.stuck += dt;
+            if self.damage.stuck > 3.0 {
+                self.recover();
+            }
+        } else {
+            self.damage.stuck = 0.0;
+        }
+
+        // ---- other players
+        let lights = self.lights_on();
+        self.net.tick(dt, &state, lights);
 
         // ---- weather
         self.rain = approach(self.rain, self.rain_on as u8 as f32, 0.25, 0.25, dt);
@@ -1301,6 +1460,7 @@ impl Game {
                     self.sfx(Sfx::Checkpoint);
                 }
                 Event::Finish { time, record } => {
+                    self.net.finished_lap(time);
                     self.banner(&format!("{}{}:{:05.2}", if record { "NEW BEST  " } else { "FINISH  " }, (time / 60.0) as u32, time % 60.0), 4.0, if record { green } else { white });
                     self.sfx(if record { Sfx::NewRecord } else { Sfx::Finish });
                     if let Some(a) = self.audio.as_mut() { a.say(if record { &["finish", "well_done"] } else { &["finish"] }); }
@@ -1316,7 +1476,7 @@ impl Game {
             // in the garage the car sits closer, on the right, turning slowly
             let garage = self.screen == Screen::Garage;
             let a = self.clock * if garage { 0.25 } else { 0.12 } + 2.2;
-            let (r, side) = if garage { (6.0, -2.2) } else { (6.8, 1.6) };
+            let (r, side) = if garage && self.tuning { (7.4, -2.0) } else if garage { (6.0, -2.2) } else { (6.8, 1.6) };
             let focus = state.pos + Vec3::Y * 0.55;
             let mut eye = focus + Vec3::new(a.sin() * r, if garage { 1.2 } else { 1.5 }, a.cos() * r);
             eye.y = eye.y.max(self.world.height(eye.x, eye.z) + 0.5);
@@ -1381,6 +1541,26 @@ impl Game {
                 paints: PAINTS.iter().map(|(n, c)| Paint { color: to_srgb(c.unwrap_or(self.def.body.color)), name: n.to_uppercase() }).collect(),
                 paint: self.paint,
                 row: self.garage_row,
+                tune: self.tuning.then(|| {
+                    let vals = self.tune();
+                    // wheels and springs come in pairs: point at the one on the side we can see
+                    let mut a = tuning::anchor(&self.def, self.tune_sel);
+                    if a.x * (state.rot.inverse() * (cam.eye - state.pos)).x < 0.0 {
+                        a.x = -a.x;
+                    }
+                    let part = state.pos + state.rot * a;
+                    TuneHud {
+                        car: split_car_name(&self.def.name).0.to_uppercase(),
+                        rows: tuning::KNOBS
+                            .iter()
+                            .zip(&vals)
+                            .map(|(k, &v)| TuneRow { name: k.name.to_uppercase(), low: k.low.into(), high: k.high.into(), help: k.help.into(), value: v })
+                            .collect(),
+                        steps: tuning::STEPS,
+                        sel: self.tune_sel,
+                        anchor: self.renderer.as_ref().and_then(|r| r.project(&cam, part)),
+                    }
+                }),
             }),
             Screen::Settings | Screen::Playing => None,
         };
@@ -1404,8 +1584,14 @@ impl Game {
             [f.x / l, f.z / l]
         };
         if let Some(r) = self.renderer.as_mut() {
-            let ghost = if free { None } else { self.stage.ghost() };
-            r.fx = render::SceneFx { rain: self.rain, wet: self.wet, flash: self.flash, lights, inside, cam_vel: if self.paused || self.screen != Screen::Playing { Vec3::ZERO } else { state.vel }, ghost };
+            r.fx = render::SceneFx { rain: self.rain, wet: self.wet, flash: self.flash, lights, inside, cam_vel: if self.paused || self.screen != Screen::Playing { Vec3::ZERO } else { state.vel } };
+            // the ghost and other players go down the same path
+            r.others.clear();
+            if let Some(g) = self.stage.ghost().filter(|_| !free) {
+                r.others.push(g);
+            }
+            r.others.extend(self.net.cars().iter().map(|c| c.pose()));
+            r.damage = [self.damage.amount, self.damage.angle];
             r.sync_ground(&mut self.world.deform, state.pos);
             r.set_hud_input(input.throttle, input.brake, input.steer);
             r.set_debug(self.debug);
@@ -1504,6 +1690,9 @@ impl Game {
 
     /// Run the demo drive and save the picture.
     fn run_demo(&mut self, d: Demo) {
+        if let Some(v) = d.damage {
+            self.damage = Damage { amount: v.x, angle: v.y, worst: 99.0, pull: v.y.signum(), stuck: 0.0 };
+        }
         if let Some(r) = self.renderer.as_mut() {
             r.set_controls_visible(false);
             r.set_tod(self.tod);
@@ -1713,7 +1902,7 @@ fn main() {
             car = Some(a);
             continue;
         }
-        let d = demo.get_or_insert(Demo { secs: 12.0, shot: "shot.png".into(), tod: 0, rain: false, camera: 0, speed: 24.0, weave: 0.0, look: Vec2::ZERO, menu: false, wander: 0.0, quality: None, hud: None, free: false, screen: None, at: None, stage: None, car: None, paint: None, mouse: None });
+        let d = demo.get_or_insert(Demo { secs: 12.0, shot: "shot.png".into(), tod: 0, rain: false, camera: 0, speed: 24.0, weave: 0.0, look: Vec2::ZERO, menu: false, wander: 0.0, quality: None, hud: None, free: false, screen: None, at: None, stage: None, car: None, paint: None, mouse: None, damage: None, tune: None });
         let mut num = || it.next().and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.0);
         match a.as_str() {
             "--secs" => d.secs = num(),
@@ -1735,10 +1924,15 @@ fn main() {
             "--settings" => d.screen = Some(Screen::Settings),
             "--stages" => d.screen = Some(Screen::Stages),
             "--garage" => d.screen = Some(Screen::Garage),
+            "--tune" => {
+                d.screen = Some(Screen::Garage);
+                d.tune = Some(num() as usize);
+            }
             "--stage" => d.stage = Some(num() as usize),
             "--car" => d.car = Some(num() as usize),
             "--paint" => d.paint = Some(num() as usize),
             "--mouse" => d.mouse = Some(Vec2::new(num(), num())),
+            "--damage" => d.damage = Some(Vec2::new(num(), num())),
             _ => {}
         }
     }

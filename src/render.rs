@@ -134,9 +134,10 @@ pub struct SceneFx {
     /// in-car camera
     pub inside: bool,
     pub cam_vel: Vec3,
-    /// best-lap ghost pose
-    pub ghost: Option<(Vec3, Quat)>,
 }
+
+/// Most other cars (ghost and other players) drawn at once.
+pub const MAX_OTHERS: usize = 16;
 
 const MAX_STONES: usize = 300;
 const RAIN_DROPS: u32 = 5000;
@@ -145,6 +146,10 @@ const RUT_SLOTS: usize = 32;
 
 pub struct Renderer {
     pub fx: SceneFx,
+    /// Other cars to draw, see-through: the best-lap ghost and other players.
+    pub others: Vec<(Vec3, Quat)>,
+    /// crash damage: how much (0..1) and where the worst hit was (angle round the car, 0 = front)
+    pub damage: [f32; 2],
     _window: Arc<Window>,
     surface: wgpu::Surface<'static>,
     device: wgpu::Device,
@@ -187,6 +192,9 @@ pub struct Renderer {
     wheel: GpuMesh,
     post: GpuMesh,
     gate: GpuMesh,
+    /// bridges and rivers, in world space
+    structures: GpuMesh,
+    world_inst: (wgpu::Buffer, u32),
     terrain: GpuMesh,
     terrain_lods: Vec<std::ops::Range<u32>>,
     terrain_chunks: Vec<(i32, Vec3, f32)>,
@@ -658,6 +666,9 @@ impl Renderer {
         let stone_inst = device.create_buffer(&wgpu::BufferDescriptor { label: Some("stones"), size: (MAX_STONES * std::mem::size_of::<Instance>()) as u64, usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
         let post = mesh_to_gpu(&device, &geom::build_post(), "post");
         let gate = mesh_to_gpu(&device, &nature::build_gate(), "gate");
+        let structures_mb = nature::build_structures(world);
+        let structures = mesh_to_gpu(&device, &structures_mb, "structures");
+        let world_inst = inst_buf(&device, &[Instance::new(Mat4::IDENTITY, [1.0; 4])], "world inst");
         let (posts_i, gates_i) = nature::stage_instances(world);
         let posts = inst_buf(&device, &posts_i, "posts");
         let gates = inst_buf(&device, &gates_i, "gate inst");
@@ -682,7 +693,7 @@ impl Renderer {
             })
             .collect();
         let dust_vb = device.create_buffer(&wgpu::BufferDescriptor { label: Some("dust"), size: (MAX_DUST * 6 * std::mem::size_of::<DustVert>()) as u64, usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
-        let car_inst = device.create_buffer(&wgpu::BufferDescriptor { label: Some("car instances"), size: (16 * std::mem::size_of::<Instance>()) as u64, usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+        let car_inst = device.create_buffer(&wgpu::BufferDescriptor { label: Some("car instances"), size: ((6 + MAX_OTHERS) * std::mem::size_of::<Instance>()) as u64, usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
 
         loading("ALMOST READY", 0.96);
         drop(loading);
@@ -696,6 +707,8 @@ impl Renderer {
         };
         let mut this = Renderer {
             fx: SceneFx::default(),
+            others: Vec::new(),
+            damage: [0.0; 2],
             _window: window,
             surface,
             device,
@@ -736,6 +749,8 @@ impl Renderer {
             wheel,
             post,
             gate,
+            structures,
+            world_inst,
             terrain,
             terrain_lods: ter.lods,
             terrain_chunks: ter.chunks,
@@ -930,6 +945,15 @@ impl Renderer {
         self.hud.throttle = throttle;
         self.hud.brake = brake;
         self.hud.steer = steer;
+    }
+    /// Where a world point lands on screen in pixels, or None behind the camera.
+    pub fn project(&self, cam: &Camera, p: Vec3) -> Option<[f32; 2]> {
+        let (w, h) = (self.config.width as f32, self.config.height as f32);
+        let c = proj_infinite_reverse(cam.fov_y_deg.to_radians(), w / h, 0.1) * look_at(cam.eye, cam.target) * p.extend(1.0);
+        if c.w <= 1e-3 {
+            return None;
+        }
+        Some([(c.x / c.w * 0.5 + 0.5) * w, (0.5 - c.y / c.w * 0.5) * h])
     }
     pub fn hud(&self) -> &hud::Hud {
         &self.hud
@@ -1257,7 +1281,7 @@ impl Renderer {
             sun_color: (sky.sun_color * (1.0 - 0.82 * fx.rain)).extend(0.0).to_array(),
             car_color: [self.car_color[0], self.car_color[1], self.car_color[2], self.car_mud],
             shadow_a: [centre.x, centre.z, f2.x, f2.y],
-            shadow_b: [0.0, 0.0, ground_y, 0.8 * height_fade],
+            shadow_b: [self.damage[0], self.damage[1], ground_y, 0.8 * height_fade],
             shadow_c: [hw0, hl0, self.tire_r, self.snow],
             screen: [w, h, if self.srgb { 1.0 } else { 0.0 }, ((1.0 - self.scale) * 1.6).clamp(0.0, 0.8)],
             amb_up: (overcast(sky.amb_up) + Vec3::new(1.0, 1.1, 1.5) * fx.flash).extend(0.0).to_array(),
@@ -1285,10 +1309,10 @@ impl Renderer {
         let turn = (s.wheels[0].steer_angle + s.wheels[1].steer_angle) * 4.5;
         insts[5] = Instance::new(body_m * car::steering_wheel_matrix(&self.car_def, turn), [1.0; 4]);
         self.queue.write_buffer(&self.car_inst, 0, bytemuck::cast_slice(&insts));
-        let ghost = fx.ghost.filter(|(p, _)| p.distance(s.pos) > 2.5);
-        if let Some((p, q)) = ghost {
-            let gi = Instance::new(Mat4::from_rotation_translation(q, p), [1.0; 4]);
-            self.queue.write_buffer(&self.car_inst, (6 * std::mem::size_of::<Instance>()) as u64, bytemuck::bytes_of(&gi));
+        // other cars fade out of the way when they sit right on top of ours
+        let others: Vec<Instance> = self.others.iter().filter(|(p, _)| p.distance(s.pos) > 2.5).take(MAX_OTHERS).map(|(p, q)| Instance::new(Mat4::from_rotation_translation(*q, *p), [1.0, 1.0, 1.0, -1.0])).collect();
+        if !others.is_empty() {
+            self.queue.write_buffer(&self.car_inst, (6 * std::mem::size_of::<Instance>()) as u64, bytemuck::cast_slice(&others));
         }
 
         let stones: Vec<Instance> = self
@@ -1354,6 +1378,7 @@ impl Renderer {
             draw(&mut pass, &self.wheel, &self.car_inst, 1..5);
             draw(&mut pass, &self.post, &self.posts.0, 0..self.posts.1);
             draw(&mut pass, &self.gate, &self.gates.0, 0..self.gates.1);
+            draw(&mut pass, &self.structures, &self.world_inst.0, 0..self.world_inst.1);
             pass.set_pipeline(&self.p_sh_plant);
             for sp in &self.plants {
                 for (range, c, r) in &sp.chunks {
@@ -1394,6 +1419,7 @@ impl Renderer {
             draw(&mut pass, &self.wheel, &self.car_inst, 1..5);
             draw(&mut pass, &self.post, &self.posts.0, 0..self.posts.1);
             draw(&mut pass, &self.gate, &self.gates.0, 0..self.gates.1);
+            draw(&mut pass, &self.structures, &self.world_inst.0, 0..self.world_inst.1);
 
             draw(&mut pass, &self.stone, &self.stone_inst, 0..stones.len() as u32);
 
@@ -1439,9 +1465,9 @@ impl Renderer {
 
             pass.set_pipeline(&pp.glass);
             draw(&mut pass, &self.glass, &self.car_inst, 0..1);
-            if ghost.is_some() {
+            if !others.is_empty() {
                 pass.set_pipeline(&pp.ghost);
-                draw(&mut pass, &self.body, &self.car_inst, 6..7);
+                draw(&mut pass, &self.body, &self.car_inst, 6..6 + others.len() as u32);
             }
             if !dust.is_empty() {
                 pass.set_pipeline(&pp.dust);

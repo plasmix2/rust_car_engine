@@ -23,6 +23,11 @@ pub enum Hit {
     Back,
     Confirm,
     Update,
+    /// garage: open the tuning screen
+    TuneOpen,
+    /// tuning: a row, and the arrows on it
+    Tune(u8),
+    TuneArrow(u8, bool),
 }
 
 pub const TABS: [&str; 4] = ["HOME", "STAGES", "GARAGE", "SETTINGS"];
@@ -758,16 +763,225 @@ pub(super) fn garage(ui: &mut Ui, cars: &[CarCard], sel: usize, paints: &[Paint]
             let pulse = 0.5 + 0.5 * (t * 4.0).sin();
             b.ring(cx, y, r + 5.0 * u, r + 9.0 * u + 2.0 * u * pulse * (row == 1) as u8 as f32, alpha(ACC, on));
         }
-        b.disc(cx, y + 3.0 * u, r, [0.0, 0.0, 0.0, 0.4]);
-        b.disc_g(cx, y, r, mix(p.color, WHITE, 0.25), p.color);
-        // glossy highlight
-        b.disc(cx - r * 0.3, y - r * 0.35, r * 0.28, [1.0, 1.0, 1.0, 0.35]);
+        sphere(b, cx, y, r, p.color, t * 0.6 + i as f32);
     }
     if let Some(p) = paints.get(paint) {
         y += r0 + 30.0 * u;
         st(ui.b, x0, y, 20.0 * u, &p.name, TEXT, Align::Left, false, 0.08, u);
     }
-    ui.hints(h - 60.0 * u, &[("W S", "Car / paint", None), ("A D", "Change", None), ("Q E", "Tabs", None), ("Esc", "Back", Some(Hit::Back))]);
+    // the way into the setup screen
+    y += 34.0 * u;
+    section(ui.b, x0, y, "SETUP", row == 2, u);
+    y += 26.0 * u;
+    let (bw, bh) = (300.0 * u, 54.0 * u);
+    ui.hit(x0, y, bw, bh, Hit::TuneOpen);
+    let hv = ui.ease(Hit::TuneOpen, ui.hovered(Hit::TuneOpen), 14.0);
+    let on = ui.ease(Hit::Tune(200), row == 2, 12.0).max(hv);
+    let b = &mut *ui.b;
+    b.rrect_g(x0, y, bw, bh, 6.0 * u, [1.0, 1.0, 1.0, 0.07 + 0.06 * hv], [1.0, 1.0, 1.0, 0.03 + 0.04 * hv]);
+    if on > 0.01 {
+        let ww = bw * (0.3 + 0.7 * on);
+        b.quad([[x0, y], [x0 + ww, y], [x0 + ww, y + bh], [x0, y + bh]], [alpha(ACC, on), alpha(ORANGE, on), alpha(ORANGE, on), alpha(ACC, on)]);
+    }
+    // a little spanner: handle and open jaw
+    let (ix, iy) = (x0 + 34.0 * u, y + bh * 0.5);
+    let ic = mix(TEXT, DARK, on);
+    b.stroke([ix - 10.0 * u, iy + 10.0 * u], [ix + 4.0 * u, iy - 4.0 * u], 5.0 * u, 5.0 * u, ic);
+    b.ring(ix + 6.0 * u, iy - 6.0 * u, 4.0 * u, 8.0 * u, ic);
+    b.slant = 0.21;
+    b.text(x0 + 60.0 * u, iy, 24.0 * u, "TUNE CAR", ic, Align::Left, false, 0.08);
+    b.slant = 0.0;
+    ui.hints(h - 60.0 * u, &[("W S", "Car / paint / setup", None), ("A D", "Change", None), ("Q E", "Tabs", None), ("Esc", "Back", Some(Hit::Back))]);
+}
+
+/// A paint swatch as a glossy ball: lit from the upper left, darker towards the rim, with a
+/// sharp highlight, a faint bounce light underneath and a soft shadow on the floor.
+fn sphere(b: &mut HudBuilder, cx: f32, cy: f32, r: f32, c: Col, t: f32) {
+    // shadow, squashed and spread
+    for k in 0..4 {
+        let s = 1.0 + k as f32 * 0.12;
+        let n = 36;
+        let (sx, sy) = (cx + r * 0.18, cy + r * 1.02);
+        for i in 0..n {
+            let a0 = i as f32 / n as f32 * TAU;
+            let a1 = (i + 1) as f32 / n as f32 * TAU;
+            let e = |a: f32| [sx + a.cos() * r * 0.95 * s, sy + a.sin() * r * 0.22 * s];
+            b.tri([[sx, sy], e(a0), e(a1)], [[0.0, 0.0, 0.0, 0.10], [0.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0]]);
+        }
+    }
+    let lin = |c: Col, k: f32| [c[0] * k, c[1] * k, c[2] * k, 1.0];
+    // body: discs shrinking towards the lit spot, each a little brighter
+    let (lx, ly) = (cx - r * 0.38, cy - r * 0.42);
+    let rim = lin(c, 0.28);
+    b.disc(cx, cy, r, rim);
+    let n = 14;
+    for k in 1..=n {
+        let f = k as f32 / n as f32;
+        let rr = r * (1.0 - f * 0.92);
+        let (x, y) = (cx + (lx - cx) * f, cy + (ly - cy) * f);
+        // diffuse falls off like a cosine towards the edge
+        let lit = 0.28 + 0.95 * (f * std::f32::consts::FRAC_PI_2).sin();
+        let col = mix(lin(c, lit), WHITE, (f - 0.75).max(0.0) * 0.6);
+        b.disc(x, y, rr, col);
+    }
+    // bounce light along the bottom edge
+    b.arc_fn(cx, cy, r * 0.86, r, 0.35, PI - 0.35, &|f| {
+        let s = (f * PI).sin();
+        alpha(mix(c, WHITE, 0.4), 0.30 * s)
+    });
+    // sharp highlight that drifts a touch, like the ball is turning under a lamp
+    let wob = t.sin() * 0.04;
+    b.disc_g(cx - r * (0.42 + wob), cy - r * 0.48, r * 0.26, [1.0, 1.0, 1.0, 0.85], [1.0, 1.0, 1.0, 0.0]);
+    b.disc(cx - r * (0.44 + wob), cy - r * 0.50, r * 0.07, [1.0, 1.0, 1.0, 0.95]);
+}
+
+// =====================================================================================
+// Tuning
+// =====================================================================================
+
+pub(super) fn tuning(ui: &mut Ui, tn: &TuneHud) {
+    let (h, u, t, w) = (ui.h, ui.u, ui.t, ui.w);
+    ui.b.quad([[0.0, 0.0], [w * 0.40, 0.0], [w * 0.40, h], [0.0, h]], [[0.0, 0.0, 0.03, 0.90], [0.0, 0.0, 0.03, 0.80], [0.0, 0.0, 0.03, 0.85], [0.0, 0.0, 0.03, 0.94]]);
+    ui.b.quad([[w * 0.40, 0.0], [w * 0.62, 0.0], [w * 0.62, h], [w * 0.40, h]], [[0.0, 0.0, 0.03, 0.80], [0.0, 0.0, 0.03, 0.0], [0.0, 0.0, 0.03, 0.0], [0.0, 0.0, 0.03, 0.85]]);
+    ui.header("TUNING", &tn.car, None);
+    let x0 = 90.0 * u;
+    let pw = 640.0 * u;
+    let top = 196.0 * u;
+    let rh = 58.0 * u;
+    let steps = tn.steps.max(1);
+    let notches = 2 * steps as usize + 1;
+    // slider area inside each row
+    let (sx0, sx1) = (x0 + 290.0 * u, x0 + pw - 58.0 * u);
+    let mut sel_y = top;
+    for (i, row) in tn.rows.iter().enumerate() {
+        let y = top + i as f32 * rh;
+        let id = Hit::Tune(i as u8);
+        ui.hit(x0, y, pw, rh - 8.0 * u, id);
+        let (la, ra) = (Hit::TuneArrow(i as u8, false), Hit::TuneArrow(i as u8, true));
+        ui.hit(sx0 - 44.0 * u, y, 40.0 * u, rh - 8.0 * u, la);
+        ui.hit(sx1 + 4.0 * u, y, 44.0 * u, rh - 8.0 * u, ra);
+        let hv = ui.ease(id, ui.hovered(id), 14.0);
+        let hl = ui.ease(la, ui.hovered(la), 18.0);
+        let hr = ui.ease(ra, ui.hovered(ra), 18.0);
+        let on = ui.ease(Hit::Tune(100 + i as u8), i == tn.sel, 12.0);
+        // the knob glides between notches
+        let shown = {
+            let k = 1.0 - (-ui.dt * 18.0).exp();
+            let v = ui.anim.entry(Hit::TuneArrow(100 + i as u8, false)).or_insert(row.value as f32);
+            *v += (row.value as f32 - *v) * k;
+            *v
+        };
+        if i == tn.sel {
+            sel_y = y + (rh - 8.0 * u) * 0.5;
+        }
+        let b = &mut *ui.b;
+        let rh2 = rh - 8.0 * u;
+        b.rrect_g(x0, y, pw, rh2, 6.0 * u, [1.0, 1.0, 1.0, 0.06 + 0.05 * hv], [1.0, 1.0, 1.0, 0.025 + 0.04 * hv]);
+        if on > 0.01 {
+            // a lit stripe on the left and a faint wash across
+            b.rect(x0, y, 5.0 * u, rh2, alpha(ACC, on));
+            b.quad([[x0, y], [x0 + pw, y], [x0 + pw, y + rh2], [x0, y + rh2]], [alpha(ACC, 0.22 * on), alpha(ORANGE, 0.0), alpha(ORANGE, 0.0), alpha(ACC, 0.22 * on)]);
+        }
+        let cy = y + rh2 * 0.5;
+        st(b, x0 + 22.0 * u, cy - 7.0 * u, 18.0 * u, &row.name, mix(DIM, TEXT, on.max(hv)), Align::Left, false, 0.08, u);
+        let vt = if row.value == 0 { "STOCK".to_string() } else { format!("{:+}", row.value) };
+        st(b, x0 + 22.0 * u, cy + 13.0 * u, 14.0 * u, &vt, if row.value == 0 { DIM } else { ACC }, Align::Left, true, 0.0, u);
+        // track with notches, the centre one taller
+        let ty = cy - 4.0 * u;
+        b.rrect(sx0, ty - 3.0 * u, sx1 - sx0, 6.0 * u, 3.0 * u, [1.0, 1.0, 1.0, 0.12]);
+        let xat = |v: f32| sx0 + (sx1 - sx0) * (v + steps as f32) / (2.0 * steps as f32);
+        // fill from the centre to the value
+        let (a, bx) = (xat(0.0), xat(shown));
+        if (bx - a).abs() > 0.5 {
+            let (l, r) = (a.min(bx), a.max(bx));
+            b.rrect_g(l, ty - 3.0 * u, r - l, 6.0 * u, 3.0 * u, ACC, ORANGE);
+        }
+        for q in 0..notches {
+            let nx = xat(q as f32 - steps as f32);
+            let tall = if q == steps as usize { 9.0 } else { 4.0 } * u;
+            b.rect(nx - 1.0 * u, ty + 6.0 * u, 2.0 * u, tall, [1.0, 1.0, 1.0, 0.22 + 0.2 * on]);
+        }
+        let kr = (8.0 + 2.0 * on) * u;
+        b.disc(bx, ty + 2.0 * u, kr, [0.0, 0.0, 0.0, 0.35]);
+        b.disc_g(bx, ty, kr, WHITE, mix([0.75, 0.78, 0.84, 1.0], ACC, on));
+        // ends: what each way does
+        st(b, sx0, cy + 19.0 * u, 12.0 * u, &row.low.to_uppercase(), alpha(DIM, 0.6 + 0.4 * on), Align::Left, false, 0.08, u);
+        st(b, sx1, cy + 19.0 * u, 12.0 * u, &row.high.to_uppercase(), alpha(DIM, 0.6 + 0.4 * on), Align::Right, false, 0.08, u);
+        // arrows
+        for (ax, dir, hh) in [(sx0 - 24.0 * u, -1.0f32, hl), (sx1 + 26.0 * u, 1.0, hr)] {
+            let sz = (7.0 + 2.0 * hh) * u;
+            let c = mix(alpha(TEXT, 0.35 + 0.5 * on), ACC, hh);
+            b.tri([[ax - sz * 0.6 * dir, ty - sz], [ax + sz * 0.8 * dir, ty], [ax - sz * 0.6 * dir, ty + sz]], [c; 3]);
+        }
+    }
+    // help for the chosen setting
+    let y = top + tn.rows.len() as f32 * rh + 14.0 * u;
+    if let Some(row) = tn.rows.get(tn.sel) {
+        let b = &mut *ui.b;
+        b.rrect(x0, y, pw, 92.0 * u, 6.0 * u, [0.0, 0.0, 0.0, 0.35]);
+        b.rect(x0, y, 4.0 * u, 92.0 * u, ACC);
+        for (k, line) in row.help.lines().enumerate() {
+            st(b, x0 + 22.0 * u, y + 28.0 * u + k as f32 * 30.0 * u, 19.0 * u, line, TEXT, Align::Left, false, 0.0, u);
+        }
+    }
+
+    // leader line from the chosen row out to that part of the car
+    if let Some(p) = tn.anchor {
+        // the line's start slides between rows and its end follows the turning car
+        let k = 1.0 - (-ui.dt * 14.0).exp();
+        let mut glide = |id: Hit, target: f32| {
+            let v = ui.anim.entry(id).or_insert(target);
+            *v += (target - *v) * k;
+            *v
+        };
+        let ry = glide(Hit::Tune(250), sel_y);
+        let px = glide(Hit::Tune(251), p[0]);
+        let py = glide(Hit::Tune(252), p[1]);
+        // redraw the line from nothing whenever the choice changes
+        let grow = ui.ease(Hit::Tune(150 + tn.sel as u8), true, 9.0);
+        for i in 0..tn.rows.len() {
+            if i != tn.sel {
+                ui.anim.insert(Hit::Tune(150 + i as u8), 0.0);
+            }
+        }
+        let b = &mut *ui.b;
+        let start = [x0 + pw + 6.0 * u, ry];
+        let elbow = [x0 + pw + 60.0 * u, ry];
+        let end = [px, py];
+        let l1 = elbow[0] - start[0];
+        let l2 = ((end[0] - elbow[0]).powi(2) + (end[1] - elbow[1]).powi(2)).sqrt();
+        let total = (l1 + l2).max(1.0);
+        let d = grow * total;
+        let lc = alpha(ACC, 0.9);
+        let shadow = [0.0, 0.0, 0.0, 0.45];
+        let seg = |b: &mut HudBuilder, a: [f32; 2], z: [f32; 2], f: f32| {
+            let m = [a[0] + (z[0] - a[0]) * f, a[1] + (z[1] - a[1]) * f];
+            b.stroke([a[0] + 1.5 * u, a[1] + 1.5 * u], [m[0] + 1.5 * u, m[1] + 1.5 * u], 3.5 * u, 3.5 * u, shadow);
+            b.stroke(a, m, 2.5 * u, 2.5 * u, lc);
+        };
+        b.disc(start[0], start[1], 4.0 * u, ACC);
+        seg(b, start, elbow, (d / l1.max(1.0)).min(1.0));
+        if d > l1 {
+            seg(b, elbow, end, ((d - l1) / l2.max(1.0)).min(1.0));
+        }
+        if grow > 0.97 {
+            // a pulsing target on the part
+            let pulse = (t * 2.2).fract();
+            b.ring(px, py, (8.0 + 22.0 * pulse) * u, (10.0 + 22.0 * pulse) * u, alpha(ACC, 0.8 * (1.0 - pulse)));
+            b.ring(px, py, 9.0 * u, 12.0 * u, ACC);
+            b.disc(px, py, 4.5 * u, WHITE);
+            // the setting's name beside it
+            if let Some(row) = tn.rows.get(tn.sel) {
+                let tw = b.text_width_b(&row.name, 18.0 * u, false, 0.08);
+                let right = px > elbow[0] + 40.0 * u && px + 40.0 * u + tw < w;
+                let tx = if right { px + 22.0 * u } else { px - 22.0 * u };
+                let bx = if right { tx - 8.0 * u } else { tx - tw - 8.0 * u };
+                b.rrect(bx, py - 30.0 * u, tw + 16.0 * u, 30.0 * u, 4.0 * u, [0.0, 0.0, 0.03, 0.75]);
+                st(b, tx, py - 15.0 * u, 18.0 * u, &row.name, TEXT, if right { Align::Left } else { Align::Right }, false, 0.08, u);
+            }
+        }
+    }
+    ui.hints(h - 60.0 * u, &[("W S", "Setting", None), ("A D", "Adjust", None), ("R", "Stock", None), ("Esc", "Done", Some(Hit::Back))]);
 }
 
 fn section(b: &mut HudBuilder, x: f32, y: f32, label: &str, focus: bool, u: f32) {

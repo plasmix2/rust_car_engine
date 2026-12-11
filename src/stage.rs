@@ -61,6 +61,18 @@ pub struct Stage {
 }
 
 impl Stage {
+    /// The clock is running (after the start, before the finish).
+    pub fn running(&self) -> bool {
+        self.running
+    }
+
+    /// Add a time penalty, e.g. for being put back on the road.
+    pub fn penalty(&mut self, secs: f32) {
+        if self.running {
+            self.time += secs;
+        }
+    }
+
     pub fn new(w: &World, save: Option<PathBuf>) -> Self {
         let n = w.centerline.len();
         let best = save.as_ref().and_then(|p| load(p, n));
