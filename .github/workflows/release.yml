@@ -39,7 +39,7 @@ jobs:
       APEX_DEFAULT_PRESET: Potato
     steps:
       - uses: actions/checkout@v4
-      - run: apt-get update && apt-get install -y --no-install-recommends libasound2-dev libudev-dev pkg-config
+      - run: sh packaging/linux/ci-deps.sh
       - uses: Swatinem/rust-cache@v2
       - run: cargo build --release
       - name: Package
