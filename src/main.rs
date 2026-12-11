@@ -396,7 +396,7 @@ impl Game {
         let previews = stages::STAGES
             .iter()
             .map(|st| {
-                let (pts, len) = world::track_outline(st.seed, 160);
+                let (pts, len) = world::track_outline(st.seed, st.shape, 160);
                 let (mut lo, mut hi) = (Vec2::splat(f32::MAX), Vec2::splat(f32::MIN));
                 for p in &pts {
                     lo = lo.min(*p);

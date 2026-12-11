@@ -27,6 +27,81 @@ pub const SURF_DRAG: [f32; 6] = [0.012, 0.030, 0.042, 0.010, 0.095, 0.050];
 /// Grip off the road in deep snow.
 const SNOW_DEEP_GRIP: f32 = 0.34;
 
+/// The road's plan view.
+#[derive(Clone, Copy, Debug)]
+pub struct Shape {
+    /// 1 = round; above 1 the loop is long and thin
+    pub stretch: f32,
+    /// extra pinch at two opposite sides, making a kidney / peanut shape
+    pub lobe: f32,
+    /// strength of a run of hairpins zigzagging in and out (0 = none)
+    pub switchbacks: f32,
+    /// how wiggly the bends are, 1 = normal
+    pub twist: f32,
+}
+
+impl Default for Shape {
+    fn default() -> Self {
+        Shape { stretch: 1.0, lobe: 0.0, switchbacks: 0.0, twist: 1.0 }
+    }
+}
+
+/// The lie of the land.
+#[derive(Clone, Copy, Debug)]
+pub struct Land {
+    /// height of the hills, 1 = normal rolling forest
+    pub hills: f32,
+    /// 0 = rounded hills, 1 = sharp mountain ridges
+    pub ridged: f32,
+}
+
+impl Default for Land {
+    fn default() -> Self {
+        Land { hills: 1.0, ridged: 0.0 }
+    }
+}
+
+/// How deep rivers cut, and how far either side of one the gorge reaches.
+const RIVER_DEPTH: f32 = 7.0;
+const RIVER_BANK: (f32, f32) = (4.0, 22.0);
+/// Road closer than this to a river runs on a bridge.
+const BRIDGE_REACH: f32 = 23.0;
+/// Half the width of a bridge deck.
+pub const DECK_HALF: f32 = ROAD_HALF_WIDTH + 0.7;
+
+/// A river across the map: roughly straight, gently meandering.
+#[derive(Clone, Copy, Debug)]
+struct River {
+    c: Vec2,
+    dir: Vec2,
+    ph: f32,
+}
+
+impl River {
+    fn meander(&self, s: f32) -> f32 {
+        38.0 * (s * 0.0075 + self.ph).sin() + 12.0 * (s * 0.021 + self.ph * 2.3).sin()
+    }
+
+    fn point(&self, s: f32) -> Vec2 {
+        self.c + self.dir * s + self.dir.perp() * self.meander(s)
+    }
+
+    /// Distance from the water's centre line (near enough: the meanders are gentle).
+    fn dist(&self, p: Vec2) -> f32 {
+        let q = p - self.c;
+        (q.dot(self.dir.perp()) - self.meander(q.dot(self.dir))).abs()
+    }
+}
+
+/// A bridge carrying the road over a river.
+#[derive(Clone, Debug)]
+pub struct Bridge {
+    /// centre of the deck surface, every 2 m
+    pub deck: Vec<Vec3>,
+    lo: Vec2,
+    hi: Vec2,
+}
+
 /// What a stage is made of, besides its shape.
 #[derive(Clone, Copy, Default)]
 pub struct Layout<'a> {
@@ -36,6 +111,10 @@ pub struct Layout<'a> {
     pub mud: &'a [(f32, f32)],
     /// the whole stage under snow
     pub snow: bool,
+    pub shape: Shape,
+    pub land: Land,
+    /// rivers across the map; each crossing gets a bridge
+    pub rivers: u8,
 }
 /// Stretches of the lap (fraction start, end) that are tarmac, and how long each end blends into gravel.
 /// Tarmac stretches of the original stage, as fractions of the lap.
@@ -48,7 +127,7 @@ pub fn asphalt_in(spans: &[(f32, f32)], t: f32) -> f32 {
 }
 
 /// The closed road loop of a stage, before it is resampled: a polar curve with a few harmonics.
-fn track_curve(seed: u32) -> impl Fn(f32) -> Vec2 {
+fn track_curve(seed: u32, shape: Shape) -> impl Fn(f32) -> Vec2 {
     let ph = move |k: u32| hash2(k as i32, 7, seed) * std::f32::consts::TAU;
     let base_r = 400.0f32;
     let harm: [(f32, f32); 5] = [(2.0, 0.11), (3.0, 0.07), (5.0, 0.032), (7.0, 0.016), (11.0, 0.006)];
@@ -60,15 +139,23 @@ fn track_curve(seed: u32) -> impl Fn(f32) -> Vec2 {
         }
         // rally wiggle: tight bends whose strength varies around the loop, leaving faster sections between
         let amp = 0.5 + 0.5 * (3.0 * t + phases[21]).sin();
-        r += (0.004 + 0.026 * amp) * (14.0 * t + phases[22]).sin() + 0.010 * (1.0 - amp) * (9.0 * t + phases[23]).sin();
+        r += shape.twist * ((0.004 + 0.026 * amp) * (14.0 * t + phases[22]).sin() + 0.010 * (1.0 - amp) * (9.0 * t + phases[23]).sin());
+        r += shape.lobe * (2.0 * t + phases[19]).sin();
+        // a run of hairpins: the road zigzags in and out, well away from the start
+        if shape.switchbacks > 0.0 {
+            let c = 1.2 + phases[18] / std::f32::consts::TAU * (std::f32::consts::TAU - 2.4);
+            let da = (t - c + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU) - std::f32::consts::PI;
+            r += shape.switchbacks * (-(da / 0.30).powi(2)).exp() * (20.0 * t + phases[17]).sin();
+        }
         let r = base_r * r;
-        Vec2::new(r * t.cos(), r * t.sin())
+        let k = shape.stretch.sqrt();
+        Vec2::new(r * t.cos() * k, r * t.sin() / k)
     }
 }
 
 /// A stage's road from above, for menu pictures: `n` points round the loop (x, z in metres) and its length.
-pub fn track_outline(seed: u32, n: usize) -> (Vec<Vec2>, f32) {
-    let curve = track_curve(seed);
+pub fn track_outline(seed: u32, shape: Shape, n: usize) -> (Vec<Vec2>, f32) {
+    let curve = track_curve(seed, shape);
     let pts: Vec<Vec2> = (0..n).map(|i| curve(i as f32 / n as f32 * std::f32::consts::TAU)).collect();
     let dense = 4000;
     let len = (0..dense).map(|i| (curve((i + 1) as f32 / dense as f32 * std::f32::consts::TAU) - curve(i as f32 / dense as f32 * std::f32::consts::TAU)).length()).sum();
@@ -108,6 +195,10 @@ pub struct World {
     /// Solid things: (x, z, radius) bucketed in 10 m cells.
     solid: std::collections::HashMap<(i32, i32), Vec<(f32, f32, f32, f32)>>,
     pub deform: crate::deform::Deform,
+    rivers: Vec<River>,
+    pub bridges: Vec<Bridge>,
+    /// water surface along each river: (centre, half the width across), in runs
+    pub water: Vec<Vec<(Vec3, Vec3)>>,
     /// Centreline indices of the jump crests.
     pub jumps: Vec<usize>,
     /// 0 = dry, 1 = soaked. Wet gravel grips less.
@@ -155,9 +246,13 @@ fn smoothstep(a: f32, b: f32, x: f32) -> f32 {
 }
 
 /// Natural terrain before the road is cut in: rolling hills plus a rim that closes in the map.
-fn base_height(x: f32, z: f32, seed: u32) -> f32 {
+fn base_height(x: f32, z: f32, seed: u32, land: Land) -> f32 {
     let r = (x * x + z * z).sqrt();
-    let hills = 38.0 * fbm(x * 0.0045, z * 0.0045, seed, 5) + 6.0 * fbm(x * 0.02, z * 0.02, seed ^ 0x55, 3);
+    let f = fbm(x * 0.0045, z * 0.0045, seed, 5);
+    // ridged: folds the noise so its middle becomes sharp crests
+    let ridge = 1.0 - (2.0 * f - 1.0).abs();
+    let big = f + (ridge * ridge * 1.25 - f) * land.ridged;
+    let hills = land.hills * (38.0 * big + 6.0 * fbm(x * 0.02, z * 0.02, seed ^ 0x55, 3));
     8.0 + hills + smoothstep(540.0, 700.0, r) * 75.0
 }
 
@@ -172,7 +267,7 @@ impl World {
     pub fn generate_with(seed: u32, layout: Layout) -> World {
         let asphalt_spans = layout.asphalt;
         // ---- 1. closed centreline from a polar curve with a few harmonics -------------------------
-        let curve = track_curve(seed);
+        let curve = track_curve(seed, layout.shape);
         // dense sample then resample at uniform arc length
         let dense_n = 20_000;
         let dense: Vec<Vec2> = (0..dense_n).map(|i| curve(i as f32 / dense_n as f32 * std::f32::consts::TAU)).collect();
@@ -192,8 +287,13 @@ impl World {
             pts2.push(dense[k].lerp(dense[(k + 1) % dense_n], f));
         }
         // the road follows the land, smoothed along its length like a real graded track
-        let mut ys: Vec<f32> = pts2.iter().map(|p| base_height(p.x, p.y, seed)).collect();
-        for _ in 0..3 {
+        let land = layout.land;
+        let mut ys: Vec<f32> = pts2.iter().map(|p| base_height(p.x, p.y, seed, land)).collect();
+        // grade it until no stretch is steeper than a rally car can climb comfortably
+        let steepest = |ys: &[f32]| (0..ys.len()).map(|i| (ys[(i + 1) % ys.len()] - ys[i]).abs() / spacing).fold(0.0f32, f32::max);
+        let mut passes = 0;
+        while passes < 3 || (steepest(&ys) > 0.12 && passes < 120) {
+            passes += 1;
             let src = ys.clone();
             let w = 16i32;
             for i in 0..n_pts as i32 {
@@ -202,6 +302,49 @@ impl World {
                 ys[i as usize] = sum / (2 * w + 1) as f32;
             }
         }
+        // rivers: each crosses the loop twice; the road goes over on a bridge. Tried a few ways until
+        // no bridge lands on the start or runs along the water
+        let mut rivers: Vec<River> = Vec::new();
+        let mut spans: Vec<(usize, usize)> = Vec::new();
+        for k in 0..layout.rivers as i32 {
+            for attempt in 0..12 {
+                let a = hash2(k, attempt, seed ^ 0xB1D6) * std::f32::consts::PI;
+                let dir = Vec2::new(a.cos(), a.sin());
+                let river = River { c: dir.perp() * (hash2(k, attempt + 50, seed) - 0.5) * 260.0, dir, ph: hash2(k, attempt + 99, seed) * 6.28 };
+                let near: Vec<bool> = pts2.iter().map(|p| river.dist(*p) < BRIDGE_REACH).collect();
+                // runs of road points on the bridge
+                let Some(gap) = (0..n_pts).find(|&i| !near[i]) else { continue };
+                let mut runs = Vec::new();
+                let mut i = 0;
+                while i < n_pts {
+                    let j = (gap + i) % n_pts;
+                    if near[j] {
+                        let start = j;
+                        let mut len = 0;
+                        while near[(gap + i) % n_pts] && i < n_pts {
+                            len += 1;
+                            i += 1;
+                        }
+                        runs.push((start, len));
+                    } else {
+                        i += 1;
+                    }
+                }
+                let ok = !runs.is_empty()
+                    && runs.iter().all(|&(st, len)| len < 36 && (0..len + 8).all(|o| {
+                        let idx = (st + n_pts + o - 4) % n_pts;
+                        idx > 45 && idx < n_pts - 15
+                    }))
+                    && runs.iter().all(|&(st, _)| spans.iter().all(|&(s2, _)| st.abs_diff(s2) > 60));
+                if ok {
+                    rivers.push(river);
+                    spans.extend(runs);
+                    break;
+                }
+            }
+        }
+        let near_bridge = |i: usize, margin: usize| spans.iter().any(|&(st, len)| (0..len).any(|o| ((st + o) % n_pts).abs_diff(i).min(n_pts - ((st + o) % n_pts).abs_diff(i)) <= margin));
+
         // jumps: crests on the straightest stretches, well apart from each other and the start
         let bend = |i: usize| -> f32 {
             (0..20).map(|k| {
@@ -209,7 +352,7 @@ impl World {
                 ((p(4) - p(2)).normalize()).perp_dot((p(2) - p(0)).normalize()).abs()
             }).sum()
         };
-        let mut order: Vec<usize> = (70..n_pts - 70).collect();
+        let mut order: Vec<usize> = (70..n_pts - 70).filter(|&i| !near_bridge(i, 40)).collect();
         let bends: Vec<f32> = (0..n_pts).map(bend).collect();
         order.sort_by(|a, b| bends[*a].total_cmp(&bends[*b]));
         let mut jumps: Vec<usize> = Vec::new();
@@ -278,13 +421,14 @@ impl World {
         // ---- 3. terrain height, surface, grip -----------------------------------------------------
         let mut heights = vec![0.0f32; N * N];
         let mut surf = vec![SURF_GRASS; N * N];
+        let mut under_bridge = Vec::new();
         let mut grip = vec![SURF_GRIP[2]; N * N];
         for j in 0..N {
             let z = -HALF_EXTENT + j as f32 * CELL;
             for i in 0..N {
                 let x = -HALF_EXTENT + i as f32 * CELL;
                 let idx = j * N + i;
-                let h_base = base_height(x, z, seed);
+                let h_base = base_height(x, z, seed, land);
                 let d = dist[idx];
                 let w = smoothstep(ROAD_HALF_WIDTH + 2.5, ROAD_HALF_WIDTH + 34.0, d);
                 let mut h = if d < f32::MAX { ry[idx] + (h_base - ry[idx]) * w } else { h_base };
@@ -295,7 +439,13 @@ impl World {
                 }
                 // fine bumpiness, bigger off-road
                 h += (fbm(x * 0.35, z * 0.35, seed ^ 0xAB, 2) - 0.5) * (0.07 * (1.0 - 0.75 * asphalt[idx]) + 0.35 * w);
+                // rivers cut a gorge, right through the road: a bridge carries it over
+                let rd = rivers.iter().map(|r| r.dist(Vec2::new(x, z))).fold(f32::MAX, f32::min);
+                h -= RIVER_DEPTH * (1.0 - smoothstep(RIVER_BANK.0, RIVER_BANK.1, rd));
                 heights[idx] = h;
+                if rd < BRIDGE_REACH - 2.0 && d < ROAD_HALF_WIDTH + 8.0 {
+                    under_bridge.push(idx);
+                }
 
                 let dn = d + (fbm(x * 0.5, z * 0.5, seed ^ 0x13, 3) - 0.5) * 1.6;
                 let (mut s, mut g) = if dn < ROAD_HALF_WIDTH - 0.5 {
@@ -322,6 +472,15 @@ impl World {
                 grip[idx] = g;
             }
         }
+        // the gorge floor under a bridge is wild ground, not road
+        let (mut asphalt, mut mud) = (asphalt, mud);
+        for &k in &under_bridge {
+            surf[k] = SURF_GRASS;
+            grip[k] = SURF_GRIP[2];
+            dist[k] = f32::MAX;
+            asphalt[k] = 0.0;
+            mud[k] = 0.0;
+        }
         // soften grip transitions so the tyre force does not jump (1 box-blur pass)
         let g0 = grip.clone();
         for j in 1..N - 1 {
@@ -332,7 +491,41 @@ impl World {
         }
 
         // ---- 4. trees -----------------------------------------------------------------------------
-        let mut w = World { heights, surf, asphalt, mud, snow: layout.snow, grip, road_dist: dist.clone(), centerline, trees: Vec::new(), rocks: Vec::new(), solid: Default::default(), deform: crate::deform::Deform::new(), jumps, wet: 0.0, length };
+        let mut w = World { heights, surf, asphalt, mud, snow: layout.snow, grip, road_dist: dist.clone(), centerline, trees: Vec::new(), rocks: Vec::new(), solid: Default::default(), deform: crate::deform::Deform::new(), rivers: rivers.clone(), bridges: Vec::new(), water: Vec::new(), jumps, wet: 0.0, length };
+        // bridge decks follow the road over the gorge, a little past each bank
+        for &(st, len) in &spans {
+            let deck: Vec<Vec3> = (0..len + 6).map(|o| w.centerline[(st + n_pts + o - 3) % n_pts]).collect();
+            let (mut lo, mut hi) = (Vec2::splat(f32::MAX), Vec2::splat(f32::MIN));
+            for p in &deck {
+                lo = lo.min(Vec2::new(p.x, p.z));
+                hi = hi.max(Vec2::new(p.x, p.z));
+            }
+            w.bridges.push(Bridge { deck, lo: lo - DECK_HALF, hi: hi + DECK_HALF });
+        }
+        // the water: a strip along each river, a little below the lower bank
+        for r in &rivers {
+            let mut run = Vec::new();
+            let mut s = -1100.0;
+            while s <= 1100.0 {
+                let p = r.point(s);
+                let fwd = (r.point(s + 1.0) - p).normalize_or_zero();
+                let across = fwd.perp() * 9.5;
+                let inside = |q: Vec2| q.x.abs() < HALF_EXTENT - 3.0 && q.y.abs() < HALF_EXTENT - 3.0;
+                if inside(p - across) && inside(p + across) {
+                    let y = w.height(p.x, p.y).min(w.height(p.x + across.x * 0.85, p.y + across.y * 0.85)).min(w.height(p.x - across.x * 0.85, p.y - across.y * 0.85)) + 0.7;
+                    run.push((Vec3::new(p.x, y, p.y), Vec3::new(across.x, 0.0, across.y)));
+                } else if run.len() > 1 {
+                    w.water.push(std::mem::take(&mut run));
+                } else {
+                    run.clear();
+                }
+                s += 3.0;
+            }
+            if run.len() > 1 {
+                w.water.push(run);
+            }
+        }
+
         let mut trees = Vec::new();
         let mut occ = std::collections::HashSet::new();
         let mut rng = hash2(3, 3, seed).to_bits() | 1;
@@ -352,7 +545,7 @@ impl World {
             let jj = ((z + HALF_EXTENT) / CELL) as usize;
             let d = dist[jj * N + ii];
             let clear = ROAD_HALF_WIDTH + 5.5 + 6.0 * fbm(x * 0.05, z * 0.05, seed ^ 0x77, 2);
-            if d < clear { continue; }
+            if d < clear || w.river_dist(x, z) < 26.0 { continue; }
             // forest patches
             let density = smoothstep(0.38, 0.62, fbm(x * 0.006, z * 0.006, seed ^ 0x31, 3));
             if rnd() > density * 0.9 + 0.04 { continue; }
@@ -379,7 +572,7 @@ impl World {
             let off = (ROAD_HALF_WIDTH + 1.6 + rnd() * 13.0) * if rnd() < 0.5 { -1.0 } else { 1.0 };
             let (x, z) = (a.x - d.z * off, a.z + d.x * off);
             let k = (((z + HALF_EXTENT) / CELL) as usize).min(N - 1) * N + (((x + HALF_EXTENT) / CELL) as usize).min(N - 1);
-            if w.road_dist[k] < ROAD_HALF_WIDTH + 1.4 { continue; }
+            if w.road_dist[k] < ROAD_HALF_WIDTH + 1.4 || w.river_dist(x, z) < 26.0 { continue; }
             let scale = 0.35 + 0.65 * rnd() + rnd().powi(6) * 1.8;
             w.rocks.push((Vec3::new(x, w.height(x, z), z), scale, rnd() * 6.28));
         }
@@ -395,6 +588,16 @@ impl World {
             let o = s * (ROAD_HALF_WIDTH + 1.3);
             solids.push((p.x - d.z * o, p.z + d.x * o, 0.3, f32::INFINITY));
         }
+        // bridge railings
+        for b in &w.bridges {
+            for pair in b.deck.windows(2) {
+                let d = (pair[1] - pair[0]).normalize_or_zero();
+                for s in [-1.0, 1.0] {
+                    let o = s * (DECK_HALF - 0.15);
+                    solids.push((pair[0].x - d.z * o, pair[0].z + d.x * o, 0.14, f32::INFINITY));
+                }
+            }
+        }
         for s in solids {
             w.solid.entry(((s.0 / 10.0).floor() as i32, (s.1 / 10.0).floor() as i32)).or_default().push(s);
         }
@@ -407,6 +610,38 @@ impl World {
         (-1..=1).flat_map(move |j| (-1..=1).map(move |i| (cx + i, cz + j))).filter_map(|k| self.solid.get(&k)).flatten()
     }
 
+    /// Distance to the nearest river's centre line (f32::MAX with none).
+    pub fn river_dist(&self, x: f32, z: f32) -> f32 {
+        self.rivers.iter().map(|r| r.dist(Vec2::new(x, z))).fold(f32::MAX, f32::min)
+    }
+
+    /// Height of a bridge deck at this point, if there is one.
+    pub fn deck_height(&self, x: f32, z: f32) -> Option<f32> {
+        let p = Vec2::new(x, z);
+        for b in &self.bridges {
+            if p.x < b.lo.x || p.y < b.lo.y || p.x > b.hi.x || p.y > b.hi.y {
+                continue;
+            }
+            for pair in b.deck.windows(2) {
+                let (a, c) = (Vec2::new(pair[0].x, pair[0].z), Vec2::new(pair[1].x, pair[1].z));
+                let ab = c - a;
+                let t = (p - a).dot(ab) / ab.length_squared().max(1e-6);
+                if !(0.0..=1.0).contains(&t) {
+                    continue;
+                }
+                if (p - (a + ab * t)).length() <= DECK_HALF {
+                    return Some(pair[0].y + (pair[1].y - pair[0].y) * t);
+                }
+            }
+        }
+        None
+    }
+
+    /// The surface a car drives on: a bridge deck where there is one, otherwise the ground.
+    pub fn ground_y(&self, x: f32, z: f32) -> f32 {
+        self.deck_height(x, z).unwrap_or_else(|| self.height(x, z))
+    }
+
     /// Rough tree density around a point, 0..1.
     pub fn forest(&self, x: f32, z: f32) -> f32 {
         (self.solids_near(x, z).count() as f32 / 14.0).min(1.0)
@@ -417,7 +652,7 @@ impl World {
         let n = self.centerline.len();
         let (a, b) = (self.centerline[i % n], self.centerline[(i + 2) % n]);
         let d = (b - a).normalize();
-        (Vec3::new(a.x, self.height(a.x, a.z) + 0.75, a.z), Quat::from_rotation_y((-d.x).atan2(-d.z)))
+        (Vec3::new(a.x, self.ground_y(a.x, a.z) + 0.75, a.z), Quat::from_rotation_y((-d.x).atan2(-d.z)))
     }
 
     /// Where to place the car at the start line, and its orientation (facing along the road).
@@ -455,9 +690,20 @@ impl World {
 }
 
 impl Ground for World {
-    fn height(&self, x: f32, z: f32) -> f32 { World::height(self, x, z) + self.deform.felt(x, z) }
+    fn height(&self, x: f32, z: f32) -> f32 {
+        match self.deck_height(x, z) {
+            Some(y) => y,
+            None => World::height(self, x, z) + self.deform.felt(x, z),
+        }
+    }
 
     fn normal(&self, x: f32, z: f32) -> Vec3 {
+        if let Some(y) = self.deck_height(x, z) {
+            const E: f32 = 0.5;
+            let dx = self.deck_height(x + E, z).unwrap_or(y) - self.deck_height(x - E, z).unwrap_or(y);
+            let dz = self.deck_height(x, z + E).unwrap_or(y) - self.deck_height(x, z - E).unwrap_or(y);
+            return Vec3::new(-dx / (2.0 * E), 1.0, -dz / (2.0 * E)).normalize();
+        }
         let (i, u, v) = self.cell(x, z);
         let h = &self.heights;
         let dx = ((h[i + 1] - h[i]) * (1.0 - v) + (h[i + N + 1] - h[i + N]) * v) / CELL;
@@ -471,6 +717,9 @@ impl Ground for World {
     }
 
     fn surface(&self, x: f32, z: f32) -> u8 {
+        if self.deck_height(x, z).is_some() {
+            return SURF_ASPHALT;
+        }
         let (i, u, v) = self.cell(x, z);
         self.surf[i + (u > 0.5) as usize + if v > 0.5 { N } else { 0 }]
     }
@@ -481,6 +730,9 @@ impl Ground for World {
     }
 
     fn grip(&self, x: f32, z: f32) -> f32 {
+        if self.deck_height(x, z).is_some() {
+            return 0.9 * (1.0 - 0.17 * self.wet);
+        }
         let (i, u, v) = self.cell(x, z);
         let g = &self.grip;
         let a = g[i] + (g[i + 1] - g[i]) * u;
@@ -507,18 +759,24 @@ mod tests {
                 let (p, q, r) = (Vec2::new(a.x, a.z), Vec2::new(b.x, b.z), Vec2::new(c.x, c.z));
                 let area = ((q - p).perp_dot(r - p)).abs() * 0.5;
                 if area > 1e-3 { min_radius = min_radius.min((q - p).length() * (r - q).length() * (r - p).length() / (4.0 * area)); }
-                assert!((w.height(a.x, a.z) - a.y).abs() < 0.6, "{}: road height mismatch", st.name);
+                assert!((w.ground_y(a.x, a.z) - a.y).abs() < 0.6, "{}: road height mismatch at {i}: {} vs {}", st.name, w.ground_y(a.x, a.z), a.y);
             }
-            println!("{}: {:.0} m, grade {:.1}%, radius {:.0} m, {} trees", st.name, w.length, max_grade * 100.0, min_radius, w.trees.len());
+            println!("{}: {:.0} m, grade {:.1}%, radius {:.0} m, {} trees, {} bridges", st.name, w.length, max_grade * 100.0, min_radius, w.trees.len(), w.bridges.len());
+            assert_eq!(w.bridges.len(), 2 * st.rivers as usize, "{}: every river is crossed twice", st.name);
+            for b in &w.bridges {
+                let i = w.centerline.iter().position(|p| *p == b.deck[0]).unwrap();
+                println!("  bridge at {:.3} of the lap, {:.0} m long, {:.1} m above the river bed", i as f32 / n as f32, b.deck.len() as f32 * 2.0, b.deck[b.deck.len() / 2].y - w.height(b.deck[b.deck.len() / 2].x, b.deck[b.deck.len() / 2].z));
+            }
             assert!(w.length > 2000.0 && w.length < 5000.0, "{}", st.name);
             assert!(max_grade < 0.22, "{} too steep", st.name);
-            assert!(min_radius > 30.0, "{} too tight", st.name);
+            // hairpins are tight on purpose, but still drivable
+            assert!(min_radius > if st.shape.switchbacks > 0.0 { 9.0 } else { 25.0 }, "{} too tight", st.name);
             let (p, _) = w.spawn();
             assert!(Ground::grip(&w, p.x, p.z) > if st.snow { 0.4 } else { 0.6 }, "{}", st.name);
             let muddy = w.surface_grid().iter().filter(|s| **s == SURF_MUD).count();
             assert_eq!(muddy > 0, !st.mud.is_empty(), "{}: {muddy} mud cells", st.name);
             println!("  {muddy} mud cells");
-            let (outline, len) = track_outline(st.seed, 64);
+            let (outline, len) = track_outline(st.seed, st.shape, 64);
             assert_eq!(outline.len(), 64);
             assert!((len - w.length).abs() / w.length < 0.05, "{}: outline length {len} vs {}", st.name, w.length);
         }

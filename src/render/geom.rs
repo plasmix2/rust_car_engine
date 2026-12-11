@@ -12,6 +12,7 @@ pub const M_TIRE: f32 = 4.0;
 pub const M_RIM: f32 = 5.0;
 pub const M_TRIM: f32 = 6.0;
 pub const M_PROP: f32 = 7.0;
+pub const M_WATER: f32 = 11.0;
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]

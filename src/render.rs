@@ -190,6 +190,9 @@ pub struct Renderer {
     wheel: GpuMesh,
     post: GpuMesh,
     gate: GpuMesh,
+    /// bridges and rivers, in world space
+    structures: GpuMesh,
+    world_inst: (wgpu::Buffer, u32),
     terrain: GpuMesh,
     terrain_lods: Vec<std::ops::Range<u32>>,
     terrain_chunks: Vec<(i32, Vec3, f32)>,
@@ -661,6 +664,9 @@ impl Renderer {
         let stone_inst = device.create_buffer(&wgpu::BufferDescriptor { label: Some("stones"), size: (MAX_STONES * std::mem::size_of::<Instance>()) as u64, usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
         let post = mesh_to_gpu(&device, &geom::build_post(), "post");
         let gate = mesh_to_gpu(&device, &nature::build_gate(), "gate");
+        let structures_mb = nature::build_structures(world);
+        let structures = mesh_to_gpu(&device, &structures_mb, "structures");
+        let world_inst = inst_buf(&device, &[Instance::new(Mat4::IDENTITY, [1.0; 4])], "world inst");
         let (posts_i, gates_i) = nature::stage_instances(world);
         let posts = inst_buf(&device, &posts_i, "posts");
         let gates = inst_buf(&device, &gates_i, "gate inst");
@@ -740,6 +746,8 @@ impl Renderer {
             wheel,
             post,
             gate,
+            structures,
+            world_inst,
             terrain,
             terrain_lods: ter.lods,
             terrain_chunks: ter.chunks,
@@ -1358,6 +1366,7 @@ impl Renderer {
             draw(&mut pass, &self.wheel, &self.car_inst, 1..5);
             draw(&mut pass, &self.post, &self.posts.0, 0..self.posts.1);
             draw(&mut pass, &self.gate, &self.gates.0, 0..self.gates.1);
+            draw(&mut pass, &self.structures, &self.world_inst.0, 0..self.world_inst.1);
             pass.set_pipeline(&self.p_sh_plant);
             for sp in &self.plants {
                 for (range, c, r) in &sp.chunks {
@@ -1398,6 +1407,7 @@ impl Renderer {
             draw(&mut pass, &self.wheel, &self.car_inst, 1..5);
             draw(&mut pass, &self.post, &self.posts.0, 0..self.posts.1);
             draw(&mut pass, &self.gate, &self.gates.0, 0..self.gates.1);
+            draw(&mut pass, &self.structures, &self.world_inst.0, 0..self.world_inst.1);
 
             draw(&mut pass, &self.stone, &self.stone_inst, 0..stones.len() as u32);
 
