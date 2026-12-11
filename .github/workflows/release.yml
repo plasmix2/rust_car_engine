@@ -24,9 +24,51 @@ jobs:
           Copy-Item target/release/apex.exe dist/apex/apex.exe
           Copy-Item assets dist/apex/assets -Recurse
           Compress-Archive -Path dist/apex/* -DestinationPath dist/apex-windows.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: dist/apex-windows.zip
+
+  linux:
+    runs-on: ubuntu-latest
+    # Debian 11 has an old glibc (2.31), so the binary also runs on Linux Mint 20 and newer
+    container: rust:1-bullseye
+    env:
+      APEX_BUILD: ${{ github.run_number }}
+      # very old PCs: start on the lightest graphics preset (can be changed in Settings)
+      APEX_DEFAULT_PRESET: Potato
+    steps:
+      - uses: actions/checkout@v4
+      - run: apt-get update && apt-get install -y --no-install-recommends libasound2-dev libudev-dev pkg-config
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release
+      - name: Package
+        run: |
+          mkdir -p dist/apex
+          cp target/release/apex dist/apex/apex
+          strip dist/apex/apex
+          cp -r assets dist/apex/assets
+          cp packaging/linux/install.sh packaging/linux/icon.png dist/apex/
+          chmod 755 dist/apex/apex dist/apex/install.sh
+          tar -czf dist/apex-linux.tar.gz -C dist apex
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux
+          path: dist/apex-linux.tar.gz
+
+  release:
+    needs: [windows, linux]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
       - uses: softprops/action-gh-release@v2
         with:
           tag_name: build-${{ github.run_number }}
           name: Apex Rally build ${{ github.run_number }}
-          files: dist/apex-windows.zip
+          files: |
+            dist/apex-windows.zip
+            dist/apex-linux.tar.gz
           make_latest: true

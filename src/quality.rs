@@ -2,17 +2,19 @@
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Preset {
+    Potato,
     Performance,
     Balanced,
     Quality,
     Ultra,
 }
 
-pub const PRESETS: [Preset; 4] = [Preset::Performance, Preset::Balanced, Preset::Quality, Preset::Ultra];
+pub const PRESETS: [Preset; 5] = [Preset::Potato, Preset::Performance, Preset::Balanced, Preset::Quality, Preset::Ultra];
 
 impl Preset {
     pub fn name(self) -> &'static str {
         match self {
+            Preset::Potato => "Potato",
             Preset::Performance => "Performance",
             Preset::Balanced => "Balanced",
             Preset::Quality => "Quality",
@@ -22,12 +24,18 @@ impl Preset {
     pub fn from_name(s: &str) -> Option<Preset> {
         PRESETS.iter().copied().find(|p| p.name().eq_ignore_ascii_case(s))
     }
+    /// The preset a fresh install starts on. A build can pick it with APEX_DEFAULT_PRESET
+    /// (the Linux performance build uses Potato).
+    pub fn default_for_build() -> Preset {
+        option_env!("APEX_DEFAULT_PRESET").and_then(Preset::from_name).unwrap_or(Preset::Balanced)
+    }
     pub fn settings(self) -> Quality {
         match self {
-            Preset::Performance => Quality { msaa: 1, shadow_px: 1024, far_shadow: false, wide_pcf: false, bloom_levels: 3, shafts: false, speed_blur: false, view: 0.6, min_scale: 0.45, max_scale: 0.8, auto_scale: true },
-            Preset::Balanced => Quality { msaa: 1, shadow_px: 1024, far_shadow: true, wide_pcf: false, bloom_levels: 4, shafts: false, speed_blur: false, view: 0.8, min_scale: 0.5, max_scale: 1.0, auto_scale: true },
-            Preset::Quality => Quality { msaa: 4, shadow_px: 2048, far_shadow: true, wide_pcf: true, bloom_levels: 5, shafts: true, speed_blur: true, view: 1.0, min_scale: 0.5, max_scale: 1.0, auto_scale: true },
-            Preset::Ultra => Quality { msaa: 4, shadow_px: 2048, far_shadow: true, wide_pcf: true, bloom_levels: 5, shafts: true, speed_blur: true, view: 1.0, min_scale: 1.0, max_scale: 1.0, auto_scale: false },
+            Preset::Potato => Quality { msaa: 1, shadow_px: 1024, shadows: false, far_shadow: false, wide_pcf: false, bloom_levels: 2, shafts: false, speed_blur: false, view: 0.35, min_scale: 0.35, max_scale: 0.7, auto_scale: true },
+            Preset::Performance => Quality { msaa: 1, shadow_px: 1024, shadows: true, far_shadow: false, wide_pcf: false, bloom_levels: 3, shafts: false, speed_blur: false, view: 0.6, min_scale: 0.45, max_scale: 0.8, auto_scale: true },
+            Preset::Balanced => Quality { msaa: 1, shadow_px: 1024, shadows: true, far_shadow: true, wide_pcf: false, bloom_levels: 4, shafts: false, speed_blur: false, view: 0.8, min_scale: 0.5, max_scale: 1.0, auto_scale: true },
+            Preset::Quality => Quality { msaa: 4, shadow_px: 2048, shadows: true, far_shadow: true, wide_pcf: true, bloom_levels: 5, shafts: true, speed_blur: true, view: 1.0, min_scale: 0.5, max_scale: 1.0, auto_scale: true },
+            Preset::Ultra => Quality { msaa: 4, shadow_px: 2048, shadows: true, far_shadow: true, wide_pcf: true, bloom_levels: 5, shafts: true, speed_blur: true, view: 1.0, min_scale: 1.0, max_scale: 1.0, auto_scale: false },
         }
     }
 }
@@ -38,6 +46,8 @@ pub struct Quality {
     pub msaa: u32,
     /// 1024 or 2048
     pub shadow_px: u32,
+    /// sun shadows at all
+    pub shadows: bool,
     pub far_shadow: bool,
     /// 3x3 shadow filter instead of 2x2
     pub wide_pcf: bool,
@@ -52,7 +62,7 @@ pub struct Quality {
 }
 
 /// Steps of render resolution (fraction of the window size per side).
-const STEPS: [f32; 8] = [1.0, 0.9, 0.8, 0.72, 0.65, 0.58, 0.5, 0.45];
+const STEPS: [f32; 10] = [1.0, 0.9, 0.8, 0.72, 0.65, 0.58, 0.5, 0.45, 0.4, 0.35];
 const TARGET_FPS: f32 = 40.0;
 
 pub struct Scaler {

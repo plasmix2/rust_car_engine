@@ -8,7 +8,7 @@ A rally driving game for Windows written in Rust with wgpu. The physics, graphic
 
 - Title screen, main menu, pause and settings menus in a Forza Horizon style
 - Two modes: **Time Attack** (timer, pace notes, best-lap ghost) and **Free Roam** (just drive)
-- Graphics presets: Performance, Balanced (default), Quality, Ultra. All but Ultra lower the 3D
+- Graphics presets: Potato, Performance, Balanced (default), Quality, Ultra. All but Ultra lower the 3D
   resolution automatically when the frame rate drops below about 40, and the HUD always stays sharp
 - HUD styles: Minimal (speed, revs, minimap, timer), Full (adds tyres, G-force, pedals) and Off
 - Gravel stage with two tarmac stretches that blend into the gravel at each end
@@ -21,7 +21,30 @@ A rally driving game for Windows written in Rust with wgpu. The physics, graphic
 - Lap timer, splits, saved best lap with a ghost car, and spoken pace notes
 - Engine, tyre and weather sounds generated live
 
-## Play
+## Install
+
+Download the latest build from the repository's **Releases** page.
+
+**Windows:** extract `apex-windows.zip` to a folder you can write to (for example `C:\Games\Apex`)
+and run `apex.exe`.
+
+**Linux (Mint 20 or newer, Ubuntu 20.04 or newer):** this build starts on the **Potato** preset
+for old PCs. In a terminal:
+
+```
+tar -xzf ~/Downloads/apex-linux.tar.gz -C /tmp
+sh /tmp/apex/install.sh
+```
+
+Then start **Apex Rally** from the menu (under Games), or run `apex-rally`. The game is installed in
+`~/.local/share/apex-rally`, with no sudo needed. `apex-rally --update` updates it from a terminal,
+and `sh ~/.local/share/apex-rally/install.sh --uninstall` removes it.
+It uses Vulkan if the graphics card supports it and OpenGL 3.3 otherwise; `WGPU_BACKEND=gl apex-rally`
+forces OpenGL.
+
+Both builds check for updates at start-up and offer them in the game.
+
+## Build from source
 
 Install [Rust](https://rustup.rs), then:
 
