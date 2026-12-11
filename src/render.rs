@@ -134,9 +134,10 @@ pub struct SceneFx {
     /// in-car camera
     pub inside: bool,
     pub cam_vel: Vec3,
-    /// best-lap ghost pose
-    pub ghost: Option<(Vec3, Quat)>,
 }
+
+/// Most other cars (ghost and other players) drawn at once.
+pub const MAX_OTHERS: usize = 16;
 
 const MAX_STONES: usize = 300;
 const RAIN_DROPS: u32 = 5000;
@@ -145,6 +146,8 @@ const RUT_SLOTS: usize = 32;
 
 pub struct Renderer {
     pub fx: SceneFx,
+    /// Other cars to draw, see-through: the best-lap ghost and other players.
+    pub others: Vec<(Vec3, Quat)>,
     _window: Arc<Window>,
     surface: wgpu::Surface<'static>,
     device: wgpu::Device,
@@ -682,7 +685,7 @@ impl Renderer {
             })
             .collect();
         let dust_vb = device.create_buffer(&wgpu::BufferDescriptor { label: Some("dust"), size: (MAX_DUST * 6 * std::mem::size_of::<DustVert>()) as u64, usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
-        let car_inst = device.create_buffer(&wgpu::BufferDescriptor { label: Some("car instances"), size: (16 * std::mem::size_of::<Instance>()) as u64, usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+        let car_inst = device.create_buffer(&wgpu::BufferDescriptor { label: Some("car instances"), size: ((6 + MAX_OTHERS) * std::mem::size_of::<Instance>()) as u64, usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
 
         loading("ALMOST READY", 0.96);
         drop(loading);
@@ -696,6 +699,7 @@ impl Renderer {
         };
         let mut this = Renderer {
             fx: SceneFx::default(),
+            others: Vec::new(),
             _window: window,
             surface,
             device,
@@ -1285,10 +1289,10 @@ impl Renderer {
         let turn = (s.wheels[0].steer_angle + s.wheels[1].steer_angle) * 4.5;
         insts[5] = Instance::new(body_m * car::steering_wheel_matrix(&self.car_def, turn), [1.0; 4]);
         self.queue.write_buffer(&self.car_inst, 0, bytemuck::cast_slice(&insts));
-        let ghost = fx.ghost.filter(|(p, _)| p.distance(s.pos) > 2.5);
-        if let Some((p, q)) = ghost {
-            let gi = Instance::new(Mat4::from_rotation_translation(q, p), [1.0; 4]);
-            self.queue.write_buffer(&self.car_inst, (6 * std::mem::size_of::<Instance>()) as u64, bytemuck::bytes_of(&gi));
+        // other cars fade out of the way when they sit right on top of ours
+        let others: Vec<Instance> = self.others.iter().filter(|(p, _)| p.distance(s.pos) > 2.5).take(MAX_OTHERS).map(|(p, q)| Instance::new(Mat4::from_rotation_translation(*q, *p), [1.0; 4])).collect();
+        if !others.is_empty() {
+            self.queue.write_buffer(&self.car_inst, (6 * std::mem::size_of::<Instance>()) as u64, bytemuck::cast_slice(&others));
         }
 
         let stones: Vec<Instance> = self
@@ -1439,9 +1443,9 @@ impl Renderer {
 
             pass.set_pipeline(&pp.glass);
             draw(&mut pass, &self.glass, &self.car_inst, 0..1);
-            if ghost.is_some() {
+            if !others.is_empty() {
                 pass.set_pipeline(&pp.ghost);
-                draw(&mut pass, &self.body, &self.car_inst, 6..7);
+                draw(&mut pass, &self.body, &self.car_inst, 6..6 + others.len() as u32);
             }
             if !dust.is_empty() {
                 pass.set_pipeline(&pp.dust);

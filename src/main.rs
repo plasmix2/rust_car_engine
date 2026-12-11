@@ -3,6 +3,7 @@ mod audio;
 mod car_def;
 mod common;
 mod deform;
+mod net;
 mod png;
 mod quality;
 mod stages;
@@ -213,6 +214,8 @@ struct Demo {
 
 struct Game {
     def: CarDef,
+    /// multiplayer room (offline until there is a server to talk to)
+    net: net::Session,
     world: World,
     vehicle: sim::Vehicle,
     stage: Stage,
@@ -413,6 +416,7 @@ impl Game {
             .collect();
         let bests = (0..stages::STAGES.len()).map(|i| save_file(i, &def).and_then(|p| stage::saved_time(&p))).collect();
         let mut g = Game {
+            net: net::Session::offline(),
             def,
             world,
             vehicle,
@@ -1250,6 +1254,10 @@ impl Game {
         }
         self.last_wheels = Some(pos);
 
+        // ---- other players
+        let lights = self.lights_on();
+        self.net.tick(dt, &state, lights);
+
         // ---- weather
         self.rain = approach(self.rain, self.rain_on as u8 as f32, 0.25, 0.25, dt);
         let soak = if self.rain > self.wet { 0.07 } else { 0.02 };
@@ -1301,6 +1309,7 @@ impl Game {
                     self.sfx(Sfx::Checkpoint);
                 }
                 Event::Finish { time, record } => {
+                    self.net.finished_lap(time);
                     self.banner(&format!("{}{}:{:05.2}", if record { "NEW BEST  " } else { "FINISH  " }, (time / 60.0) as u32, time % 60.0), 4.0, if record { green } else { white });
                     self.sfx(if record { Sfx::NewRecord } else { Sfx::Finish });
                     if let Some(a) = self.audio.as_mut() { a.say(if record { &["finish", "well_done"] } else { &["finish"] }); }
@@ -1404,8 +1413,13 @@ impl Game {
             [f.x / l, f.z / l]
         };
         if let Some(r) = self.renderer.as_mut() {
-            let ghost = if free { None } else { self.stage.ghost() };
-            r.fx = render::SceneFx { rain: self.rain, wet: self.wet, flash: self.flash, lights, inside, cam_vel: if self.paused || self.screen != Screen::Playing { Vec3::ZERO } else { state.vel }, ghost };
+            r.fx = render::SceneFx { rain: self.rain, wet: self.wet, flash: self.flash, lights, inside, cam_vel: if self.paused || self.screen != Screen::Playing { Vec3::ZERO } else { state.vel } };
+            // the ghost and other players go down the same path
+            r.others.clear();
+            if let Some(g) = self.stage.ghost().filter(|_| !free) {
+                r.others.push(g);
+            }
+            r.others.extend(self.net.cars().iter().map(|c| c.pose()));
             r.sync_ground(&mut self.world.deform, state.pos);
             r.set_hud_input(input.throttle, input.brake, input.steer);
             r.set_debug(self.debug);
