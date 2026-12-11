@@ -28,8 +28,8 @@ fn vs_hud(i: HIn) -> HOut {
 
 @fragment
 fn fs_hud(in: HOut) -> @location(0) vec4<f32> {
-    let d = textureSample(atlas, atlas_s, in.uv).r;
-    let fw = max(fwidth(d), 1e-4);
-    let a = clamp((d - (0.5 - in.bias)) / (2.0 * fw) + 0.5, 0.0, 1.0);
-    return vec4<f32>(in.c.rgb, in.c.a * a);
+    // glyph bitmaps hold coverage; plain shapes sample the solid block (1.0)
+    let cov = textureSample(atlas, atlas_s, in.uv).r;
+    let a = in.c.a * pow(cov, 0.85);
+    return vec4<f32>(in.c.rgb * a, a);
 }

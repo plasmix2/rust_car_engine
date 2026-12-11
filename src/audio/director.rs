@@ -238,7 +238,8 @@ impl Director {
         for (i, w) in s.wheels.iter().enumerate() {
             p.load4[i] = w.load;
             p.slip4[i] = w.slip_speed.abs();
-            p.surf4[i] = w.surface as f32;
+            // tarmac: no loose stones to crunch, so it borrows the swept-gravel sound, quietly
+            p.surf4[i] = if w.surface == 3 /* world::SURF_ASPHALT */ { 0.0 } else { w.surface as f32 };
             p.con4[i] = w.on_ground as u8 as f32;
         }
         p.sanitized()

@@ -44,3 +44,9 @@ fn fs_up(in: V) -> @location(0) vec4<f32> {
     }
     return vec4<f32>(c / 16.0, 1.0);
 }
+
+// copies the HUD layer (premultiplied alpha) over the finished frame
+@fragment
+fn fs_copy(in: V) -> @location(0) vec4<f32> {
+    return textureSampleLevel(src, smp, in.uv, 0.0);
+}

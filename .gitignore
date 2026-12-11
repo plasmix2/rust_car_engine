@@ -3,3 +3,6 @@
 /saves/
 *.lap
 apex_error.txt
+settings.toml
+/update/
+apex.old.exe

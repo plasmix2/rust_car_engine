@@ -8,7 +8,7 @@ struct Globals {
     shadow_a: vec4<f32>,  // centre.xz, forward.xz
     shadow_b: vec4<f32>,  // quad half width, half length, y, strength
     shadow_c: vec4<f32>,  // body half width, half length
-    screen: vec4<f32>,    // w, h, srgb_target, _
+    screen: vec4<f32>,    // w, h, srgb_target, upscale sharpening
     amb_up: vec4<f32>,
     amb_down: vec4<f32>,
     csm0: mat4x4<f32>,
@@ -18,6 +18,7 @@ struct Globals {
     lamp_p: vec4<f32>,  // headlight position, brightness
     lamp_d: vec4<f32>,  // headlight direction
     mot: vec4<f32>,     // camera velocity, speed-blur amount
+    qual: vec4<f32>,    // shadow texel, wide shadow filter, light shafts, speed blur
 };
 @group(0) @binding(0) var<uniform> g: Globals;
 @group(0) @binding(1) var sky_tex: texture_2d<f32>;
@@ -155,13 +156,18 @@ fn cascade(i: i32, m: mat4x4<f32>, wp: vec3<f32>) -> vec2<f32> {
     if (edge > 0.99) { return vec2<f32>(1.0, 0.0); }
     let uv = vec2<f32>(c.x, -c.y) * 0.5 + 0.5;
     var s = 0.0;
-    let t = 1.0 / 2048.0;
-    for (var y = -1; y <= 1; y++) {
-        for (var x = -1; x <= 1; x++) {
-            s += textureSampleCompareLevel(shadow_tex, shadow_samp, uv + vec2<f32>(f32(x), f32(y)) * t * 1.2, i, c.z);
+    let t = g.qual.x;
+    if (g.qual.y > 0.5) {
+        for (var y = -1; y <= 1; y++) {
+            for (var x = -1; x <= 1; x++) {
+                s += textureSampleCompareLevel(shadow_tex, shadow_samp, uv + vec2<f32>(f32(x), f32(y)) * t * 1.2, i, c.z);
+            }
         }
+        return vec2<f32>(s / 9.0, 1.0 - smoothstep(0.85, 0.98, edge));
     }
-    return vec2<f32>(s / 9.0, 1.0 - smoothstep(0.85, 0.98, edge));
+    // cheap filter: two hardware-filtered taps
+    s = textureSampleCompareLevel(shadow_tex, shadow_samp, uv + vec2<f32>(-0.6, -0.3) * t, i, c.z) + textureSampleCompareLevel(shadow_tex, shadow_samp, uv + vec2<f32>(0.6, 0.3) * t, i, c.z);
+    return vec2<f32>(s * 0.5, 1.0 - smoothstep(0.85, 0.98, edge));
 }
 
 fn sun_shadow(wp: vec3<f32>, n: vec3<f32>) -> f32 {

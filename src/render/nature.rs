@@ -223,7 +223,7 @@ pub fn build_terrain(w: &World) -> Terrain {
 
 /// RG8 map: R = distance to road centre (0..12.75 m), G = tree canopy occlusion.
 pub fn build_ground_map(w: &World, sun: Vec3) -> Vec<u8> {
-    let mut px: Vec<u8> = w.road_dist_grid().iter().flat_map(|d| [(d.min(12.75) * 20.0) as u8, 0]).collect();
+    let mut px: Vec<u8> = w.road_dist_grid().iter().zip(w.asphalt_grid()).flat_map(|(d, a)| [(d.min(12.75) * 20.0) as u8, 0, (a * 255.0) as u8, 255]).collect();
     for t in &w.trees {
         let r = 3.6 * t.scale;
         let (cx, cz) = (t.pos.x - sun.x * 2.0 * t.scale + HALF_EXTENT, t.pos.z - sun.z * 2.0 * t.scale + HALF_EXTENT);
@@ -236,7 +236,7 @@ pub fn build_ground_map(w: &World, sun: Vec3) -> Vec<u8> {
                 }
                 let d = ((i as f32 - cx).powi(2) + (j as f32 - cz).powi(2)).sqrt() / r;
                 let a = (1.0 - d * d).max(0.0) * 170.0;
-                let k = (j as usize * N + i as usize) * 2 + 1;
+                let k = (j as usize * N + i as usize) * 4 + 1;
                 px[k] = (px[k] as f32 + a).min(255.0) as u8;
             }
         }
