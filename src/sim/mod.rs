@@ -320,17 +320,24 @@ impl Vehicle {
         self.impact = 0.0;
     }
 
-    /// Crash response against upright solid posts (trees, boulders): (x, z, radius) each.
+    /// Crash response against solid posts: (x, z, radius, top) each. Trees are taller than the car
+    /// and push it sideways; a boulder is low, so it catches the car under the sill, lifts that
+    /// side and can trip it into a roll.
     /// The car is treated as a box seen from above.
-    pub fn collide<'a>(&mut self, posts: impl Iterator<Item = &'a (f32, f32, f32)>) {
+    pub fn collide<'a>(&mut self, posts: impl Iterator<Item = &'a (f32, f32, f32, f32)>) {
         let [w, _, l] = self.def.body.size;
         let (hx, hz) = (w * 0.5, l * 0.5);
         let zc = -self.c.a + self.c.wb * 0.5; // body centre relative to the centre of gravity
-        for &(px, pz, r) in posts {
+        let floor = -self.c.cg_h; // the ground under the car, in body height
+        for &(px, pz, r, top) in posts {
             let inv = self.quat.inverse();
             let local = inv * (Vec3::new(px, self.pos.y, pz) - self.pos);
             let (x, z) = (local.x, local.z - zc);
             if x.abs() > hx + r || z.abs() > hz + r { continue; }
+            // how far the obstacle reaches up the side of the car (body axes, 0 = centre of gravity)
+            let reach = (top - self.pos.y).min(1e3);
+            // too low to touch the body: the tyres ride over it
+            if reach < floor + 0.18 { continue; }
             let (qx, qz) = (x.clamp(-hx, hx), z.clamp(-hz, hz));
             let (dx, dz) = (x - qx, z - qz);
             let d = (dx * dx + dz * dz).sqrt();
@@ -342,13 +349,20 @@ impl Vehicle {
                 let (ex, ez) = (hx - x.abs(), hz - z.abs());
                 if ex < ez { (Vec3::X * x.signum(), ex + r, hx * x.signum(), z) } else { (Vec3::Z * z.signum(), ez + r, x, hz * z.signum()) }
             };
-            // trees stand upright, so push sideways only
             let mut nw = self.quat * n;
             nw.y = 0.0;
-            let nw = nw.normalize_or_zero();
-            let arm_b = Vec3::new(cx, 0.0, cz + zc);
+            let nw_flat = nw.normalize_or_zero();
+            // a low rock is struck low down and its rounded face shoves the car up as well as back
+            let low = reach < 0.0;
+            let (nw, hit_y) = if low {
+                let ramp = (1.25 - (reach - floor) / 0.8).clamp(0.45, 1.1);
+                ((nw_flat - Vec3::Y * ramp).normalize(), (reach - 0.08).max(floor + 0.1))
+            } else {
+                (nw_flat, 0.0)
+            };
+            let arm_b = Vec3::new(cx, hit_y, cz + zc);
             let arm = self.quat * arm_b;
-            self.pos -= nw * depth;
+            self.pos -= nw_flat * depth;
             let v = self.vel + (self.quat * self.ang).cross(arm);
             let vn = v.dot(nw);
             if vn <= 0.0 { continue; }
@@ -356,7 +370,7 @@ impl Vehicle {
                 let t = inv * arm.cross(dir);
                 1.0 / self.c.mass + t.dot(self.c.inv_inertia * t)
             };
-            let jn = 1.22 * vn / inv_mass(nw);
+            let jn = if low { 1.3 } else { 1.22 } * vn / inv_mass(nw);
             // scraping along the trunk
             let vt = v - nw * vn;
             let td = vt.normalize_or_zero();
@@ -364,6 +378,11 @@ impl Vehicle {
             let j = -nw * jn - td * jt;
             self.vel += j / self.c.mass;
             self.ang += self.c.inv_inertia * (inv * arm.cross(j));
+            if low {
+                // a rock can throw the car over, never spin it like a top
+                self.ang = self.ang.clamp_length_max(7.0);
+                self.vel.y = self.vel.y.min(6.0);
+            }
             self.impact += vn;
         }
     }

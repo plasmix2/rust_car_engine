@@ -180,7 +180,15 @@ fn livery(rp: vec3<f32>, n: vec3<f32>, px: f32, paint: vec3<f32>) -> Skin {
     let grain = vnoise(q * vec2<f32>(6.0, 9.0)) * 0.35 + vnoise(q * 24.0) * 0.35 + vnoise(q * 75.0) * 0.30;
     let plume = max(exp(-pow((rp.z - 0.62) * 2.2, 2.0)), exp(-pow((rp.z - 3.15) * 2.0, 2.0)));
     let amount = smoothstep(0.78, 0.18, rp.y) * (0.55 + 0.40 * plume);
-    let dirt = smoothstep(0.50, 0.80, amount + (grain - 0.5) * 0.9) * 0.96 + smoothstep(0.70, 0.05, rp.y) * 0.12;
+    var dirt = smoothstep(0.50, 0.80, amount + (grain - 0.5) * 0.9) * 0.96 + smoothstep(0.70, 0.05, rp.y) * 0.12;
+    // caked mud: climbs up from the sills and out of the wheel arches as more builds up, in splats
+    let mud = g.car_color.w;
+    if (mud > 0.001) {
+        let splat = vnoise(q * vec2<f32>(3.1, 4.3) + 7.0) * 0.55 + vnoise(q * 11.0 + 3.0) * 0.30 + vnoise(q * 37.0) * 0.15;
+        let reach = mix(0.15, 1.15, mud) + 0.35 * plume * mud;
+        let m = smoothstep(reach, reach - 0.45, rp.y + (splat - 0.5) * 0.7);
+        dirt = max(dirt, m * min(mud * 3.0, 1.0));
+    }
     var o: Skin;
     o.base = c;
     o.dirt = clamp(dirt, 0.0, 0.96);
@@ -198,9 +206,11 @@ fn clearcoat(base: vec3<f32>, dirt: f32, N: vec3<f32>, V: vec3<f32>, sun: vec3<f
     let L = g.sun_dir.xyz;
     let nl = max(dot(N, L), 0.0);
     let nv = max(dot(N, V), 0.0);
-    let gloss = 1.0 - dirt;
+    // fresh mud is darker than dust and still has a damp sheen
+    let mud = clamp(g.car_color.w * 1.5, 0.0, 1.0);
+    let gloss = 1.0 - dirt * (1.0 - 0.35 * mud);
     let fres = (0.035 + 0.80 * pow(1.0 - nv, 5.0)) * gloss * gloss;
-    let albedo = mix(base, vec3<f32>(0.112, 0.087, 0.044), dirt);
+    let albedo = mix(base, mix(vec3<f32>(0.112, 0.087, 0.044), vec3<f32>(0.062, 0.043, 0.024), mud), dirt);
     let spec = ggx(N, V, L, 0.10, 0.04) * 0.55 * gloss + ggx(N, V, L, 0.38, 0.04) * 0.20 * gloss * gloss;
     return albedo * (sun * nl + amb) * (1.0 - fres) + env(reflect(-V, N)) * fres * mix(0.4, 1.0, ao) + min(sun * spec, vec3<f32>(9.0));
 }

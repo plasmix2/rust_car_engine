@@ -11,6 +11,10 @@ use std::fmt::Write as _;
 
 use crate::common::VehicleState;
 
+#[path = "hud/menus.rs"]
+mod menus;
+pub use menus::{CarCard, Hit, Paint, StageCard};
+
 const REGULAR: &[u8] = include_bytes!("../../assets/fonts/Inter-Regular.ttf");
 const BOLD: &[u8] = include_bytes!("../../assets/fonts/Inter-Bold.otf");
 pub const ATLAS_W: u32 = 2048;
@@ -358,6 +362,8 @@ pub struct StageHud {
     pub menu: Option<MenuHud>,
     /// title screen or main menu, when showing
     pub front: Option<Front>,
+    /// tab strip along the top (main menu screens), with this tab lit
+    pub tab: Option<usize>,
     /// update notice: (headline, detail, key hint, progress 0..1 or negative for none)
     pub update: Option<UpdateNote>,
 }
@@ -383,7 +389,7 @@ pub struct Tile {
     pub title: String,
     pub sub: String,
     pub color: [f32; 4],
-    /// 0 stopwatch, 1 mountains, 2 cog, 3 keys, 4 exit
+    /// 0 stopwatch, 1 mountains, 2 cog, 3 keys, 4 exit, 5 car, 6 flag
     pub icon: u8,
 }
 
@@ -402,8 +408,11 @@ pub struct UpdateNote {
 pub enum Front {
     /// logo and "press enter"
     Title,
-    /// the main menu
-    Home { tiles: Vec<Tile>, sel: usize },
+    /// the main menu; `sub` is the line under the logo
+    Home { tiles: Vec<Tile>, sel: usize, sub: String },
+    Stages { cards: Vec<StageCard>, sel: usize, current: usize },
+    /// `row`: 0 car list, 1 paint
+    Garage { cars: Vec<CarCard>, sel: usize, paints: Vec<Paint>, paint: usize, row: u8 },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -435,7 +444,24 @@ impl HudMode {
     }
 }
 
-fn fmt_time(t: f32) -> String {
+/// Text with a soft shadow so it reads on any background.
+fn st(b: &mut HudBuilder, x: f32, y: f32, px: f32, s: &str, col: Col, al: Align, mono: bool, bold: f32, u: f32) {
+    let o = (px * 0.045).max(1.0).round().min(3.0 * u.max(1.0));
+    b.text(x + o, y + o, px, s, [0.0, 0.0, 0.0, 0.50 * col[3]], al, mono, bold);
+    b.text(x, y, px, s, col, al, mono, bold);
+}
+/// Italic bold text, the house style.
+fn it(b: &mut HudBuilder, x: f32, y: f32, px: f32, s: &str, col: Col, al: Align, mono: bool, u: f32) {
+    b.slant = 0.21;
+    st(b, x, y, px, s, col, al, mono, 0.08, u);
+    b.slant = 0.0;
+}
+/// Slanted parallelogram, top colour c0 and bottom c1.
+fn para(b: &mut HudBuilder, x: f32, y: f32, w: f32, h: f32, skew: f32, c0: Col, c1: Col) {
+    b.quad([[x + skew, y], [x + w + skew, y], [x + w, y + h], [x, y + h]], [c0, c0, c1, c1]);
+}
+
+pub fn fmt_time(t: f32) -> String {
     format!("{}:{:05.2}", (t / 60.0) as u32, t % 60.0)
 }
 
@@ -460,6 +486,12 @@ pub struct Hud {
     pub throttle: f32,
     pub brake: f32,
     pub steer: f32,
+    /// clickable areas from the last frame, topmost last
+    pub hits: Vec<([f32; 4], Hit)>,
+    /// what the mouse is over
+    pub hover: Option<Hit>,
+    anim: HashMap<Hit, f32>,
+    tab_slide: [f32; 2],
     time: f32,
     disp_rpm: f32,
     prev_gear: i32,
@@ -501,6 +533,10 @@ impl Hud {
             throttle: 0.0,
             brake: 0.0,
             steer: 0.0,
+            hits: Vec::new(),
+            hover: None,
+            anim: HashMap::new(),
+            tab_slide: [0.0; 2],
             time: 0.0,
             disp_rpm: 0.0,
             prev_gear: 0,
@@ -550,8 +586,9 @@ impl Hud {
         let u = (h / 1080.0).max(0.5);
         let m = 30.0 * u;
         let (disp_rpm, gear_flash, time, steer, throttle, brake, g_head, g_trail, g_s, debug, controls_visible) = (self.disp_rpm, self.gear_flash, self.time, self.steer, self.throttle, self.brake, self.g_head, self.g_trail, self.g_s, self.debug, self.controls_visible);
-        let Hud { b, car, scratch, controls, stage, mode, free_roam, track, car_xz, fwd, quality, .. } = &mut *self;
+        let Hud { b, car, scratch, controls, stage, mode, free_roam, track, car_xz, fwd, quality, hits, hover, anim, tab_slide, .. } = &mut *self;
         b.clear();
+        hits.clear();
 
         // palette for this frame
         let white = TEXT;
@@ -561,22 +598,6 @@ impl Hud {
         let (track, car_xz, fwd, quality_label) = (&*track, *car_xz, *fwd, &*quality);
         let menu_open = stage.menu.is_some() || stage.front.is_some();
 
-        // soft shadow under floating text so it reads on any background
-        fn st(b: &mut HudBuilder, x: f32, y: f32, px: f32, s: &str, col: Col, al: Align, mono: bool, bold: f32, u: f32) {
-            let o = (px * 0.045).max(1.0).round().min(3.0 * u.max(1.0));
-            b.text(x + o, y + o, px, s, [0.0, 0.0, 0.0, 0.50 * col[3]], al, mono, bold);
-            b.text(x, y, px, s, col, al, mono, bold);
-        }
-        // italic bold text, the house style
-        fn it(b: &mut HudBuilder, x: f32, y: f32, px: f32, s: &str, col: Col, al: Align, mono: bool, u: f32) {
-            b.slant = 0.21;
-            st(b, x, y, px, s, col, al, mono, 0.08, u);
-            b.slant = 0.0;
-        }
-        // slanted parallelogram
-        fn para(b: &mut HudBuilder, x: f32, y: f32, w: f32, h: f32, skew: f32, c0: Col, c1: Col) {
-            b.quad([[x + skew, y], [x + w + skew, y], [x + w, y + h], [x, y + h]], [c0, c0, c1, c1]);
-        }
 
         if !off && !menu_open {
             // =============== Speed, gear and rev bar (bottom right) ===============
@@ -869,254 +890,25 @@ impl Hud {
             it(b, w * 0.5, h * 0.34, px, &stage.banner, alpha(stage.banner_col, a), Align::Center, false, u);
         }
 
-        // =============== Title screen and main menu ===============
-        if let Some(front) = &stage.front {
-            let pulse = 0.55 + 0.45 * (time * 3.2).sin();
-            match front {
-                Front::Title => {
-                    b.quad([[0.0, h * 0.45], [w, h * 0.45], [w, h], [0.0, h]], [[0.0, 0.0, 0.02, 0.0], [0.0, 0.0, 0.02, 0.0], [0.0, 0.0, 0.02, 0.85], [0.0, 0.0, 0.02, 0.85]]);
-                    let lx = 110.0 * u;
-                    let ly = h * 0.62;
-                    para(b, lx, ly - 120.0 * u, 12.0 * u, 200.0 * u, 0.0, ACC, ACC);
-                    it(b, lx + 44.0 * u, ly - 40.0 * u, 150.0 * u, "APEX", white, Align::Left, false, u);
-                    it(b, lx + 44.0 * u, ly + 70.0 * u, 96.0 * u, "RALLY", ACC, Align::Left, false, u);
-                    let ky = h - 120.0 * u;
-                    let kw = b.text_width_b("ENTER", 26.0 * u, false, 0.08) + 34.0 * u;
-                    let tw = b.text_width_b("PRESS        TO START", 30.0 * u, false, 0.08);
-                    let x0 = w * 0.5 - (tw + kw * 0.2) * 0.5;
-                    st(b, x0, ky, 30.0 * u, "PRESS", alpha(white, pulse), Align::Left, false, 0.08, u);
-                    let kx = x0 + b.text_width_b("PRESS ", 30.0 * u, false, 0.08) + 6.0 * u;
-                    b.rrect(kx, ky - 22.0 * u, kw, 44.0 * u, 7.0 * u, alpha([1.0, 1.0, 1.0, 0.95], pulse));
-                    b.text(kx + kw * 0.5, ky, 26.0 * u, "ENTER", [0.05, 0.05, 0.07, pulse], Align::Center, false, 0.08);
-                    st(b, kx + kw + 14.0 * u, ky, 30.0 * u, "TO START", alpha(white, pulse), Align::Left, false, 0.08, u);
-                }
-                Front::Home { tiles, sel } => {
-                    // dark band behind the cards, scene visible above
-                    b.quad([[0.0, 0.0], [w, 0.0], [w, h], [0.0, h]], [[0.0, 0.0, 0.02, 0.55], [0.0, 0.0, 0.02, 0.15], [0.0, 0.0, 0.02, 0.70], [0.0, 0.0, 0.02, 0.85]]);
-                    let lx = 90.0 * u;
-                    para(b, lx, 64.0 * u, 8.0 * u, 92.0 * u, 0.0, ACC, ACC);
-                    it(b, lx + 30.0 * u, 92.0 * u, 56.0 * u, "APEX RALLY", white, Align::Left, false, u);
-                    st(b, lx + 32.0 * u, 138.0 * u, 22.0 * u, &car.name, ACC, Align::Left, false, 0.08, u);
-                    // tab strip
-                    let tabs = ["HOME", "STAGES", "GARAGE", "SETTINGS"];
-                    let mut tx = w - 90.0 * u;
-                    for (i, t) in tabs.iter().enumerate().rev() {
-                        let tw = b.text_width_b(t, 24.0 * u, false, 0.08);
-                        tx -= tw;
-                        b.slant = 0.21;
-                        b.text(tx, 92.0 * u, 24.0 * u, t, if i == 0 { white } else { [1.0, 1.0, 1.0, 0.45] }, Align::Left, false, 0.08);
-                        b.slant = 0.0;
-                        if i == 0 {
-                            b.rect(tx, 112.0 * u, tw, 4.0 * u, ACC);
-                        }
-                        tx -= 44.0 * u;
-                    }
-                    // cards: the first is big, the rest share the column beside it
-                    let top = h * 0.30;
-                    let ch = h * 0.50;
-                    let gap = 18.0 * u;
-                    let x0 = 90.0 * u;
-                    let big_w = (w - 2.0 * x0) * 0.42;
-                    let small_w = ((w - 2.0 * x0) - big_w - 2.0 * gap) * 0.5;
-                    let small_h = (ch - gap) * 0.5;
-                    let mut rects = vec![(x0, top, big_w, ch)];
-                    for k in 0..tiles.len().saturating_sub(1) {
-                        let (col, row) = ((k % 2) as f32, (k / 2) as f32);
-                        rects.push((x0 + big_w + gap + col * (small_w + gap), top + row * (small_h + gap), small_w, small_h));
-                    }
-                    for (i, (tile, r)) in tiles.iter().zip(&rects).enumerate() {
-                        let on = i == *sel;
-                        let (mut x, mut y, mut cw, mut chh) = *r;
-                        if on {
-                            let g = 6.0 * u;
-                            x -= g;
-                            y -= g;
-                            cw += 2.0 * g;
-                            chh += 2.0 * g;
-                            b.rect(x - 5.0 * u, y - 5.0 * u, cw + 10.0 * u, chh + 10.0 * u, ACC);
-                        }
-                        tile_art(b, x, y, cw, chh, tile.color, tile.icon, time, u);
-                        // caption band
-                        let band = 92.0 * u;
-                        b.quad([[x, y + chh - band * 1.6], [x + cw, y + chh - band * 1.6], [x + cw, y + chh], [x, y + chh]], [[0.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.82], [0.0, 0.0, 0.0, 0.82]]);
-                        it(b, x + 24.0 * u, y + chh - 56.0 * u, if i == 0 { 46.0 } else { 32.0 } * u, &tile.title, white, Align::Left, false, u);
-                        st(b, x + 26.0 * u, y + chh - 22.0 * u, 18.0 * u, &tile.sub, if on { ACC } else { DIM }, Align::Left, false, 0.0, u);
-                    }
-                    // key hints
-                    let hints = [("A D", "Choose"), ("Enter", "Select"), ("Esc", "Back")];
-                    let mut hx = 90.0 * u;
-                    let hy = h - 60.0 * u;
-                    for (k, d) in hints {
-                        let kw = b.text_width_b(k, 20.0 * u, false, 0.08) + 24.0 * u;
-                        b.rrect(hx, hy - 17.0 * u, kw, 34.0 * u, 6.0 * u, [1.0, 1.0, 1.0, 0.92]);
-                        b.text(hx + kw * 0.5, hy, 20.0 * u, k, [0.05, 0.05, 0.07, 1.0], Align::Center, false, 0.08);
-                        b.text(hx + kw + 12.0 * u, hy, 21.0 * u, d, white, Align::Left, false, 0.0);
-                        hx += kw + 12.0 * u + b.text_width_b(d, 21.0 * u, false, 0.0) + 36.0 * u;
-                    }
-                }
+        // =============== Title, main menu tabs, pause menu, update card, controls ===============
+        {
+            let mut ui = menus::Ui { b: &mut *b, hits: &mut *hits, anim: &mut *anim, tab_slide: &mut *tab_slide, hover: *hover, t: time, dt, u, w, h };
+            match &stage.front {
+                Some(Front::Title) => menus::title(&mut ui),
+                Some(Front::Home { tiles, sel, sub }) => menus::home(&mut ui, tiles, *sel, sub),
+                Some(Front::Stages { cards, sel, current }) => menus::stages(&mut ui, cards, *sel, *current),
+                Some(Front::Garage { cars, sel, paints, paint, row }) => menus::garage(&mut ui, cars, *sel, paints, *paint, *row),
+                None => {}
             }
-        }
-
-        // =============== Pause / settings menu ===============
-        if let Some(menu) = &stage.menu {
-            // darken, heavier on the left where the list sits
-            b.quad([[0.0, 0.0], [w, 0.0], [w, h], [0.0, h]], [[0.0, 0.0, 0.02, 0.88], [0.0, 0.0, 0.02, 0.30], [0.0, 0.0, 0.02, 0.30], [0.0, 0.0, 0.02, 0.88]]);
-            let lx = 90.0 * u;
-            para(b, lx, 70.0 * u, 8.0 * u, 118.0 * u, 0.0, ACC, ACC);
-            it(b, lx + 30.0 * u, 100.0 * u, 76.0 * u, &menu.title, white, Align::Left, false, u);
-            st(b, lx + 32.0 * u, 156.0 * u, 24.0 * u, &car.name, ACC, Align::Left, false, 0.08, u);
-            let row_h = 54.0 * u;
-            let rw = 640.0 * u;
-            let mut y = 245.0 * u;
-            for (i, row) in menu.rows.iter().enumerate() {
-                let on = i == menu.sel;
-                if on {
-                    para(b, lx, y - row_h * 0.5 + 3.0 * u, rw, row_h - 6.0 * u, 16.0 * u, ACC, mix(ACC, [1.0, 0.6, 0.0, 1.0], 0.5));
-                }
-                let (tc, vc) = if on { ([0.04, 0.04, 0.05, 1.0], [0.04, 0.04, 0.05, 1.0]) } else { (white, ACC) };
-                b.slant = 0.21;
-                b.text(lx + 32.0 * u, y, 28.0 * u, &row.label, tc, Align::Left, false, 0.08);
-                b.slant = 0.0;
-                if !row.value.is_empty() {
-                    let v = if row.adjust && on { format!("\u{2039}  {}  \u{203a}", row.value) } else { row.value.clone() };
-                    b.text(lx + rw - 20.0 * u, y, 25.0 * u, &v, vc, Align::Right, false, 0.08);
-                }
-                y += row_h;
+            if let Some(menu) = &stage.menu {
+                menus::menu_list(&mut ui, menu, &car.name, stage.tab);
             }
-            // description of the highlighted row
-            if let Some(row) = menu.rows.get(menu.sel) {
-                let dx = w - 560.0 * u;
-                para(b, dx, 250.0 * u - row_h * 0.5, 4.0 * u, 120.0 * u, 0.0, ACC, ACC);
-                st(b, dx + 26.0 * u, 250.0 * u - 12.0 * u, 30.0 * u, &row.label.to_uppercase(), white, Align::Left, false, 0.08, u);
-                let mut ly = 250.0 * u + 28.0 * u;
-                for line in row.desc.split('\n') {
-                    st(b, dx + 26.0 * u, ly, 21.0 * u, line, [0.82, 0.86, 0.93, 1.0], Align::Left, false, 0.0, u);
-                    ly += 30.0 * u;
-                }
+            if let Some(n) = &stage.update {
+                menus::update_card(&mut ui, n);
             }
-            // key hints along the bottom
-            let hints = [("W S", "Select"), ("A D", "Change"), ("Enter", "Confirm"), ("Esc", if menu.title == "PAUSED" { "Resume" } else { "Back" })];
-            let mut hx = lx;
-            let hy = h - 70.0 * u;
-            for (k, d) in hints {
-                let kw = b.text_width_b(k, 20.0 * u, false, 0.08) + 24.0 * u;
-                b.rrect(hx, hy - 17.0 * u, kw, 34.0 * u, 6.0 * u, [1.0, 1.0, 1.0, 0.92]);
-                b.text(hx + kw * 0.5, hy, 20.0 * u, k, [0.05, 0.05, 0.07, 1.0], Align::Center, false, 0.08);
-                b.text(hx + kw + 12.0 * u, hy, 21.0 * u, d, white, Align::Left, false, 0.0);
-                hx += kw + 12.0 * u + b.text_width_b(d, 21.0 * u, false, 0.0) + 36.0 * u;
+            if controls_visible {
+                menus::controls(&mut ui, controls, &car.name);
             }
-        }
-
-        // =============== Update notice (top right, over menus and driving alike) ===============
-        if let Some(n) = &stage.update {
-            let cw = 520.0 * u;
-            let chh = if n.key.is_empty() { 96.0 } else { 136.0 } * u;
-            let (x, y) = (w - cw - 40.0 * u, 140.0 * u);
-            b.rect(x, y, cw, chh, [0.03, 0.035, 0.05, 0.94]);
-            b.rect(x, y, 8.0 * u, chh, ACC);
-            it(b, x + 32.0 * u, y + 34.0 * u, 30.0 * u, &n.headline, white, Align::Left, false, u);
-            st(b, x + 34.0 * u, y + 70.0 * u, 20.0 * u, &n.detail, [0.80, 0.85, 0.92, 1.0], Align::Left, false, 0.0, u);
-            if n.busy {
-                let (sx, sy) = (x + cw - 46.0 * u, y + 40.0 * u);
-                b.ring(sx, sy, 14.0 * u, 18.0 * u, [1.0, 1.0, 1.0, 0.15]);
-                let a0 = time * 6.0;
-                b.arc(sx, sy, 14.0 * u, 18.0 * u, a0, a0 + 1.8, ACC);
-            }
-            if !n.key.is_empty() {
-                let ky = y + chh - 30.0 * u;
-                let kw = b.text_width_b(&n.key, 20.0 * u, false, 0.08) + 26.0 * u;
-                b.rrect(x + 32.0 * u, ky - 17.0 * u, kw, 34.0 * u, 6.0 * u, ACC);
-                b.text(x + 32.0 * u + kw * 0.5, ky, 20.0 * u, &n.key, [0.05, 0.05, 0.07, 1.0], Align::Center, false, 0.08);
-                b.text(x + 44.0 * u + kw, ky, 21.0 * u, &n.action, white, Align::Left, false, 0.08);
-            }
-        }
-
-        // =============== Controls overlay ===============
-        if controls_visible {
-            b.quad([[0.0, 0.0], [w, 0.0], [w, h], [0.0, h]], [[0.0, 0.0, 0.02, 0.86], [0.0, 0.0, 0.02, 0.55], [0.0, 0.0, 0.02, 0.55], [0.0, 0.0, 0.02, 0.86]]);
-            let lx = 90.0 * u;
-            para(b, lx, 70.0 * u, 8.0 * u, 118.0 * u, 0.0, ACC, ACC);
-            it(b, lx + 30.0 * u, 100.0 * u, 76.0 * u, "CONTROLS", white, Align::Left, false, u);
-            st(b, lx + 32.0 * u, 156.0 * u, 24.0 * u, &car.name, ACC, Align::Left, false, 0.08, u);
-            let row_h = 54.0 * u;
-            let mut y = 270.0 * u;
-            let kx = lx;
-            let dx = lx + 360.0 * u;
-            for (k, d) in controls.iter() {
-                let kw = b.text_width_b(k, 22.0 * u, false, 0.08) + 28.0 * u;
-                b.rrect(kx, y - 19.0 * u, kw, 38.0 * u, 7.0 * u, [1.0, 1.0, 1.0, 0.92]);
-                b.text(kx + kw * 0.5, y, 22.0 * u, k, [0.05, 0.05, 0.07, 1.0], Align::Center, false, 0.08);
-                b.text(dx, y, 25.0 * u, d, white, Align::Left, false, 0.0);
-                y += row_h;
-            }
-            st(b, lx, h - 70.0 * u, 22.0 * u, "Press F1 to hide", ACC, Align::Left, false, 0.08, u);
-        }
-    }
-}
-
-/// Placeholder picture for a menu card: a sky-to-ground gradient, speed stripes and a simple icon.
-fn tile_art(b: &mut HudBuilder, x: f32, y: f32, w: f32, h: f32, c: Col, icon: u8, time: f32, u: f32) {
-    let dark = [c[0] * 0.25, c[1] * 0.25, c[2] * 0.30, 1.0];
-    let light = mix(c, [1.0, 1.0, 1.0, 1.0], 0.25);
-    b.quad([[x, y], [x + w, y], [x + w, y + h], [x, y + h]], [light, c, dark, dark]);
-    // diagonal stripes drifting slowly
-    let n = 7;
-    let sw = w / n as f32;
-    let drift = (time * 12.0 * u) % (sw * 2.0);
-    for k in -1..n + 1 {
-        let sx = x + k as f32 * sw * 2.0 + drift;
-        let (a, bb) = (sx.clamp(x, x + w), (sx + sw * 0.6).clamp(x, x + w));
-        let (c0, c1) = ((sx - h * 0.35).clamp(x, x + w), (sx + sw * 0.6 - h * 0.35).clamp(x, x + w));
-        if bb > a || c1 > c0 {
-            b.quad([[a, y], [bb, y], [c1, y + h], [c0, y + h]], [[1.0, 1.0, 1.0, 0.06]; 4]);
-        }
-    }
-    // horizon hills
-    let hy = y + h * 0.62;
-    let mut px = x;
-    let steps = 24;
-    for i in 0..steps {
-        let nx = x + w * (i + 1) as f32 / steps as f32;
-        let f = |v: f32| hy - (((v - x) / w * 9.0 + c[0] * 7.0).sin() * 0.5 + 0.5) * h * 0.12;
-        b.quad([[px, f(px)], [nx, f(nx)], [nx, y + h], [px, y + h]], [[0.0, 0.0, 0.0, 0.35]; 4]);
-        px = nx;
-    }
-    // icon
-    let (cx, cy) = (x + w * 0.5, y + h * 0.40);
-    let r = (h.min(w) * 0.20).max(18.0 * u);
-    let ic = [1.0, 1.0, 1.0, 0.92];
-    match icon {
-        0 => {
-            b.ring(cx, cy, r * 0.82, r, ic);
-            b.rect(cx - r * 0.14, cy - r * 1.32, r * 0.28, r * 0.26, ic);
-            let a = time * 1.5;
-            b.stroke([cx, cy], [cx + a.sin() * r * 0.7, cy - a.cos() * r * 0.7], r * 0.12, r * 0.06, ACC);
-            b.disc(cx, cy, r * 0.1, ic);
-        }
-        1 => {
-            b.tri([[cx - r * 1.3, cy + r * 0.7], [cx - r * 0.3, cy - r * 0.8], [cx + r * 0.6, cy + r * 0.7]], [ic; 3]);
-            b.tri([[cx - r * 0.1, cy + r * 0.7], [cx + r * 0.7, cy - r * 0.3], [cx + r * 1.4, cy + r * 0.7]], [[1.0, 1.0, 1.0, 0.65]; 3]);
-            b.tri([[cx - r * 0.55, cy - r * 0.45], [cx - r * 0.3, cy - r * 0.8], [cx - r * 0.05, cy - r * 0.45]], [ACC; 3]);
-        }
-        2 => {
-            for k in 0..8 {
-                let a = k as f32 / 8.0 * std::f32::consts::TAU + time * 0.4;
-                b.stroke(pt(cx, cy, r * 0.6, a), pt(cx, cy, r * 1.05, a), r * 0.32, r * 0.26, ic);
-            }
-            b.ring(cx, cy, r * 0.30, r * 0.78, ic);
-        }
-        3 => {
-            for row in 0..3 {
-                for col in 0..4 - (row == 2) as i32 * 2 {
-                    let kw = if row == 2 { r * 1.4 } else { r * 0.52 };
-                    let x0 = cx - r * 1.2 + col as f32 * (kw + r * 0.12) + row as f32 * r * 0.2;
-                    b.rrect(x0, cy - r * 0.8 + row as f32 * r * 0.62, kw, r * 0.5, r * 0.08, if row == 0 && col == 1 { ACC } else { ic });
-                }
-            }
-        }
-        _ => {
-            b.stroke([cx - r * 0.6, cy - r * 0.6], [cx + r * 0.6, cy + r * 0.6], r * 0.25, r * 0.25, ic);
-            b.stroke([cx + r * 0.6, cy - r * 0.6], [cx - r * 0.6, cy + r * 0.6], r * 0.25, r * 0.25, ic);
         }
     }
 }

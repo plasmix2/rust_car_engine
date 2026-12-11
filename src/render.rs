@@ -209,6 +209,10 @@ pub struct Renderer {
     stone: GpuMesh,
     stone_inst: wgpu::Buffer,
     dust_acc: f32,
+    /// 0..1 how much mud is caked on the car
+    pub car_mud: f32,
+    /// 1 when the stage is under snow
+    snow: f32,
     rng: u32,
     car_inst: wgpu::Buffer,
     posts: (wgpu::Buffer, u32),
@@ -750,6 +754,8 @@ impl Renderer {
             dust_vb,
             dust: Vec::with_capacity(MAX_DUST),
             dust_acc: 0.0,
+            car_mud: 0.0,
+            snow: world.snow as u8 as f32,
             stones: Vec::new(),
             stone,
             stone_inst,
@@ -925,6 +931,83 @@ impl Renderer {
         self.hud.brake = brake;
         self.hud.steer = steer;
     }
+    pub fn hud(&self) -> &hud::Hud {
+        &self.hud
+    }
+    /// Draw the loading screen straight to the window (used while a new stage is generated).
+    pub fn show_loading(&mut self, step: &str, frac: f32) {
+        let (w, h) = (self.config.width as f32, self.config.height as f32);
+        let b = &mut self.hud.b;
+        b.clear();
+        hud::draw_loading(b, w, h, step, frac, self.start.elapsed().as_secs_f32());
+        for u in b.take_uploads() {
+            self.queue.write_texture(
+                wgpu::TexelCopyTextureInfo { texture: &self.atlas_tex, mip_level: 0, origin: wgpu::Origin3d { x: u.x, y: u.y, z: 0 }, aspect: wgpu::TextureAspect::All },
+                &u.data,
+                wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(u.w), rows_per_image: None },
+                wgpu::Extent3d { width: u.w, height: u.h, depth_or_array_layers: 1 },
+            );
+        }
+        let g = Globals { screen: [w, h, if self.srgb { 1.0 } else { 0.0 }, 0.0], ..Zeroable::zeroed() };
+        self.queue.write_buffer(&self.globals_buf, 0, bytemuck::bytes_of(&g));
+        let nv = b.verts.len().min(self.hud_cap);
+        self.queue.write_buffer(&self.hud_vb, 0, bytemuck::cast_slice(&b.verts[..nv]));
+        let Ok(frame) = self.surface.get_current_texture() else { return };
+        let view = frame.texture.create_view(&Default::default());
+        let mut enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("loading") });
+        {
+            let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("loading hud"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment { view: &self.targets.hud_msaa, resolve_target: Some(&self.targets.hud_tex), ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Discard } })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            pass.set_pipeline(&self.p_hud);
+            pass.set_bind_group(0, &self.bind_groups[0], &[]);
+            pass.set_bind_group(1, &self.hud_bind, &[]);
+            pass.set_vertex_buffer(0, self.hud_vb.slice(..(nv * std::mem::size_of::<hud::HudVert>()) as u64));
+            pass.draw(0..nv as u32, 0..1);
+        }
+        {
+            let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("loading"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment { view: &view, resolve_target: None, ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color { r: 0.006, g: 0.006, b: 0.010, a: 1.0 }), store: wgpu::StoreOp::Store } })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            pass.set_pipeline(&self.p_comp);
+            pass.set_bind_group(0, &self.targets.bg_hud, &[]);
+            pass.draw(0..3, 0..1);
+        }
+        self.queue.submit([enc.finish()]);
+        frame.present();
+    }
+
+    /// Swap in a different car: its meshes, proportions and HUD details.
+    pub fn set_car(&mut self, car: &CarDef) {
+        let d = &self.device;
+        self.body = mesh_to_gpu(d, &car::build_body(car), "body");
+        self.glass = mesh_to_gpu(d, &car::build_glass(car), "glass");
+        self.interior = mesh_to_gpu(d, &car::build_interior(car), "interior");
+        self.lightpod = mesh_to_gpu(d, &car::build_lightpod(car), "lightpod");
+        self.steering = mesh_to_gpu(d, &car::build_steering_wheel(car), "steering");
+        self.wheel = mesh_to_gpu(d, &car::build_wheel(car), "wheel");
+        self.car_def = car.clone();
+        self.front_z = -car.body.cg_to_front_axle + car.body.wheelbase * 0.5 - car.body.size[2] * 0.5;
+        self.tire_r = car.tires.radius;
+        self.tire_w = car.tires.width;
+        self.cg_height = car.body.cg_height;
+        self.body_size = car.body.size;
+        self.body_zc = -car.body.cg_to_front_axle + car.body.wheelbase * 0.5;
+        self.car_color = car.body.color;
+        self.hud.car = hud::HudCar { name: car.name.clone(), redline: car.engine.redline_rpm, limiter: car.engine.limiter_rpm, nominal_load: car.tires.nominal_load };
+    }
+    /// Body colour (linear RGB); None for the car's own.
+    pub fn set_paint(&mut self, c: Option<[f32; 3]>) {
+        self.car_color = c.unwrap_or(self.car_def.body.color);
+    }
     pub fn set_controls_visible(&mut self, on: bool) {
         self.hud.controls_visible = on;
     }
@@ -1051,9 +1134,17 @@ impl Renderer {
             st.0 += st.1 * dt;
         }
         self.stones.retain(|st| st.3 < 1.3);
+        // mud sticks to the car when a wheel churns through it, and only slowly dries and drops off
+        // (rain washes it faster)
+        let v = s.vel.length();
+        for w in &s.wheels {
+            if w.on_ground && w.surface == crate::world::SURF_MUD {
+                self.car_mud += dt * (0.010 + 0.004 * v.min(25.0) + 0.012 * w.slip_speed.min(10.0));
+            }
+        }
+        self.car_mud = (self.car_mud - dt * (0.002 + 0.010 * self.fx.rain) * (0.3 + v.min(30.0) / 30.0)).clamp(0.0, 1.0);
         let back = s.rot * Vec3::Z;
         for w in &s.wheels {
-            let v = s.vel.length();
             let rate = (w.slip_speed * 9.0 + (v - 8.0).max(0.0) * 0.8).min(70.0);
             if !w.on_ground || w.surface > 1 || self.stones.len() >= MAX_STONES || self.rnd() > rate * dt {
                 continue;
@@ -1164,10 +1255,10 @@ impl Renderer {
             eye: [cam.eye.x, cam.eye.y, cam.eye.z, time],
             sun_dir: [sun.x, sun.y, sun.z, 0.0],
             sun_color: (sky.sun_color * (1.0 - 0.82 * fx.rain)).extend(0.0).to_array(),
-            car_color: [self.car_color[0], self.car_color[1], self.car_color[2], 1.0],
+            car_color: [self.car_color[0], self.car_color[1], self.car_color[2], self.car_mud],
             shadow_a: [centre.x, centre.z, f2.x, f2.y],
             shadow_b: [0.0, 0.0, ground_y, 0.8 * height_fade],
-            shadow_c: [hw0, hl0, self.tire_r, 0.0],
+            shadow_c: [hw0, hl0, self.tire_r, self.snow],
             screen: [w, h, if self.srgb { 1.0 } else { 0.0 }, ((1.0 - self.scale) * 1.6).clamp(0.0, 0.8)],
             amb_up: (overcast(sky.amb_up) + Vec3::new(1.0, 1.1, 1.5) * fx.flash).extend(0.0).to_array(),
             amb_down: overcast(sky.amb_down).extend(0.0).to_array(),

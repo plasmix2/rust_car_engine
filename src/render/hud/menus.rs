@@ -1,0 +1,929 @@
+//! Front-end screens: title, the tabbed main menu (home, stages, garage, settings), the pause
+//! menu, the update card and the controls sheet.
+//!
+//! Everything is rebuilt from shapes every frame. Hover and selection fade in and out through
+//! eased values kept per item, and every clickable thing registers a hit box so the mouse can
+//! drive the menus (the game looks the cursor up in `Hud::hits`).
+use super::*;
+use std::f32::consts::{PI, TAU};
+
+/// Something on screen the mouse can point at.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum Hit {
+    /// anywhere on the title screen
+    Start,
+    Tab(u8),
+    Tile(u8),
+    Row(u8),
+    /// the arrow on a menu row: (row, right?)
+    Arrow(u8, bool),
+    Card(u8),
+    Car(u8),
+    Paint(u8),
+    Back,
+    Confirm,
+    Update,
+}
+
+pub const TABS: [&str; 4] = ["HOME", "STAGES", "GARAGE", "SETTINGS"];
+
+/// A stage on the stages tab.
+pub struct StageCard {
+    pub name: String,
+    pub blurb: String,
+    /// e.g. "2.6 KM"
+    pub length: String,
+    pub tod: usize,
+    pub rain: bool,
+    /// share of the lap that is tarmac
+    pub tarmac: f32,
+    /// share of the lap with mud holes
+    pub mud: f32,
+    pub snow: bool,
+    /// best lap, if any
+    pub best: Option<String>,
+    /// road from above, fitted into 0..1, with how much tarmac and mud each point has
+    pub outline: Vec<([f32; 2], f32, f32)>,
+}
+
+/// A car in the garage.
+pub struct CarCard {
+    pub name: String,
+    pub sub: String,
+    /// (label, 0..1, value text)
+    pub stats: Vec<(String, f32, String)>,
+}
+
+/// Paint swatch: colour shown and its name.
+pub struct Paint {
+    pub color: Col,
+    pub name: String,
+}
+
+pub(super) struct Ui<'a> {
+    pub b: &'a mut HudBuilder,
+    pub hits: &'a mut Vec<([f32; 4], Hit)>,
+    pub anim: &'a mut HashMap<Hit, f32>,
+    /// sliding underline under the tabs: (x, width)
+    pub tab_slide: &'a mut [f32; 2],
+    pub hover: Option<Hit>,
+    pub t: f32,
+    pub dt: f32,
+    pub u: f32,
+    pub w: f32,
+    pub h: f32,
+}
+
+const DARK: Col = [0.04, 0.04, 0.06, 1.0];
+const ORANGE: Col = [1.0, 0.50, 0.05, 1.0];
+const WHITE: Col = [1.0, 1.0, 1.0, 1.0];
+
+impl Ui<'_> {
+    fn hit(&mut self, x: f32, y: f32, w: f32, h: f32, id: Hit) {
+        self.hits.push(([x, y, w, h], id));
+    }
+    fn hovered(&self, id: Hit) -> bool {
+        self.hover == Some(id)
+    }
+    /// Eased 0..1 that follows `on` (rate per second).
+    fn ease(&mut self, id: Hit, on: bool, rate: f32) -> f32 {
+        let k = 1.0 - (-self.dt * rate).exp();
+        let v = self.anim.entry(id).or_insert(0.0);
+        *v += (on as u8 as f32 - *v) * k;
+        *v
+    }
+
+    /// Darkens the scene behind a menu: heavier on the left and at the bottom, with a slow sweep of light.
+    fn backdrop(&mut self, s: f32) {
+        let (w, h, t) = (self.w, self.h, self.t);
+        let b = &mut *self.b;
+        b.quad([[0.0, 0.0], [w, 0.0], [w, h], [0.0, h]], [[0.01, 0.012, 0.03, 0.82 * s], [0.01, 0.012, 0.03, 0.22 * s], [0.0, 0.0, 0.02, 0.55 * s], [0.0, 0.0, 0.02, 0.94 * s]]);
+        // warm glow rising from the bottom left
+        b.quad([[0.0, h * 0.55], [w * 0.6, h], [0.0, h], [0.0, h]], [[0.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0], [0.55, 0.22, 0.02, 0.22 * s], [0.55, 0.22, 0.02, 0.22 * s]]);
+        // a broad band of light drifting across
+        let x = ((t * 0.045).fract() * 1.8 - 0.4) * w;
+        let bw = w * 0.16;
+        let sk = h * 0.45;
+        let c0 = [1.0, 1.0, 1.0, 0.0];
+        let c1 = [1.0, 1.0, 1.0, 0.014 * s];
+        b.quad([[x, 0.0], [x + bw * 0.5, 0.0], [x + bw * 0.5 - sk, h], [x - sk, h]], [c0, c1, c1, c0]);
+        b.quad([[x + bw * 0.5, 0.0], [x + bw, 0.0], [x + bw - sk, h], [x + bw * 0.5 - sk, h]], [c1, c0, c0, c1]);
+    }
+
+    /// Logo block on the left, tabs on the right with a sliding underline.
+    fn header(&mut self, title: &str, sub: &str, tab: Option<usize>) {
+        let u = self.u;
+        let lx = 90.0 * u;
+        para(self.b, lx, 64.0 * u, 8.0 * u, 92.0 * u, 0.0, ACC, ORANGE);
+        it(self.b, lx + 30.0 * u, 92.0 * u, 56.0 * u, title, TEXT, Align::Left, false, u);
+        st(self.b, lx + 32.0 * u, 138.0 * u, 22.0 * u, sub, ACC, Align::Left, false, 0.08, u);
+        let Some(active) = tab else { return };
+        let px = 24.0 * u;
+        let gap = 46.0 * u;
+        let widths: Vec<f32> = TABS.iter().map(|t| self.b.text_width_b(t, px, false, 0.08)).collect();
+        let total: f32 = widths.iter().sum::<f32>() + gap * (TABS.len() - 1) as f32;
+        let mut x = self.w - 90.0 * u - 40.0 * u - total;
+        let y = 92.0 * u;
+        // Q / E chips either side, like shoulder buttons
+        key_chip(self.b, x - 54.0 * u, y, "Q", 18.0 * u, u, 0.55);
+        key_chip(self.b, self.w - 90.0 * u - 22.0 * u, y, "E", 18.0 * u, u, 0.55);
+        let mut target = *self.tab_slide;
+        for (i, t) in TABS.iter().enumerate() {
+            let tw = widths[i];
+            let id = Hit::Tab(i as u8);
+            let hv = self.ease(id, self.hovered(id), 14.0);
+            if hv > 0.01 {
+                self.b.rrect_g(x - 14.0 * u, y - 22.0 * u, tw + 28.0 * u, 44.0 * u, 6.0 * u, [1.0, 1.0, 1.0, 0.10 * hv], [1.0, 1.0, 1.0, 0.03 * hv]);
+            }
+            let c = if i == active { TEXT } else { mix([1.0, 1.0, 1.0, 0.45], TEXT, hv) };
+            self.b.slant = 0.21;
+            self.b.text(x, y, px, t, c, Align::Left, false, 0.08);
+            self.b.slant = 0.0;
+            self.hit(x - 14.0 * u, y - 24.0 * u, tw + 28.0 * u, 48.0 * u, id);
+            if i == active {
+                target = [x, tw];
+            }
+            x += tw + gap;
+        }
+        // underline slides to the active tab
+        let k = 1.0 - (-self.dt * 14.0).exp();
+        let s = &mut *self.tab_slide;
+        if s[1] == 0.0 {
+            *s = target;
+        }
+        s[0] += (target[0] - s[0]) * k;
+        s[1] += (target[1] - s[1]) * k;
+        let (sx, sw) = (s[0], s[1]);
+        self.b.quad([[sx, 112.0 * u], [sx + sw, 112.0 * u], [sx + sw, 116.0 * u], [sx, 116.0 * u]], [ACC, ORANGE, ORANGE, ACC]);
+        self.b.quad([[sx, 116.0 * u], [sx + sw, 116.0 * u], [sx + sw, 128.0 * u], [sx, 128.0 * u]], [alpha(ACC, 0.25), alpha(ORANGE, 0.25), alpha(ORANGE, 0.0), alpha(ACC, 0.0)]);
+    }
+
+    /// Key hints along the bottom; ones with a hit can be clicked.
+    fn hints(&mut self, y: f32, list: &[(&str, &str, Option<Hit>)]) {
+        let u = self.u;
+        let (w, h) = (self.w, self.h);
+        self.b.quad([[0.0, y - 46.0 * u], [w, y - 46.0 * u], [w, h], [0.0, h]], [[0.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.02, 0.55], [0.0, 0.0, 0.02, 0.55]]);
+        let mut hx = 90.0 * u;
+        for &(k, d, id) in list {
+            let kw = self.b.text_width_b(k, 20.0 * u, false, 0.08) + 24.0 * u;
+            let dw = self.b.text_width_b(d, 21.0 * u, false, 0.0);
+            let hv = id.map_or(0.0, |id| {
+                let on = self.hovered(id);
+                self.ease(id, on, 16.0)
+            });
+            if let Some(id) = id {
+                self.hit(hx - 8.0 * u, y - 24.0 * u, kw + dw + 28.0 * u, 48.0 * u, id);
+            }
+            if hv > 0.01 {
+                self.b.rrect(hx - 8.0 * u, y - 24.0 * u, kw + dw + 28.0 * u, 48.0 * u, 8.0 * u, [1.0, 1.0, 1.0, 0.10 * hv]);
+            }
+            self.b.rrect_g(hx, y - 17.0 * u, kw, 34.0 * u, 6.0 * u, mix([1.0, 1.0, 1.0, 0.95], ACC, hv), mix([0.80, 0.82, 0.86, 0.95], ORANGE, hv));
+            self.b.text(hx + kw * 0.5, y, 20.0 * u, k, DARK, Align::Center, false, 0.08);
+            self.b.text(hx + kw + 12.0 * u, y, 21.0 * u, d, TEXT, Align::Left, false, 0.0);
+            hx += kw + 12.0 * u + dw + 36.0 * u;
+        }
+    }
+
+    /// Lifts and outlines a card by `on` (0..1), returns its grown rectangle.
+    fn card_frame(&mut self, x: f32, y: f32, cw: f32, ch: f32, on: f32) -> (f32, f32, f32, f32) {
+        let u = self.u;
+        let g = 7.0 * u * on;
+        let (x, y, cw, ch) = (x - g, y - g, cw + 2.0 * g, ch + 2.0 * g);
+        // soft shadow
+        self.b.rrect(x + 6.0 * u, y + 10.0 * u, cw, ch, 6.0 * u, [0.0, 0.0, 0.0, 0.25 + 0.2 * on]);
+        if on > 0.01 {
+            // glowing gradient border, its colours slowly swapping round
+            let p = 0.5 + 0.5 * (self.t * 2.4).sin();
+            let (c0, c1) = (mix(ACC, ORANGE, p), mix(ORANGE, ACC, p));
+            let o = 5.0 * u;
+            self.b.quad([[x - o, y - o], [x + cw + o, y - o], [x + cw + o, y + ch + o], [x - o, y + ch + o]], [alpha(c0, on), alpha(c1, on), alpha(c0, on), alpha(c1, on)]);
+        }
+        (x, y, cw, ch)
+    }
+
+    /// A light streak passing over a card while it is highlighted.
+    fn sheen(&mut self, x: f32, y: f32, cw: f32, ch: f32, on: f32) {
+        if on < 0.05 {
+            return;
+        }
+        let pos = x + ((self.t * 0.55).fract() * 1.9 - 0.45) * cw;
+        let bw = cw * 0.22;
+        let sk = ch * 0.35;
+        let cl = |v: f32| v.clamp(x, x + cw);
+        let c0 = [1.0, 1.0, 1.0, 0.0];
+        let c1 = [1.0, 1.0, 1.0, 0.10 * on];
+        let (a, m, e) = (pos, pos + bw * 0.5, pos + bw);
+        self.b.quad([[cl(a), y], [cl(m), y], [cl(m - sk), y + ch], [cl(a - sk), y + ch]], [c0, c1, c1, c0]);
+        self.b.quad([[cl(m), y], [cl(e), y], [cl(e - sk), y + ch], [cl(m - sk), y + ch]], [c1, c0, c0, c1]);
+    }
+}
+
+/// A white key cap with dark text, centred vertically on `y`. `a` dims it.
+fn key_chip(b: &mut HudBuilder, x: f32, y: f32, k: &str, px: f32, u: f32, a: f32) -> f32 {
+    let kw = b.text_width_b(k, px, false, 0.08) + 22.0 * u;
+    b.rrect_g(x, y - 16.0 * u, kw, 32.0 * u, 6.0 * u, [1.0, 1.0, 1.0, 0.95 * a], [0.80, 0.82, 0.86, 0.95 * a]);
+    b.text(x + kw * 0.5, y, px, k, alpha(DARK, a.max(0.6)), Align::Center, false, 0.08);
+    kw
+}
+
+// =====================================================================================
+// Title
+// =====================================================================================
+
+pub(super) fn title(ui: &mut Ui) {
+    let (w, h, u, t) = (ui.w, ui.h, ui.u, ui.t);
+    ui.hit(0.0, 0.0, w, h, Hit::Start);
+    let b = &mut *ui.b;
+    b.quad([[0.0, h * 0.40], [w, h * 0.40], [w, h], [0.0, h]], [[0.0, 0.0, 0.02, 0.0], [0.0, 0.0, 0.02, 0.0], [0.02, 0.01, 0.03, 0.90], [0.02, 0.01, 0.03, 0.90]]);
+    b.quad([[0.0, 0.0], [w * 0.55, 0.0], [w * 0.35, h], [0.0, h]], [[0.0, 0.0, 0.02, 0.55], [0.0, 0.0, 0.02, 0.0], [0.0, 0.0, 0.02, 0.0], [0.0, 0.0, 0.02, 0.6]]);
+    // speed streaks racing past low down
+    for k in 0..14 {
+        let seed = k as f32 * 7.31;
+        let sp = 0.6 + (seed.sin() * 0.5 + 0.5) * 1.4;
+        let len = (180.0 + 260.0 * (seed * 1.7).cos().abs()) * u;
+        let yy = h * (0.70 + 0.27 * ((seed * 3.1).sin() * 0.5 + 0.5));
+        let x = w + len - ((t * sp * 0.35 + seed).fract() * (w + 2.0 * len));
+        let c = if k % 4 == 0 { alpha(ACC, 0.45) } else { [1.0, 1.0, 1.0, 0.16] };
+        b.quad([[x, yy - 1.5 * u], [x + len, yy - 0.5 * u], [x + len, yy + 0.5 * u], [x, yy + 1.5 * u]], [c, alpha(c, 0.0), alpha(c, 0.0), c]);
+    }
+    let lx = 110.0 * u;
+    let ly = h * 0.62;
+    // logo slides in on first show
+    let intro = ui.anim.entry(Hit::Start).or_insert(0.0);
+    *intro = (*intro + ui.dt * 1.6).min(1.0);
+    let e = 1.0 - (1.0 - *intro).powi(3);
+    let off = (1.0 - e) * -80.0 * u;
+    para(b, lx + off, ly - 120.0 * u, 12.0 * u, 200.0 * u, 0.0, ACC, ORANGE);
+    it(b, lx + 44.0 * u + off, ly - 40.0 * u, 150.0 * u, "APEX", alpha(TEXT, e), Align::Left, false, u);
+    it(b, lx + 44.0 * u + off * 1.4, ly + 70.0 * u, 96.0 * u, "RALLY", alpha(ACC, e), Align::Left, false, u);
+    // shine sliding over the logo every few seconds
+    let sp = (t * 0.33).fract();
+    if sp < 0.35 {
+        let sx = lx + (sp / 0.35) * 760.0 * u - 120.0 * u;
+        let c0 = [1.0, 1.0, 1.0, 0.0];
+        let c1 = [1.0, 1.0, 1.0, 0.16];
+        b.quad([[sx, ly - 130.0 * u], [sx + 40.0 * u, ly - 130.0 * u], [sx - 40.0 * u, ly + 110.0 * u], [sx - 80.0 * u, ly + 110.0 * u]], [c0, c1, c1, c0]);
+        b.quad([[sx + 40.0 * u, ly - 130.0 * u], [sx + 80.0 * u, ly - 130.0 * u], [sx, ly + 110.0 * u], [sx - 40.0 * u, ly + 110.0 * u]], [c1, c0, c0, c1]);
+    }
+    let pulse = 0.55 + 0.45 * (t * 3.2).sin();
+    let ky = h - 120.0 * u;
+    let kw = b.text_width_b("ENTER", 26.0 * u, false, 0.08) + 34.0 * u;
+    let tw = b.text_width_b("PRESS        TO START", 30.0 * u, false, 0.08);
+    let x0 = w * 0.5 - (tw + kw * 0.2) * 0.5;
+    st(b, x0, ky, 30.0 * u, "PRESS", alpha(TEXT, pulse), Align::Left, false, 0.08, u);
+    let kx = x0 + b.text_width_b("PRESS ", 30.0 * u, false, 0.08) + 6.0 * u;
+    b.rrect_g(kx, ky - 22.0 * u, kw, 44.0 * u, 7.0 * u, alpha(ACC, pulse), alpha(ORANGE, pulse));
+    b.text(kx + kw * 0.5, ky, 26.0 * u, "ENTER", [0.05, 0.05, 0.07, pulse.max(0.7)], Align::Center, false, 0.08);
+    st(b, kx + kw + 14.0 * u, ky, 30.0 * u, "TO START", alpha(TEXT, pulse), Align::Left, false, 0.08, u);
+    st(b, w * 0.5, ky + 46.0 * u, 18.0 * u, "or click anywhere", alpha(DIM, 0.8), Align::Center, false, 0.0, u);
+}
+
+// =====================================================================================
+// Home: big card plus a grid of small ones
+// =====================================================================================
+
+pub(super) fn home(ui: &mut Ui, tiles: &[Tile], sel: usize, sub: &str) {
+    let (w, h, u) = (ui.w, ui.h, ui.u);
+    ui.backdrop(1.0);
+    ui.header("APEX RALLY", sub, Some(0));
+    let top = h * 0.25;
+    let ch = h * 0.56;
+    let gap = 18.0 * u;
+    let x0 = 90.0 * u;
+    let big_w = (w - 2.0 * x0) * 0.36;
+    let cols = 3usize;
+    let small_w = ((w - 2.0 * x0) - big_w - cols as f32 * gap) / cols as f32;
+    let small_h = (ch - gap) * 0.5;
+    let mut rects = vec![(x0, top, big_w, ch)];
+    for k in 0..tiles.len().saturating_sub(1) {
+        let (col, row) = ((k % cols) as f32, (k / cols) as f32);
+        rects.push((x0 + big_w + gap + col * (small_w + gap), top + row * (small_h + gap), small_w, small_h));
+    }
+    // draw the highlighted card last so its glow sits on top
+    let mut order: Vec<usize> = (0..tiles.len().min(rects.len())).collect();
+    order.sort_by_key(|&i| (i == sel) as u8);
+    for i in order {
+        let tile = &tiles[i];
+        let id = Hit::Tile(i as u8);
+        let (rx, ry, rw, rh) = rects[i];
+        ui.hit(rx, ry, rw, rh, id);
+        let on = ui.ease(id, i == sel, 12.0);
+        let (x, y, cw, chh) = ui.card_frame(rx, ry, rw, rh, on);
+        tile_art(ui.b, x, y, cw, chh, tile.color, tile.icon, ui.t, u, on);
+        ui.sheen(x, y, cw, chh, on);
+        // caption band
+        let band = 92.0 * u;
+        ui.b.quad([[x, y + chh - band * 1.6], [x + cw, y + chh - band * 1.6], [x + cw, y + chh], [x, y + chh]], [[0.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.85], [0.0, 0.0, 0.0, 0.85]]);
+        it(ui.b, x + 24.0 * u, y + chh - 56.0 * u, if i == 0 { 46.0 } else { 30.0 } * u, &tile.title, TEXT, Align::Left, false, u);
+        st(ui.b, x + 26.0 * u, y + chh - 22.0 * u, 17.0 * u, &tile.sub, mix(DIM, ACC, on), Align::Left, false, 0.0, u);
+        // a little arrow slides in on the highlighted card
+        if on > 0.02 {
+            let ax = x + cw - 40.0 * u - (1.0 - on) * 20.0 * u;
+            let ay = y + chh - 42.0 * u;
+            let c = alpha(ACC, on);
+            ui.b.tri([[ax, ay - 12.0 * u], [ax + 16.0 * u, ay], [ax, ay + 12.0 * u]], [c, c, c]);
+        }
+    }
+    ui.hints(h - 60.0 * u, &[("A D", "Choose", None), ("Q E", "Tabs", None), ("Enter", "Select", Some(Hit::Confirm)), ("Esc", "Back", Some(Hit::Back))]);
+}
+
+/// Placeholder picture for a menu card: a shifting gradient, speed stripes, hills and an animated icon.
+/// `on` (0..1) is how highlighted the card is; icons move faster and further when it is.
+fn tile_art(b: &mut HudBuilder, x: f32, y: f32, w: f32, h: f32, c: Col, icon: u8, time: f32, u: f32, on: f32) {
+    let dark = [c[0] * 0.22, c[1] * 0.22, c[2] * 0.30, 1.0];
+    let light = mix(c, WHITE, 0.30 + 0.10 * on);
+    let mid = mix(c, dark, 0.35);
+    // four-corner gradient whose bright corner drifts
+    let p = 0.5 + 0.5 * (time * 0.7).sin();
+    b.quad([[x, y], [x + w, y], [x + w, y + h], [x, y + h]], [mix(light, c, p), mix(c, light, p), dark, mid]);
+    // diagonal stripes drifting, faster when highlighted
+    let n = 7;
+    let sw = w / n as f32;
+    let drift = (time * (12.0 + 50.0 * on) * u) % (sw * 2.0);
+    for k in -1..n + 1 {
+        let sx = x + k as f32 * sw * 2.0 + drift;
+        let (a, bb) = (sx.clamp(x, x + w), (sx + sw * 0.6).clamp(x, x + w));
+        let (c0, c1) = ((sx - h * 0.35).clamp(x, x + w), (sx + sw * 0.6 - h * 0.35).clamp(x, x + w));
+        if bb > a || c1 > c0 {
+            b.quad([[a, y], [bb, y], [c1, y + h], [c0, y + h]], [[1.0, 1.0, 1.0, 0.07], [1.0, 1.0, 1.0, 0.07], [1.0, 1.0, 1.0, 0.0], [1.0, 1.0, 1.0, 0.0]]);
+        }
+    }
+    // horizon hills
+    let hy = y + h * 0.64;
+    let steps = 24;
+    let mut px = x;
+    for i in 0..steps {
+        let nx = x + w * (i + 1) as f32 / steps as f32;
+        let f = |v: f32| hy - (((v - x) / w * 9.0 + c[0] * 7.0).sin() * 0.5 + 0.5) * h * 0.12;
+        b.quad([[px, f(px)], [nx, f(nx)], [nx, y + h], [px, y + h]], [[0.0, 0.0, 0.0, 0.32], [0.0, 0.0, 0.0, 0.32], [0.0, 0.0, 0.0, 0.5], [0.0, 0.0, 0.0, 0.5]]);
+        px = nx;
+    }
+    let (cx, cy) = (x + w * 0.5, y + h * 0.40);
+    let r = (h.min(w) * 0.20).max(18.0 * u) * (1.0 + 0.08 * on);
+    icon_draw(b, icon, cx, cy, r, time, on);
+}
+
+/// The animated icons. 0 stopwatch, 1 free roam, 2 settings, 3 controls, 4 quit, 5 garage, 6 stages.
+fn icon_draw(b: &mut HudBuilder, icon: u8, cx: f32, cy: f32, r: f32, t: f32, on: f32) {
+    let ic = [1.0, 1.0, 1.0, 0.94];
+    let ic2 = [1.0, 1.0, 1.0, 0.6];
+    let speed = 1.0 + 2.5 * on;
+    // a soft glow behind the icon when highlighted
+    if on > 0.01 {
+        b.disc_g(cx, cy, r * 1.9, [1.0, 1.0, 1.0, 0.16 * on], [1.0, 1.0, 1.0, 0.0]);
+    }
+    match icon {
+        // stopwatch: hand sweeps, a progress arc fills, the button clicks down each lap
+        0 => {
+            let lap = (t * 0.25 * speed).fract();
+            b.ring(cx, cy, r * 0.82, r, ic);
+            let press = if lap < 0.08 { r * 0.08 } else { 0.0 };
+            b.rect(cx - r * 0.14, cy - r * 1.32 + press, r * 0.28, r * 0.26, ic);
+            b.stroke([cx - r * 0.06, cy - r * 1.06], [cx + r * 0.06, cy - r * 1.06], r * 0.2, r * 0.2, ic);
+            b.arc(cx, cy, r * 0.55, r * 0.72, PI * 0.5, PI * 0.5 - TAU * lap, alpha(ACC, 0.85));
+            let a = lap * TAU;
+            b.stroke([cx, cy], [cx + a.sin() * r * 0.72, cy - a.cos() * r * 0.72], r * 0.12, r * 0.05, ACC);
+            b.disc(cx, cy, r * 0.11, ic);
+        }
+        // free roam: hills, a sun that bobs, clouds drifting, a road winding off
+        1 => {
+            let sy = cy - r * 0.55 + (t * 1.2 * speed).sin() * r * 0.08;
+            b.disc_g(cx + r * 0.7, sy, r * 0.32, [1.0, 0.92, 0.55, 1.0], [1.0, 0.75, 0.2, 0.9]);
+            b.tri([[cx - r * 1.3, cy + r * 0.7], [cx - r * 0.3, cy - r * 0.8], [cx + r * 0.6, cy + r * 0.7]], [ic; 3]);
+            b.tri([[cx - r * 0.1, cy + r * 0.7], [cx + r * 0.7, cy - r * 0.3], [cx + r * 1.4, cy + r * 0.7]], [ic2; 3]);
+            b.tri([[cx - r * 0.55, cy - r * 0.45], [cx - r * 0.3, cy - r * 0.8], [cx - r * 0.05, cy - r * 0.45]], [ACC; 3]);
+            for k in 0..2 {
+                let cxk = cx - r * 1.4 + ((t * 0.12 * speed + k as f32 * 0.5).fract()) * r * 2.8;
+                let cyk = cy - r * (1.0 - k as f32 * 0.25);
+                b.disc(cxk, cyk, r * 0.16, [1.0, 1.0, 1.0, 0.75]);
+                b.disc(cxk + r * 0.18, cyk + r * 0.03, r * 0.13, [1.0, 1.0, 1.0, 0.75]);
+                b.disc(cxk - r * 0.17, cyk + r * 0.05, r * 0.11, [1.0, 1.0, 1.0, 0.75]);
+            }
+        }
+        // settings: two cogs turning against each other
+        2 => {
+            let a = t * 0.5 * speed;
+            cog(b, cx - r * 0.25, cy + r * 0.05, r * 0.85, 8, a, ic);
+            cog(b, cx + r * 0.85, cy - r * 0.6, r * 0.45, 6, -a * 1.75 + 0.3, alpha(ACC, 0.95));
+        }
+        // controls: keys pressing down one after another
+        3 => {
+            let k_on = ((t * 3.0 * speed) as i32).rem_euclid(6);
+            let mut k = 0;
+            for row in 0..3 {
+                for col in 0..4 - (row == 2) as i32 * 2 {
+                    let kw = if row == 2 { r * 1.4 } else { r * 0.52 };
+                    let x0 = cx - r * 1.2 + col as f32 * (kw + r * 0.12) + row as f32 * r * 0.2;
+                    let down = k == k_on;
+                    let y0 = cy - r * 0.8 + row as f32 * r * 0.62 + if down { r * 0.06 } else { 0.0 };
+                    b.rrect(x0, y0 + r * 0.06, kw, r * 0.5, r * 0.08, [0.0, 0.0, 0.0, 0.3]);
+                    b.rrect(x0, y0, kw, r * 0.5 - if down { r * 0.04 } else { 0.0 }, r * 0.08, if down { ACC } else { ic });
+                    k += 1;
+                }
+            }
+        }
+        // quit: a door with an arrow sliding out of it
+        4 => {
+            b.rrect_ring(cx - r * 0.9, cy - r * 0.9, r * 1.0, r * 1.8, r * 0.06, r * 0.14, ic);
+            b.quad([[cx - r * 0.76, cy - r * 0.76], [cx - r * 0.2, cy - r * 0.6], [cx - r * 0.2, cy + r * 0.95], [cx - r * 0.76, cy + r * 0.76]], [ic2; 4]);
+            let s = ((t * 1.4 * speed).sin() * 0.5 + 0.5) * r * 0.5;
+            let ax = cx + r * 0.05 + s;
+            b.stroke([ax - r * 0.6, cy], [ax + r * 0.35, cy], r * 0.2, r * 0.2, ACC);
+            b.tri([[ax + r * 0.25, cy - r * 0.38], [ax + r * 0.75, cy], [ax + r * 0.25, cy + r * 0.38]], [ACC; 3]);
+        }
+        // garage: a car bouncing on its springs, wheels spinning, speed lines behind
+        5 => {
+            let bounce = (t * 5.0 * speed).sin() * r * 0.03 * (0.4 + on);
+            let by = cy + r * 0.05 + bounce;
+            for k in 0..3 {
+                let ly = by - r * 0.3 + k as f32 * r * 0.22;
+                let off = ((t * 1.5 * speed + k as f32 * 0.37).fract()) * r * 0.8;
+                b.stroke([cx - r * 1.9 + off, ly], [cx - r * 1.35 + off, ly], r * 0.05, r * 0.05, [1.0, 1.0, 1.0, 0.5 * (0.3 + on)]);
+            }
+            b.rrect(cx - r * 1.25, by - r * 0.3, r * 2.5, r * 0.5, r * 0.18, ic);
+            b.quad([[cx - r * 0.65, by - r * 0.3], [cx - r * 0.3, by - r * 0.72], [cx + r * 0.45, by - r * 0.72], [cx + r * 0.85, by - r * 0.3]], [ic; 4]);
+            b.quad([[cx - r * 0.5, by - r * 0.34], [cx - r * 0.24, by - r * 0.64], [cx + r * 0.05, by - r * 0.64], [cx + r * 0.05, by - r * 0.34]], [[0.2, 0.3, 0.45, 0.9]; 4]);
+            b.quad([[cx + r * 0.14, by - r * 0.34], [cx + r * 0.14, by - r * 0.64], [cx + r * 0.42, by - r * 0.64], [cx + r * 0.7, by - r * 0.34]], [[0.2, 0.3, 0.45, 0.9]; 4]);
+            b.rect(cx + r * 1.05, by - r * 0.2, r * 0.18, r * 0.1, ACC);
+            for wx in [cx - r * 0.72, cx + r * 0.72] {
+                let wy = by + r * 0.22 - bounce;
+                b.disc(wx, wy, r * 0.3, [0.1, 0.1, 0.12, 1.0]);
+                b.disc(wx, wy, r * 0.17, [0.8, 0.82, 0.86, 1.0]);
+                let a = -t * 9.0 * speed;
+                for s in 0..3 {
+                    let aa = a + s as f32 * TAU / 3.0;
+                    b.stroke([wx, wy], pt(wx, wy, r * 0.16, aa), r * 0.05, r * 0.03, [0.3, 0.3, 0.33, 1.0]);
+                }
+            }
+        }
+        // stages: a chequered flag waving on its pole
+        6 => {
+            let (cols, rows) = (6, 4);
+            let fw = r * 1.9;
+            let fh = r * 1.2;
+            let x0 = cx - r * 0.85;
+            let y0 = cy - r * 0.95;
+            let wave = |i: f32| (t * 4.0 * speed - i * 1.1).sin() * r * 0.12 * (i / cols as f32);
+            b.stroke([x0, y0 - r * 0.15], [x0, cy + r * 1.1], r * 0.1, r * 0.1, ic);
+            for i in 0..cols {
+                for j in 0..rows {
+                    let (fi, fj) = (i as f32, j as f32);
+                    let xa = x0 + fi * fw / cols as f32;
+                    let xb = x0 + (fi + 1.0) * fw / cols as f32;
+                    let ya = y0 + fj * fh / rows as f32;
+                    let yb = y0 + (fj + 1.0) * fh / rows as f32;
+                    let (wa, wb) = (wave(fi), wave(fi + 1.0));
+                    let shade = 0.85 + 0.15 * (t * 4.0 * speed - fi * 1.1).cos();
+                    let c = if (i + j) % 2 == 0 { [shade, shade, shade, 0.96] } else { [0.08, 0.08, 0.1, 0.96] };
+                    b.quad([[xa, ya + wa], [xb, ya + wb], [xb, yb + wb], [xa, yb + wa]], [c; 4]);
+                }
+            }
+        }
+        _ => {
+            b.stroke([cx - r * 0.6, cy - r * 0.6], [cx + r * 0.6, cy + r * 0.6], r * 0.25, r * 0.25, ic);
+            b.stroke([cx + r * 0.6, cy - r * 0.6], [cx - r * 0.6, cy + r * 0.6], r * 0.25, r * 0.25, ic);
+        }
+    }
+}
+
+fn cog(b: &mut HudBuilder, cx: f32, cy: f32, r: f32, teeth: usize, a: f32, c: Col) {
+    for k in 0..teeth {
+        let ang = k as f32 / teeth as f32 * TAU + a;
+        b.stroke(pt(cx, cy, r * 0.6, ang), pt(cx, cy, r * 1.05, ang), r * 0.34, r * 0.26, c);
+    }
+    b.ring(cx, cy, r * 0.30, r * 0.78, c);
+}
+
+// =====================================================================================
+// Stages
+// =====================================================================================
+
+fn sky_cols(tod: usize) -> (Col, Col) {
+    match tod {
+        0 => ([0.40, 0.62, 0.92, 1.0], [0.98, 0.78, 0.58, 1.0]),
+        1 => ([0.22, 0.50, 0.92, 1.0], [0.70, 0.84, 0.98, 1.0]),
+        2 => ([0.30, 0.18, 0.45, 1.0], [1.0, 0.52, 0.22, 1.0]),
+        _ => ([0.02, 0.03, 0.08, 1.0], [0.08, 0.10, 0.22, 1.0]),
+    }
+}
+
+const GRAVEL_COL: [f32; 4] = [0.96, 0.84, 0.62, 1.0];
+const TARMAC_COL: [f32; 4] = [0.55, 0.60, 0.70, 1.0];
+const MUD_COL: [f32; 4] = [0.50, 0.33, 0.18, 1.0];
+const SNOW_COL: [f32; 4] = [0.95, 0.98, 1.0, 1.0];
+
+pub(super) fn stages(ui: &mut Ui, cards: &[StageCard], sel: usize, current: usize) {
+    let (w, h, u, t) = (ui.w, ui.h, ui.u, ui.t);
+    ui.backdrop(1.0);
+    ui.header("STAGES", "Pick where to drive", Some(1));
+    let n = cards.len().max(1);
+    let x0 = 90.0 * u;
+    let gap = 20.0 * u;
+    let cw = (w - 2.0 * x0 - gap * (n - 1) as f32) / n as f32;
+    let ch = (h * 0.42).min(cw * 1.45);
+    let top = 200.0 * u;
+    let mut order: Vec<usize> = (0..cards.len()).collect();
+    order.sort_by_key(|&i| (i == sel) as u8);
+    for i in order {
+        let c = &cards[i];
+        let id = Hit::Card(i as u8);
+        let rx = x0 + i as f32 * (cw + gap);
+        ui.hit(rx, top, cw, ch, id);
+        let on = ui.ease(id, i == sel, 12.0);
+        let (x, y, cwn, chn) = ui.card_frame(rx, top, cw, ch, on);
+        let b = &mut *ui.b;
+        // sky
+        let (s0, s1) = sky_cols(c.tod);
+        b.quad([[x, y], [x + cwn, y], [x + cwn, y + chn], [x, y + chn]], [s0, s0, s1, s1]);
+        // sun or stars
+        match c.tod {
+            3 => {
+                for k in 0..26 {
+                    let sx = x + cwn * ((k as f32 * 0.618).fract());
+                    let sy = y + chn * 0.62 * ((k as f32 * 0.371 + 0.13).fract());
+                    let tw = 0.35 + 0.65 * (0.5 + 0.5 * (t * 2.0 + k as f32 * 1.7).sin());
+                    b.disc(sx, sy, 1.6 * u, [1.0, 1.0, 1.0, 0.8 * tw]);
+                }
+                b.disc_g(x + cwn * 0.78, y + chn * 0.16, 16.0 * u, [0.95, 0.95, 1.0, 0.95], [0.75, 0.8, 1.0, 0.9]);
+            }
+            k => {
+                let sy = y + chn * [0.42, 0.18, 0.50][k];
+                b.disc_g(x + cwn * 0.75, sy, cwn * 0.30, [1.0, 0.95, 0.7, 0.35], [1.0, 0.9, 0.6, 0.0]);
+                b.disc(x + cwn * 0.75, sy, cwn * 0.07, [1.0, 0.96, 0.82, 0.95]);
+            }
+        }
+        // rain
+        if c.rain {
+            b.quad([[x, y], [x + cwn, y], [x + cwn, y + chn], [x, y + chn]], [[0.2, 0.24, 0.3, 0.55]; 4]);
+            for k in 0..40 {
+                let fx = (k as f32 * 0.6180339).fract();
+                let fall = ((t * 1.4 + k as f32 * 0.137).fract()) * 1.2 - 0.1;
+                let rx = x + cwn * fx;
+                let ry = y + chn * fall;
+                if ry > y && ry + 14.0 * u < y + chn && rx - 4.0 * u > x {
+                    b.stroke([rx, ry], [rx - 4.0 * u, ry + 14.0 * u], 1.4 * u, 1.4 * u, [0.8, 0.88, 1.0, 0.45]);
+                }
+            }
+        }
+        // snow on the ground
+        if c.snow {
+            b.quad([[x, y + chn * 0.62], [x + cwn, y + chn * 0.58], [x + cwn, y + chn], [x, y + chn]], [[0.85, 0.9, 0.98, 0.55], [0.85, 0.9, 0.98, 0.55], [0.7, 0.76, 0.86, 0.5], [0.7, 0.76, 0.86, 0.5]]);
+            for k in 0..30 {
+                let fx = (k as f32 * 0.6180339 + 0.31).fract();
+                let fall = ((t * 0.18 + k as f32 * 0.237).fract()) * 1.1 - 0.05;
+                let sx = x + cwn * fx + (t * 1.3 + k as f32).sin() * 6.0 * u;
+                let sy = y + chn * fall;
+                if sy > y && sy < y + chn && sx > x && sx < x + cwn {
+                    b.disc(sx, sy, 2.0 * u, [1.0, 1.0, 1.0, 0.75]);
+                }
+            }
+        }
+        // ground
+        b.quad([[x, y + chn * 0.62], [x + cwn, y + chn * 0.58], [x + cwn, y + chn], [x, y + chn]], [[0.0, 0.0, 0.0, 0.45], [0.0, 0.0, 0.0, 0.45], [0.0, 0.0, 0.0, 0.85], [0.0, 0.0, 0.0, 0.85]]);
+        // the road from above, tarmac in grey, gravel in sand
+        let m = cwn * 0.12;
+        let (bx, by, bw, bh) = (x + m, y + m * 1.2, cwn - 2.0 * m, chn * 0.52);
+        let sc = bw.min(bh);
+        let (ox, oy) = (bx + (bw - sc) * 0.5, by + (bh - sc) * 0.5);
+        let p = |q: [f32; 2]| [ox + q[0] * sc, oy + q[1] * sc];
+        let k = c.outline.len();
+        for j in 0..k {
+            let (a, bb) = (c.outline[j].0, c.outline[(j + 1) % k].0);
+            b.stroke(p(a), p(bb), 9.0 * u, 9.0 * u, [0.0, 0.0, 0.0, 0.45]);
+        }
+        for j in 0..k {
+            let (a, ta, ma) = c.outline[j];
+            let bb = c.outline[(j + 1) % k].0;
+            let base = if c.snow { SNOW_COL } else { GRAVEL_COL };
+            let col = mix(mix(base, TARMAC_COL, ta), MUD_COL, ma);
+            b.stroke(p(a), p(bb), 5.0 * u, 5.0 * u, col);
+        }
+        if k > 0 {
+            // start line, then a dot running the lap
+            let s0 = p(c.outline[0].0);
+            b.rect(s0[0] - 6.0 * u, s0[1] - 6.0 * u, 12.0 * u, 12.0 * u, WHITE);
+            b.rect(s0[0] - 6.0 * u, s0[1] - 6.0 * u, 6.0 * u, 6.0 * u, DARK);
+            b.rect(s0[0], s0[1], 6.0 * u, 6.0 * u, DARK);
+            if on > 0.05 {
+                let f = (t * 0.09).fract() * k as f32;
+                let j = f as usize % k;
+                let q = c.outline[j].0;
+                let r = c.outline[(j + 1) % k].0;
+                let fr = f.fract();
+                let d = p([q[0] + (r[0] - q[0]) * fr, q[1] + (r[1] - q[1]) * fr]);
+                b.disc_g(d[0], d[1], 16.0 * u, alpha(ACC, 0.6 * on), alpha(ACC, 0.0));
+                b.disc(d[0], d[1], 5.5 * u, alpha(ACC, on));
+            }
+        }
+        ui.sheen(x, y, cwn, chn, on * 0.7);
+        let b = &mut *ui.b;
+        // caption
+        b.quad([[x, y + chn - 120.0 * u], [x + cwn, y + chn - 120.0 * u], [x + cwn, y + chn], [x, y + chn]], [[0.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.88], [0.0, 0.0, 0.0, 0.88]]);
+        let tpx = if cwn < 260.0 * u { 22.0 } else { 26.0 } * u;
+        it(b, x + 18.0 * u, y + chn - 50.0 * u, tpx, &c.name, TEXT, Align::Left, false, u);
+        let info = format!("{}  \u{00b7}  {}{}", c.length, crate::stages::TOD_NAMES[c.tod.min(3)].to_uppercase(), if c.rain { "  \u{00b7}  RAIN" } else if c.snow { "  \u{00b7}  SNOW" } else { "" });
+        st(b, x + 20.0 * u, y + chn - 20.0 * u, 15.0 * u, &info, mix(DIM, ACC, on), Align::Left, false, 0.08, u);
+        if i == current {
+            let bw = b.text_width_b("CURRENT", 15.0 * u, false, 0.08) + 20.0 * u;
+            para(b, x + 14.0 * u, y + 14.0 * u, bw, 28.0 * u, 6.0 * u, ACC, ORANGE);
+            b.text(x + 14.0 * u + bw * 0.5 + 3.0 * u, y + 28.0 * u, 15.0 * u, "CURRENT", DARK, Align::Center, false, 0.08);
+        }
+    }
+    // details of the highlighted stage
+    if let Some(c) = cards.get(sel) {
+        let b = &mut *ui.b;
+        let dy = top + ch + 44.0 * u;
+        para(b, x0, dy, 6.0 * u, 120.0 * u, 0.0, ACC, ORANGE);
+        it(b, x0 + 26.0 * u, dy + 24.0 * u, 40.0 * u, &c.name, TEXT, Align::Left, false, u);
+        let mut ly = dy + 66.0 * u;
+        for line in c.blurb.split('\n') {
+            st(b, x0 + 28.0 * u, ly, 21.0 * u, line, [0.84, 0.88, 0.94, 1.0], Align::Left, false, 0.0, u);
+            ly += 30.0 * u;
+        }
+        // facts in columns
+        let facts = [
+            ("LENGTH", c.length.clone()),
+            ("SURFACE", match (c.snow, c.tarmac > 0.001, c.mud > 0.001) {
+                (true, _, _) => "Snow".into(),
+                (_, true, true) => format!("{:.0}% tarmac, mud", c.tarmac * 100.0),
+                (_, true, false) => format!("{:.0}% tarmac", c.tarmac * 100.0),
+                (_, false, true) => "Gravel, mud".into(),
+                _ => "All gravel".into(),
+            }),
+            ("WEATHER", if c.rain { "Rain".into() } else if c.snow { "Freezing".into() } else { "Dry".into() }),
+            ("BEST LAP", c.best.clone().unwrap_or_else(|| "None yet".into())),
+        ];
+        let mut fx = w * 0.46;
+        for (k, v) in facts {
+            st(b, fx, dy + 20.0 * u, 16.0 * u, k, DIM, Align::Left, false, 0.08, u);
+            it(b, fx, dy + 54.0 * u, 28.0 * u, &v, TEXT, Align::Left, false, u);
+            fx += w * 0.13;
+        }
+        // legend
+        let lx = x0 + 28.0 * u;
+        let ly = ly + 14.0 * u;
+        let mut keys: Vec<([f32; 4], &str)> = vec![if c.snow { (SNOW_COL, "Snow") } else { (GRAVEL_COL, "Gravel") }];
+        if c.tarmac > 0.001 {
+            keys.push((TARMAC_COL, "Tarmac"));
+        }
+        if c.mud > 0.001 {
+            keys.push((MUD_COL, "Mud"));
+        }
+        for (k, (col, name)) in keys.into_iter().enumerate() {
+            let kx = lx + k as f32 * 120.0 * u;
+            b.rect(kx, ly - 3.0 * u, 26.0 * u, 6.0 * u, col);
+            st(b, kx + 34.0 * u, ly, 16.0 * u, name, DIM, Align::Left, false, 0.0, u);
+        }
+    }
+    ui.hints(h - 60.0 * u, &[("A D", "Choose", None), ("Q E", "Tabs", None), ("Enter", "Drive here", Some(Hit::Confirm)), ("Esc", "Back", Some(Hit::Back))]);
+}
+
+// =====================================================================================
+// Garage
+// =====================================================================================
+
+pub(super) fn garage(ui: &mut Ui, cars: &[CarCard], sel: usize, paints: &[Paint], paint: usize, row: u8) {
+    let (h, u, t) = (ui.h, ui.u, ui.t);
+    // keep the right of the screen clear for the car itself
+    let w = ui.w;
+    ui.b.quad([[0.0, 0.0], [w * 0.40, 0.0], [w * 0.40, h], [0.0, h]], [[0.0, 0.0, 0.03, 0.90], [0.0, 0.0, 0.03, 0.80], [0.0, 0.0, 0.03, 0.85], [0.0, 0.0, 0.03, 0.94]]);
+    ui.b.quad([[w * 0.40, 0.0], [w * 0.62, 0.0], [w * 0.62, h], [w * 0.40, h]], [[0.0, 0.0, 0.03, 0.80], [0.0, 0.0, 0.03, 0.0], [0.0, 0.0, 0.03, 0.0], [0.0, 0.0, 0.03, 0.85]]);
+    ui.header("GARAGE", "Choose your car and paint", Some(2));
+    let x0 = 90.0 * u;
+    let pw = 600.0 * u;
+    let mut y = 200.0 * u;
+    section(ui.b, x0, y, "CAR", row == 0, u);
+    y += 30.0 * u;
+    let rh = 84.0 * u;
+    for (i, c) in cars.iter().enumerate() {
+        let id = Hit::Car(i as u8);
+        ui.hit(x0, y, pw, rh - 10.0 * u, id);
+        let hv = ui.ease(id, ui.hovered(id), 14.0);
+        let on = ui.ease(Hit::Car(100 + i as u8), i == sel, 12.0);
+        let b = &mut *ui.b;
+        b.rrect_g(x0, y, pw, rh - 10.0 * u, 6.0 * u, [1.0, 1.0, 1.0, 0.07 + 0.06 * hv], [1.0, 1.0, 1.0, 0.03 + 0.04 * hv]);
+        if on > 0.01 {
+            let ww = pw * (0.3 + 0.7 * on);
+            b.quad([[x0, y], [x0 + ww, y], [x0 + ww, y + rh - 10.0 * u], [x0, y + rh - 10.0 * u]], [alpha(ACC, on), alpha(ORANGE, on), alpha(ORANGE, on), alpha(ACC, on)]);
+        }
+        let tc = mix(TEXT, DARK, on);
+        b.slant = 0.21;
+        b.text(x0 + 24.0 * u, y + 26.0 * u, 28.0 * u, &c.name, tc, Align::Left, false, 0.08);
+        b.slant = 0.0;
+        b.text(x0 + 26.0 * u, y + 54.0 * u, 17.0 * u, &c.sub, mix(DIM, [0.15, 0.12, 0.05, 1.0], on), Align::Left, false, 0.0);
+        if on > 0.5 && row == 0 {
+            let ax = x0 + pw - 30.0 * u;
+            let ay = y + (rh - 10.0 * u) * 0.5;
+            for (dx, dir) in [(-34.0f32, -1.0f32), (0.0, 1.0)] {
+                let cx = ax + dx * u;
+                let sz = 8.0 * u;
+                b.tri([[cx - sz * 0.6 * dir, ay - sz], [cx + sz * 0.8 * dir, ay], [cx - sz * 0.6 * dir, ay + sz]], [DARK; 3]);
+            }
+        }
+        y += rh;
+    }
+    // stats of the chosen car, bars growing in when it changes
+    if let Some(c) = cars.get(sel) {
+        y += 10.0 * u;
+        let grow = *ui.anim.get(&Hit::Car(100 + sel as u8)).unwrap_or(&1.0);
+        let b = &mut *ui.b;
+        for (k, (label, v, txt)) in c.stats.iter().enumerate() {
+            let yy = y + k as f32 * 46.0 * u;
+            st(b, x0, yy, 17.0 * u, label, DIM, Align::Left, false, 0.08, u);
+            st(b, x0 + pw, yy, 17.0 * u, txt, TEXT, Align::Right, false, 0.08, u);
+            let by = yy + 16.0 * u;
+            b.rect(x0, by, pw, 8.0 * u, [1.0, 1.0, 1.0, 0.10]);
+            let f = (v.clamp(0.0, 1.0) * grow).max(0.0);
+            b.quad([[x0, by], [x0 + pw * f, by], [x0 + pw * f, by + 8.0 * u], [x0, by + 8.0 * u]], [ACC, ORANGE, ORANGE, ACC]);
+            // tick marks
+            for q in 1..10 {
+                b.rect(x0 + pw * q as f32 / 10.0 - 1.0 * u, by, 2.0 * u, 8.0 * u, [0.0, 0.0, 0.0, 0.35]);
+            }
+        }
+        y += c.stats.len() as f32 * 46.0 * u + 20.0 * u;
+    }
+    // paint swatches
+    section(ui.b, x0, y, "PAINT", row == 1, u);
+    y += 46.0 * u;
+    let r0 = 22.0 * u;
+    for (i, p) in paints.iter().enumerate() {
+        let id = Hit::Paint(i as u8);
+        let cx = x0 + r0 + i as f32 * 66.0 * u;
+        ui.hit(cx - r0 - 6.0 * u, y - r0 - 6.0 * u, 2.0 * r0 + 12.0 * u, 2.0 * r0 + 12.0 * u, id);
+        let hv = ui.ease(id, ui.hovered(id), 16.0);
+        let on = ui.ease(Hit::Paint(100 + i as u8), i == paint, 12.0);
+        let b = &mut *ui.b;
+        let r = r0 * (1.0 + 0.12 * hv + 0.08 * on);
+        if on > 0.01 {
+            let pulse = 0.5 + 0.5 * (t * 4.0).sin();
+            b.ring(cx, y, r + 5.0 * u, r + 9.0 * u + 2.0 * u * pulse * (row == 1) as u8 as f32, alpha(ACC, on));
+        }
+        b.disc(cx, y + 3.0 * u, r, [0.0, 0.0, 0.0, 0.4]);
+        b.disc_g(cx, y, r, mix(p.color, WHITE, 0.25), p.color);
+        // glossy highlight
+        b.disc(cx - r * 0.3, y - r * 0.35, r * 0.28, [1.0, 1.0, 1.0, 0.35]);
+    }
+    if let Some(p) = paints.get(paint) {
+        y += r0 + 30.0 * u;
+        st(ui.b, x0, y, 20.0 * u, &p.name, TEXT, Align::Left, false, 0.08, u);
+    }
+    ui.hints(h - 60.0 * u, &[("W S", "Car / paint", None), ("A D", "Change", None), ("Q E", "Tabs", None), ("Esc", "Back", Some(Hit::Back))]);
+}
+
+fn section(b: &mut HudBuilder, x: f32, y: f32, label: &str, focus: bool, u: f32) {
+    let c = if focus { ACC } else { DIM };
+    b.rect(x, y - 9.0 * u, 4.0 * u, 18.0 * u, c);
+    st(b, x + 14.0 * u, y, 18.0 * u, label, c, Align::Left, false, 0.08, u);
+}
+
+// =====================================================================================
+// Pause / settings list
+// =====================================================================================
+
+pub(super) fn menu_list(ui: &mut Ui, menu: &MenuHud, car: &str, tab: Option<usize>) {
+    let (w, h, u) = (ui.w, ui.h, ui.u);
+    ui.backdrop(1.0);
+    let lx = 90.0 * u;
+    let top;
+    if tab.is_some() {
+        ui.header("SETTINGS", "Graphics, HUD, sound", tab);
+        top = 220.0 * u;
+    } else {
+        let b = &mut *ui.b;
+        para(b, lx, 70.0 * u, 8.0 * u, 118.0 * u, 0.0, ACC, ORANGE);
+        it(b, lx + 30.0 * u, 100.0 * u, 76.0 * u, &menu.title, TEXT, Align::Left, false, u);
+        st(b, lx + 32.0 * u, 156.0 * u, 24.0 * u, car, ACC, Align::Left, false, 0.08, u);
+        top = 245.0 * u;
+    }
+    let row_h = ((h - top - 130.0 * u) / menu.rows.len().max(1) as f32).min(54.0 * u);
+    let rw = 660.0 * u;
+    let mut y = top;
+    for (i, row) in menu.rows.iter().enumerate() {
+        let id = Hit::Row(i as u8);
+        ui.hit(lx, y - row_h * 0.5, rw, row_h, id);
+        let on = ui.ease(id, i == menu.sel, 16.0);
+        let hv = ui.ease(Hit::Row(100 + i as u8), ui.hovered(id) && i != menu.sel, 16.0);
+        let b = &mut *ui.b;
+        if hv > 0.01 {
+            para(b, lx, y - row_h * 0.5 + 3.0 * u, rw, row_h - 6.0 * u, 16.0 * u, [1.0, 1.0, 1.0, 0.10 * hv], [1.0, 1.0, 1.0, 0.04 * hv]);
+        }
+        if on > 0.01 {
+            // the highlight wipes in from the left
+            let ww = rw * (0.25 + 0.75 * on);
+            b.quad([[lx + 16.0 * u, y - row_h * 0.5 + 3.0 * u], [lx + ww + 16.0 * u, y - row_h * 0.5 + 3.0 * u], [lx + ww, y + row_h * 0.5 - 3.0 * u], [lx, y + row_h * 0.5 - 3.0 * u]], [alpha(ACC, on), alpha(ORANGE, on), alpha(ORANGE, on), alpha(ACC, on)]);
+        }
+        let tc = mix(TEXT, DARK, on);
+        let vc = mix(ACC, DARK, on);
+        let px = (28.0 * u).min(row_h * 0.52);
+        b.slant = 0.21;
+        b.text(lx + 32.0 * u + 6.0 * u * on, y, px, &row.label, tc, Align::Left, false, 0.08);
+        b.slant = 0.0;
+        if !row.value.is_empty() {
+            let vx = lx + rw - 24.0 * u;
+            if row.adjust {
+                // arrows either side of the value, clickable
+                let vw = b.text_width_b(&row.value, px * 0.9, false, 0.08);
+                let rx0 = vx - 26.0 * u;
+                let lx0 = vx - 30.0 * u - vw - 40.0 * u;
+                b.text(vx - 30.0 * u, y, px * 0.9, &row.value, vc, Align::Right, false, 0.08);
+                let ar = (on.max(hv)).max(0.35);
+                let al = Hit::Arrow(i as u8, false);
+                let ar_id = Hit::Arrow(i as u8, true);
+                let hl = ui.ease(al, ui.hovered(al), 18.0);
+                let hr = ui.ease(ar_id, ui.hovered(ar_id), 18.0);
+                let b = &mut *ui.b;
+                for (ax, dir, hh) in [(lx0, -1.0f32, hl), (rx0, 1.0, hr)] {
+                    let c = alpha(mix(vc, if on > 0.5 { WHITE } else { ACC }, hh), ar);
+                    let s = 7.0 * u * (1.0 + 0.3 * hh);
+                    let cx = ax + 12.0 * u;
+                    b.tri([[cx - s * 0.6 * dir, y - s], [cx + s * 0.8 * dir, y], [cx - s * 0.6 * dir, y + s]], [c; 3]);
+                }
+                ui.hit(lx0 - 4.0 * u, y - row_h * 0.5, 32.0 * u, row_h, al);
+                ui.hit(rx0 - 4.0 * u, y - row_h * 0.5, 32.0 * u, row_h, ar_id);
+            } else {
+                b.text(vx, y, px * 0.9, &row.value, vc, Align::Right, false, 0.08);
+            }
+        }
+        y += row_h;
+    }
+    // description of the highlighted row
+    if let Some(row) = menu.rows.get(menu.sel) {
+        let b = &mut *ui.b;
+        let dx = w - 560.0 * u;
+        let dy = top + 5.0 * u;
+        b.rrect_g(dx - 10.0 * u, dy - 40.0 * u, 470.0 * u, 230.0 * u, 8.0 * u, [0.06, 0.07, 0.10, 0.70], [0.02, 0.02, 0.04, 0.70]);
+        para(b, dx, dy - row_h * 0.5, 4.0 * u, 120.0 * u, 0.0, ACC, ORANGE);
+        st(b, dx + 26.0 * u, dy - 12.0 * u, 30.0 * u, &row.label.to_uppercase(), TEXT, Align::Left, false, 0.08, u);
+        let mut ly = dy + 28.0 * u;
+        for line in row.desc.split('\n') {
+            st(b, dx + 26.0 * u, ly, 21.0 * u, line, [0.82, 0.86, 0.93, 1.0], Align::Left, false, 0.0, u);
+            ly += 30.0 * u;
+        }
+    }
+    let back = if menu.title == "PAUSED" { "Resume" } else { "Back" };
+    ui.hints(h - 60.0 * u, &[("W S", "Select", None), ("A D", "Change", None), ("Enter", "Confirm", Some(Hit::Confirm)), ("Esc", back, Some(Hit::Back))]);
+}
+
+// =====================================================================================
+// Update card and controls sheet
+// =====================================================================================
+
+pub(super) fn update_card(ui: &mut Ui, n: &UpdateNote) {
+    let (w, u, t) = (ui.w, ui.u, ui.t);
+    let cw = 520.0 * u;
+    let chh = if n.key.is_empty() { 96.0 } else { 136.0 } * u;
+    let (x, y) = (w - cw - 40.0 * u, 150.0 * u);
+    // slides in from the right
+    let intro = ui.ease(Hit::Card(250), true, 6.0);
+    let x = x + (1.0 - intro) * 80.0 * u;
+    let b = &mut *ui.b;
+    b.rrect_g(x, y, cw, chh, 6.0 * u, [0.06, 0.07, 0.10, 0.95 * intro], [0.02, 0.02, 0.04, 0.95 * intro]);
+    b.quad([[x, y], [x + 8.0 * u, y], [x + 8.0 * u, y + chh], [x, y + chh]], [ACC, ACC, ORANGE, ORANGE]);
+    it(b, x + 32.0 * u, y + 34.0 * u, 30.0 * u, &n.headline, TEXT, Align::Left, false, u);
+    st(b, x + 34.0 * u, y + 70.0 * u, 20.0 * u, &n.detail, [0.80, 0.85, 0.92, 1.0], Align::Left, false, 0.0, u);
+    if n.busy {
+        let (sx, sy) = (x + cw - 46.0 * u, y + 40.0 * u);
+        b.ring(sx, sy, 14.0 * u, 18.0 * u, [1.0, 1.0, 1.0, 0.15]);
+        let a0 = t * 6.0;
+        b.arc_fn(sx, sy, 14.0 * u, 18.0 * u, a0, a0 + 2.2, &|f| alpha(ACC, f));
+    }
+    if !n.key.is_empty() {
+        let ky = y + chh - 30.0 * u;
+        let kw = b.text_width_b(&n.key, 20.0 * u, false, 0.08) + 26.0 * u;
+        let aw = b.text_width_b(&n.action, 21.0 * u, false, 0.08);
+        let bx = x + 26.0 * u;
+        let id = Hit::Update;
+        ui.hit(bx, ky - 22.0 * u, kw + aw + 30.0 * u, 44.0 * u, id);
+        let hv = ui.ease(id, ui.hovered(id), 16.0);
+        let b = &mut *ui.b;
+        if hv > 0.01 {
+            b.rrect(bx, ky - 22.0 * u, kw + aw + 30.0 * u, 44.0 * u, 8.0 * u, [1.0, 1.0, 1.0, 0.12 * hv]);
+        }
+        b.rrect_g(bx + 6.0 * u, ky - 17.0 * u, kw, 34.0 * u, 6.0 * u, ACC, ORANGE);
+        b.text(bx + 6.0 * u + kw * 0.5, ky, 20.0 * u, &n.key, DARK, Align::Center, false, 0.08);
+        b.text(bx + 18.0 * u + kw, ky, 21.0 * u, &n.action, TEXT, Align::Left, false, 0.08);
+    }
+}
+
+pub(super) fn controls(ui: &mut Ui, list: &[(String, String)], car: &str) {
+    let (w, h, u) = (ui.w, ui.h, ui.u);
+    ui.hits.clear();
+    ui.hit(0.0, 0.0, w, h, Hit::Back);
+    ui.backdrop(1.1);
+    let b = &mut *ui.b;
+    let lx = 90.0 * u;
+    para(b, lx, 70.0 * u, 8.0 * u, 118.0 * u, 0.0, ACC, ORANGE);
+    it(b, lx + 30.0 * u, 100.0 * u, 76.0 * u, "CONTROLS", TEXT, Align::Left, false, u);
+    st(b, lx + 32.0 * u, 156.0 * u, 24.0 * u, car, ACC, Align::Left, false, 0.08, u);
+    let row_h = ((h - 400.0 * u) / list.len().max(1) as f32).min(54.0 * u);
+    let mut y = 250.0 * u;
+    let dx = lx + 360.0 * u;
+    for (k, d) in list.iter() {
+        let kw = b.text_width_b(k, 22.0 * u, false, 0.08) + 28.0 * u;
+        b.rrect_g(lx, y - 19.0 * u, kw, 38.0 * u, 7.0 * u, [1.0, 1.0, 1.0, 0.95], [0.80, 0.82, 0.86, 0.95]);
+        b.text(lx + kw * 0.5, y, 22.0 * u, k, DARK, Align::Center, false, 0.08);
+        b.text(dx, y, 25.0 * u, d, TEXT, Align::Left, false, 0.0);
+        y += row_h;
+    }
+    st(b, lx, h - 70.0 * u, 22.0 * u, "Press F1, Esc or click to close", ACC, Align::Left, false, 0.08, u);
+}

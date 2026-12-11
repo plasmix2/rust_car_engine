@@ -287,6 +287,14 @@ fn store(path: &PathBuf, lap: &Lap) {
     }
 }
 
+/// Best lap time in a save file, without checking it against a stage.
+pub fn saved_time(path: &std::path::Path) -> Option<f32> {
+    let s = std::fs::read_to_string(path).ok()?;
+    let mut lines = s.lines();
+    (lines.next()? == "apex-lap 1").then_some(())?;
+    lines.next()?.parse().ok().filter(|t: &f32| t.is_finite())
+}
+
 fn load(path: &PathBuf, n: usize) -> Option<Lap> {
     let s = std::fs::read_to_string(path).ok()?;
     let mut lines = s.lines();

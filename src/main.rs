@@ -5,6 +5,7 @@ mod common;
 mod deform;
 mod png;
 mod quality;
+mod stages;
 mod render;
 mod sim;
 mod stage;
@@ -17,7 +18,7 @@ use std::time::Instant;
 
 use glam::{Quat, Vec2, Vec3};
 use winit::application::ApplicationHandler;
-use winit::event::{DeviceEvent, DeviceId, ElementState, MouseButton, WindowEvent};
+use winit::event::{DeviceEvent, DeviceId, ElementState, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{CursorGrabMode, Fullscreen, Window, WindowId};
@@ -25,7 +26,7 @@ use winit::window::{CursorGrabMode, Fullscreen, Window, WindowId};
 use car_def::CarDef;
 use common::{Env, Input, Sfx, VehicleState};
 use quality::Preset;
-use render::hud::{Front, HudMode, MenuHud, MenuRow, Tile, UpdateNote};
+use render::hud::{CarCard, Front, Hit, HudMode, MenuHud, MenuRow, Paint, StageCard, Tile, UpdateNote};
 use render::{Camera, Renderer};
 use stage::{Event, Stage};
 use world::World;
@@ -133,18 +134,38 @@ enum GameMode {
 enum Screen {
     Title,
     Home,
+    Stages,
+    Garage,
     /// settings opened from the main menu
     Settings,
     Playing,
 }
 
+/// Main menu screens in tab order.
+const TAB_SCREENS: [Screen; 4] = [Screen::Home, Screen::Stages, Screen::Garage, Screen::Settings];
+
 /// Main menu cards, in order.
-const HOME_TILES: [(&str, &str, [f32; 4], u8); 5] = [
+const HOME_TILES: [(&str, &str, [f32; 4], u8); 7] = [
     ("TIME ATTACK", "Race the clock and your ghost", [0.95, 0.42, 0.10, 1.0], 0),
     ("FREE ROAM", "No timer, just drive", [0.10, 0.55, 0.95, 1.0], 1),
+    ("STAGES", "Pick where to drive", [0.05, 0.62, 0.58, 1.0], 6),
+    ("GARAGE", "Cars and paint", [0.88, 0.20, 0.45, 1.0], 5),
     ("SETTINGS", "Graphics, HUD, sound", [0.55, 0.20, 0.85, 1.0], 2),
     ("CONTROLS", "Keys and gamepad", [0.12, 0.70, 0.45, 1.0], 3),
-    ("QUIT", "Back to the desktop", [0.80, 0.15, 0.22, 1.0], 4),
+    ("QUIT", "Back to the desktop", [0.42, 0.45, 0.52, 1.0], 4),
+];
+
+/// Paint choices in the garage (linear RGB); None keeps the car's own colour.
+const PAINTS: [(&str, Option<[f32; 3]>); 9] = [
+    ("Factory", None),
+    ("Rally Yellow", Some([0.95, 0.55, 0.01])),
+    ("Racing Red", Some([0.62, 0.02, 0.02])),
+    ("Ocean Blue", Some([0.02, 0.10, 0.55])),
+    ("Lime", Some([0.20, 0.55, 0.02])),
+    ("Sunset Orange", Some([0.90, 0.22, 0.01])),
+    ("Royal Purple", Some([0.22, 0.03, 0.45])),
+    ("Arctic White", Some([0.82, 0.83, 0.86])),
+    ("Midnight Black", Some([0.012, 0.012, 0.016])),
 ];
 
 /// Saved choices, kept in settings.toml next to the game.
@@ -153,6 +174,11 @@ struct Settings {
     graphics: Option<String>,
     hud: Option<String>,
     camera: Option<usize>,
+    /// car file name without .toml
+    car: Option<String>,
+    paint: Option<usize>,
+    /// stage id
+    stage: Option<String>,
 }
 
 fn settings_path() -> Option<PathBuf> {
@@ -176,6 +202,11 @@ struct Demo {
     hud: Option<HudMode>,
     free: bool,
     screen: Option<Screen>,
+    stage: Option<usize>,
+    car: Option<usize>,
+    paint: Option<usize>,
+    /// pretend the mouse is here (pixels)
+    mouse: Option<Vec2>,
     /// start this far round the lap (0..1)
     at: Option<f32>,
 }
@@ -230,6 +261,83 @@ struct Game {
     hud_mode: HudMode,
     preset: Preset,
     home_sel: usize,
+    // stages
+    stage_idx: usize,
+    stage_sel: usize,
+    /// per stage: road outline for the menu card and lap length
+    previews: Vec<(Vec<([f32; 2], f32, f32)>, f32)>,
+    bests: Vec<Option<f32>>,
+    // garage
+    cars: Vec<(String, CarDef)>,
+    car_idx: usize,
+    paint: usize,
+    garage_row: u8,
+    // mouse
+    mouse: Option<Vec2>,
+    hovered: Option<Hit>,
+    cursor_visible: bool,
+    cursor_pointer: bool,
+}
+
+/// Name and details from a car's name, e.g. "Apex Coupe (RWD, 1350 kg)" -> ("Apex Coupe", "RWD, 1350 kg").
+fn split_car_name(n: &str) -> (String, String) {
+    match n.split_once(" (") {
+        Some((a, b)) => (a.to_string(), b.trim_end_matches(')').to_string()),
+        None => (n.to_string(), String::new()),
+    }
+}
+
+/// Every car in the cars folder (next to `first`), with `first` among them. Returns them and the index of `first`.
+fn load_cars(first: &str, def: &CarDef) -> (Vec<(String, CarDef)>, usize) {
+    let mut out: Vec<(String, CarDef)> = Vec::new();
+    if let Some(dir) = std::path::Path::new(first).parent() {
+        let mut files: Vec<PathBuf> = std::fs::read_dir(dir).map(|r| r.filter_map(|e| e.ok().map(|e| e.path())).filter(|p| p.extension().is_some_and(|x| x == "toml")).collect()).unwrap_or_default();
+        files.sort();
+        for f in files {
+            if let Ok(d) = CarDef::load(&f.to_string_lossy()) {
+                out.push((f.to_string_lossy().into_owned(), d));
+            }
+        }
+    }
+    let stem = |p: &str| std::path::Path::new(p).file_stem().map(|s| s.to_string_lossy().into_owned());
+    let idx = match out.iter().position(|(p, _)| stem(p) == stem(first)) {
+        Some(i) => i,
+        None => {
+            out.insert(0, (first.to_string(), def.clone()));
+            0
+        }
+    };
+    (out, idx)
+}
+
+/// Performance figures for the garage.
+fn car_card(def: &CarDef) -> CarCard {
+    let (name, sub) = split_car_name(&def.name);
+    let boost = 1.0 + def.engine.turbo.max(0.0);
+    let hp = def.engine.torque_curve.iter().map(|p| p[0] * p[1] * boost).fold(0.0f32, f32::max) / 7121.0;
+    let kg = def.body.mass;
+    let per_t = hp / kg * 1000.0;
+    let (layout, grip) = match def.drivetrain.layout {
+        car_def::DriveLayout::AWD => ("All-wheel drive", 1.0),
+        car_def::DriveLayout::RWD => ("Rear-wheel drive", 0.55),
+        car_def::DriveLayout::FWD => ("Front-wheel drive", 0.45),
+    };
+    CarCard {
+        name: name.to_uppercase(),
+        sub,
+        stats: vec![
+            ("POWER".into(), hp / 450.0, format!("{hp:.0} hp")),
+            ("WEIGHT".into(), kg / 2000.0, format!("{kg:.0} kg")),
+            ("POWER TO WEIGHT".into(), per_t / 350.0, format!("{per_t:.0} hp/t")),
+            ("TRACTION".into(), grip, layout.into()),
+        ],
+    }
+}
+
+/// Linear colour to the sRGB values the HUD expects.
+fn to_srgb(c: [f32; 3]) -> [f32; 4] {
+    let f = |v: f32| v.clamp(0.0, 1.0).powf(1.0 / 2.2);
+    [f(c[0]), f(c[1]), f(c[2]), 1.0]
 }
 
 fn approach(v: f32, target: f32, rate_up: f32, rate_down: f32, dt: f32) -> f32 {
@@ -244,21 +352,66 @@ fn heading(rot: Quat) -> f32 {
     (-f.x).atan2(-f.z)
 }
 
+/// Where the best lap for a stage and car is kept.
+fn save_file(stage: usize, def: &CarDef) -> Option<PathBuf> {
+    let slug: String = def.name.chars().map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '_' }).take(24).collect();
+    home().map(|d| d.join("saves").join(format!("{}_{slug}.lap", stages::STAGES[stage].id)))
+}
+
 /// Folder the game lives in (next to the exe).
 fn home() -> Option<PathBuf> {
     Some(std::env::current_exe().ok()?.parent()?.to_path_buf())
 }
 
 impl Game {
-    fn new(def: CarDef, demo: Option<Demo>) -> Self {
-        let world = World::generate(7);
+    /// `car_path` is where `def` came from; `chosen` if it was named on the command line.
+    fn new(def: CarDef, car_path: &str, chosen: bool, demo: Option<Demo>) -> Self {
+        let saved = if demo.is_some() { None } else { settings_path().and_then(|p| std::fs::read_to_string(p).ok()).and_then(|t| toml::from_str::<Settings>(&t).ok()) };
+        let (cars, mut car_idx) = load_cars(car_path, &def);
+        let stem = |p: &str| std::path::Path::new(p).file_stem().map(|s| s.to_string_lossy().into_owned());
+        if let (false, Some(want)) = (chosen, saved.as_ref().and_then(|s| s.car.clone())) {
+            if let Some(i) = cars.iter().position(|(p, _)| stem(p).as_deref() == Some(want.as_str())) {
+                car_idx = i;
+            }
+        }
+        if let Some(i) = demo.as_ref().and_then(|d| d.car) {
+            car_idx = i % cars.len();
+        }
+        let def = cars[car_idx].1.clone();
+        let mut stage_idx = saved.as_ref().and_then(|s| s.stage.as_deref()).and_then(|id| stages::STAGES.iter().position(|st| st.id == id)).unwrap_or(0);
+        if let Some(i) = demo.as_ref().and_then(|d| d.stage) {
+            stage_idx = i % stages::STAGES.len();
+        }
+        let sd = &stages::STAGES[stage_idx];
+        let world = World::generate_with(sd.seed, sd.layout());
         let (spawn_pos, spawn_rot) = world.spawn();
         let mut vehicle = sim::Vehicle::new(&def, spawn_pos);
         vehicle.place(spawn_pos, spawn_rot);
-        let slug: String = def.name.chars().map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '_' }).take(24).collect();
-        let save = if demo.is_some() { None } else { home().map(|d| d.join("saves").join(format!("stage1_{slug}.lap"))) };
+        let save = if demo.is_some() { None } else { save_file(stage_idx, &def) };
         let stage = Stage::new(&world, save);
         let audio = if demo.is_some() { None } else { audio::AudioEngine::new(&def) };
+        let previews = stages::STAGES
+            .iter()
+            .map(|st| {
+                let (pts, len) = world::track_outline(st.seed, 160);
+                let (mut lo, mut hi) = (Vec2::splat(f32::MAX), Vec2::splat(f32::MIN));
+                for p in &pts {
+                    lo = lo.min(*p);
+                    hi = hi.max(*p);
+                }
+                let span = (hi - lo).max_element().max(1.0);
+                let off = (Vec2::splat(span) - (hi - lo)) * 0.5;
+                let n = pts.len() as f32;
+                let outline = pts.iter().enumerate().map(|(i, p)| {
+                    let q = (*p - lo + off) / span;
+                    // the menu draws north up: flip so it matches the minimap's sense of left and right
+                    let f = i as f32 / n;
+                    ([q.x, 1.0 - q.y], world::asphalt_in(st.asphalt, f), world::asphalt_in(st.mud, f))
+                }).collect();
+                (outline, len)
+            })
+            .collect();
+        let bests = (0..stages::STAGES.len()).map(|i| save_file(i, &def).and_then(|p| stage::saved_time(&p))).collect();
         let mut g = Game {
             def,
             world,
@@ -305,8 +458,29 @@ impl Game {
             hud_mode: HudMode::Minimal,
             preset: Preset::default_for_build(),
             home_sel: 0,
+            stage_idx,
+            stage_sel: stage_idx,
+            previews,
+            bests,
+            cars,
+            car_idx,
+            paint: 0,
+            garage_row: 0,
+            mouse: None,
+            hovered: None,
+            cursor_visible: true,
+            cursor_pointer: false,
         };
-        if let Some(st) = settings_path().and_then(|p| std::fs::read_to_string(p).ok()).and_then(|t| toml::from_str::<Settings>(&t).ok()) {
+        g.tod = sd.tod;
+        g.rain_on = sd.rain;
+        if sd.rain {
+            g.rain = 1.0;
+            g.wet = 1.0;
+        }
+        if let Some(st) = saved {
+            if let Some(p) = st.paint {
+                g.paint = p % PAINTS.len();
+            }
             if let Some(p) = st.graphics.as_deref().and_then(Preset::from_name) {
                 g.preset = p;
             }
@@ -328,9 +502,15 @@ impl Game {
             if let Some(h) = d.hud {
                 g.hud_mode = h;
             }
+            if let Some(p) = d.paint {
+                g.paint = p % PAINTS.len();
+            }
+            g.mouse = d.mouse;
             g.camera = d.camera;
-            g.tod = d.tod;
-            g.rain_on = d.rain;
+            if d.stage.is_none() {
+                g.tod = d.tod;
+                g.rain_on = d.rain;
+            }
             if d.rain {
                 g.rain = 1.0;
                 g.wet = 1.0;
@@ -383,7 +563,6 @@ impl Game {
     fn release_cursor(&self) {
         if let Some(w) = &self.window {
             let _ = w.set_cursor_grab(CursorGrabMode::None);
-            w.set_cursor_visible(true);
         }
     }
 
@@ -391,7 +570,8 @@ impl Game {
         if self.demo.is_some() {
             return;
         }
-        let st = Settings { graphics: Some(self.preset.name().into()), hud: Some(self.hud_mode.name().into()), camera: Some(self.camera) };
+        let car = std::path::Path::new(&self.cars[self.car_idx].0).file_stem().map(|s| s.to_string_lossy().into_owned());
+        let st = Settings { graphics: Some(self.preset.name().into()), hud: Some(self.hud_mode.name().into()), camera: Some(self.camera), car, paint: Some(self.paint), stage: Some(stages::STAGES[self.stage_idx].id.into()) };
         if let (Some(p), Ok(t)) = (settings_path(), toml::to_string(&st)) {
             let _ = std::fs::write(p, t);
         }
@@ -523,6 +703,193 @@ impl Game {
         }
     }
 
+    fn in_menus(&self) -> bool {
+        self.screen != Screen::Playing || self.paused || self.controls_open()
+    }
+
+    /// The topmost thing under the mouse, from what the HUD drew last frame.
+    fn hit_at(&self, p: Vec2) -> Option<Hit> {
+        let r = self.renderer.as_ref()?;
+        r.hud().hits.iter().rev().find(|(b, _)| p.x >= b[0] && p.y >= b[1] && p.x < b[0] + b[2] && p.y < b[1] + b[3]).map(|(_, h)| *h)
+    }
+
+    /// Hovering moves the selection, like pointing with a gamepad.
+    fn mouse_hover(&mut self) {
+        let hit = match self.mouse {
+            Some(p) if self.in_menus() => self.hit_at(p),
+            _ => None,
+        };
+        if hit != self.hovered {
+            self.hovered = hit;
+            let moved = match hit {
+                Some(Hit::Tile(i)) if self.screen == Screen::Home => std::mem::replace(&mut self.home_sel, i as usize) != i as usize,
+                Some(Hit::Card(i)) if self.screen == Screen::Stages => std::mem::replace(&mut self.stage_sel, i as usize) != i as usize,
+                Some(Hit::Row(i) | Hit::Arrow(i, _)) if (i as usize) < self.items().len() => std::mem::replace(&mut self.menu_sel, i as usize) != i as usize,
+                Some(Hit::Tab(_) | Hit::Car(_) | Hit::Paint(_)) => true,
+                _ => false,
+            };
+            if moved {
+                self.sfx(Sfx::UiTick);
+            }
+        }
+        if let Some(r) = self.renderer.as_mut() {
+            r.hud_mut().hover = self.hovered;
+        }
+    }
+
+    fn mouse_click(&mut self) {
+        let Some(hit) = self.mouse.and_then(|p| self.hit_at(p)) else { return };
+        match hit {
+            Hit::Start | Hit::Confirm => self.command(Cmd::Select),
+            Hit::Back => self.command(Cmd::Pause),
+            Hit::Update => self.command(Cmd::Update),
+            Hit::Tab(i) => self.go_tab(i as usize),
+            Hit::Tile(i) => {
+                self.home_sel = i as usize;
+                self.command(Cmd::Select);
+            }
+            Hit::Card(i) => {
+                self.stage_sel = i as usize;
+                self.command(Cmd::Select);
+            }
+            Hit::Row(i) => {
+                if let Some(&item) = self.items().get(i as usize) {
+                    self.menu_sel = i as usize;
+                    self.activate(item);
+                }
+            }
+            Hit::Arrow(i, right) => {
+                if let Some(&item) = self.items().get(i as usize) {
+                    self.menu_sel = i as usize;
+                    self.adjust(item, if right { 1 } else { -1 });
+                }
+            }
+            Hit::Car(i) => {
+                self.garage_row = 0;
+                self.set_car(i as usize);
+            }
+            Hit::Paint(i) => {
+                self.garage_row = 1;
+                self.set_paint(i as usize);
+            }
+        }
+    }
+
+    /// Show the pointer in menus, hide it while driving; a hand over things you can click.
+    fn update_cursor(&mut self) {
+        let Some(w) = &self.window else { return };
+        let visible = self.in_menus() && !self.dragging;
+        if visible != self.cursor_visible {
+            self.cursor_visible = visible;
+            w.set_cursor_visible(visible);
+        }
+        let pointer = visible && self.hovered.is_some() && self.screen != Screen::Title;
+        if pointer != self.cursor_pointer {
+            self.cursor_pointer = pointer;
+            w.set_cursor(if pointer { winit::window::CursorIcon::Pointer } else { winit::window::CursorIcon::Default });
+        }
+    }
+
+    /// Which main-menu tab the current screen is, if any.
+    fn tab(&self) -> Option<usize> {
+        TAB_SCREENS.iter().position(|s| *s == self.screen)
+    }
+
+    fn go_tab(&mut self, i: usize) {
+        let i = i % TAB_SCREENS.len();
+        if self.tab() == Some(i) {
+            return;
+        }
+        self.sfx(Sfx::UiTick);
+        self.screen = TAB_SCREENS[i];
+        match self.screen {
+            Screen::Stages => {
+                self.stage_sel = self.stage_idx;
+                self.bests = (0..stages::STAGES.len()).map(|k| save_file(k, &self.def).and_then(|p| stage::saved_time(&p))).collect();
+            }
+            Screen::Settings => self.menu_sel = 0,
+            Screen::Garage => self.garage_row = 0,
+            _ => {}
+        }
+    }
+
+    /// Switch to another stage: a new world, renderer and best lap.
+    fn load_stage(&mut self, i: usize) {
+        if i == self.stage_idx || self.demo.is_some() {
+            return;
+        }
+        let sd = &stages::STAGES[i];
+        if let Some(r) = self.renderer.as_mut() {
+            r.show_loading(&format!("GENERATING {}", sd.name), 0.02);
+        }
+        self.stage_idx = i;
+        self.world = World::generate_with(sd.seed, sd.layout());
+        let (p, r) = self.world.spawn();
+        self.vehicle.place(p, r);
+        self.cam_init = true;
+        self.last_wheels = None;
+        self.stage = Stage::new(&self.world, save_file(i, &self.def));
+        self.tod = sd.tod;
+        self.rain_on = sd.rain;
+        self.rain = sd.rain as u8 as f32;
+        self.wet = self.rain;
+        // the old renderer goes first: a window can only have one surface
+        self.renderer = None;
+        self.build_renderer();
+        self.save_settings();
+    }
+
+    /// Make the renderer for the window and current stage.
+    fn build_renderer(&mut self) {
+        let Some(window) = self.window.clone() else { return };
+        let mut r = Renderer::new(window, &self.def, &self.world);
+        r.set_controls(&CONTROLS);
+        r.set_preset(self.preset);
+        r.set_controls_visible(false);
+        r.set_tod(self.tod);
+        r.set_paint(PAINTS[self.paint].1);
+        r.hud_mut().track = self.world.centerline.iter().step_by(2).map(|p| [p.x, p.z]).collect();
+        self.renderer = Some(r);
+        self.last = Instant::now();
+    }
+
+    fn set_car(&mut self, i: usize) {
+        let i = i % self.cars.len();
+        if i == self.car_idx {
+            return;
+        }
+        self.car_idx = i;
+        self.def = self.cars[i].1.clone();
+        let st = self.vehicle.state();
+        self.vehicle = sim::Vehicle::new(&self.def, st.pos);
+        self.vehicle.place(st.pos, st.rot);
+        self.last_wheels = None;
+        self.stage = Stage::new(&self.world, if self.demo.is_some() { None } else { save_file(self.stage_idx, &self.def) });
+        if self.demo.is_none() {
+            // a new engine to listen to
+            self.audio = None;
+            self.audio = audio::AudioEngine::new(&self.def);
+            if let (true, Some(a)) = (self.muted, self.audio.as_mut()) {
+                a.set_master(0.0);
+            }
+        }
+        if let Some(r) = self.renderer.as_mut() {
+            r.set_car(&self.def);
+            r.set_paint(PAINTS[self.paint].1);
+        }
+        self.sfx(Sfx::UiTick);
+        self.save_settings();
+    }
+
+    fn set_paint(&mut self, i: usize) {
+        self.paint = i % PAINTS.len();
+        if let Some(r) = self.renderer.as_mut() {
+            r.set_paint(PAINTS[self.paint].1);
+        }
+        self.sfx(Sfx::UiTick);
+        self.save_settings();
+    }
+
     fn controls_open(&self) -> bool {
         self.renderer.as_ref().is_some_and(|r| r.controls_visible())
     }
@@ -554,6 +921,11 @@ impl Game {
             }
             return true;
         }
+        // Q / E (or the shoulder buttons) move between the main menu tabs
+        if let (Some(t), true) = (self.tab(), matches!(c, Cmd::ShiftUp | Cmd::ShiftDown)) {
+            self.go_tab(if c == Cmd::ShiftUp { t + 1 } else { t + TAB_SCREENS.len() - 1 });
+            return true;
+        }
         match self.screen {
             Screen::Title => {
                 if matches!(c, Cmd::Select | Cmd::Restart | Cmd::Pause) {
@@ -563,10 +935,13 @@ impl Game {
                 true
             }
             Screen::Home => {
-                let n = HOME_TILES.len();
+                // big card on the left, then two rows of three
+                let i = self.home_sel;
                 match c {
-                    Cmd::Left | Cmd::Up => self.home_sel = (self.home_sel + n - 1) % n,
-                    Cmd::Right | Cmd::Down => self.home_sel = (self.home_sel + 1) % n,
+                    Cmd::Left => self.home_sel = match i { 0 => 3, 1 | 4 => 0, _ => i - 1 },
+                    Cmd::Right => self.home_sel = match i { 3 | 6 => 0, _ => i + 1 },
+                    Cmd::Up => self.home_sel = if i >= 4 { i - 3 } else { i },
+                    Cmd::Down => self.home_sel = if (1..=3).contains(&i) { i + 3 } else { i },
                     Cmd::Pause => self.screen = Screen::Title,
                     Cmd::Select | Cmd::Restart => match self.home_sel {
                         0 => {
@@ -577,11 +952,10 @@ impl Game {
                             self.mode = GameMode::FreeRoam;
                             self.start_stage();
                         }
-                        2 => {
-                            self.screen = Screen::Settings;
-                            self.menu_sel = 0;
-                        }
-                        3 => {
+                        2 => self.go_tab(1),
+                        3 => self.go_tab(2),
+                        4 => self.go_tab(3),
+                        5 => {
                             if let Some(r) = self.renderer.as_mut() {
                                 r.set_controls_visible(true);
                             }
@@ -591,6 +965,45 @@ impl Game {
                     _ => return true,
                 }
                 self.sfx(Sfx::UiTick);
+                true
+            }
+            Screen::Stages => {
+                let n = stages::STAGES.len();
+                match c {
+                    Cmd::Left | Cmd::Up => self.stage_sel = (self.stage_sel + n - 1) % n,
+                    Cmd::Right | Cmd::Down => self.stage_sel = (self.stage_sel + 1) % n,
+                    Cmd::Pause => self.screen = Screen::Home,
+                    Cmd::Select | Cmd::Restart => {
+                        self.load_stage(self.stage_sel);
+                        self.screen = Screen::Home;
+                        self.home_sel = 0;
+                    }
+                    _ => return true,
+                }
+                self.sfx(Sfx::UiTick);
+                true
+            }
+            Screen::Garage => {
+                match c {
+                    Cmd::Up | Cmd::Down => {
+                        self.garage_row ^= 1;
+                        self.sfx(Sfx::UiTick);
+                    }
+                    Cmd::Left | Cmd::Right => {
+                        let d = if c == Cmd::Left { -1 } else { 1 };
+                        if self.garage_row == 0 {
+                            let n = self.cars.len() as i32;
+                            self.set_car((self.car_idx as i32 + d).rem_euclid(n) as usize);
+                        } else {
+                            self.set_paint((self.paint as i32 + d).rem_euclid(PAINTS.len() as i32) as usize);
+                        }
+                    }
+                    Cmd::Pause | Cmd::Select | Cmd::Restart => {
+                        self.screen = Screen::Home;
+                        self.sfx(Sfx::UiTick);
+                    }
+                    _ => {}
+                }
                 true
             }
             Screen::Settings | Screen::Playing => {
@@ -706,6 +1119,8 @@ impl Game {
                     Button::DPadLeft if menus => Cmd::Left,
                     Button::DPadRight if menus => Cmd::Right,
                     Button::Select if menus => Cmd::Update,
+                    Button::LeftTrigger if menus => Cmd::ShiftDown,
+                    Button::RightTrigger if menus => Cmd::ShiftUp,
                     Button::West => Cmd::ShiftDown,
                     Button::East => Cmd::ShiftUp,
                     Button::North => Cmd::Camera,
@@ -802,7 +1217,7 @@ impl Game {
         let horn = horn && !in_menu;
 
         // ---- physics at 1 kHz
-        let solids: Vec<(f32, f32, f32)> = {
+        let solids: Vec<(f32, f32, f32, f32)> = {
             let p = self.vehicle.state().pos;
             self.world.solids_near(p.x, p.z).copied().collect()
         };
@@ -898,12 +1313,15 @@ impl Game {
 
         // ---- camera: a slow orbit round the car behind the menus
         let cam = if self.screen != Screen::Playing {
-            let a = self.clock * 0.12 + 2.2;
+            // in the garage the car sits closer, on the right, turning slowly
+            let garage = self.screen == Screen::Garage;
+            let a = self.clock * if garage { 0.25 } else { 0.12 } + 2.2;
+            let (r, side) = if garage { (6.0, -2.2) } else { (6.8, 1.6) };
             let focus = state.pos + Vec3::Y * 0.55;
-            let mut eye = focus + Vec3::new(a.sin() * 6.8, 1.5, a.cos() * 6.8);
+            let mut eye = focus + Vec3::new(a.sin() * r, if garage { 1.2 } else { 1.5 }, a.cos() * r);
             eye.y = eye.y.max(self.world.height(eye.x, eye.z) + 0.5);
             self.cam_init = true;
-            Camera { eye, target: focus + Vec3::new(a.cos(), 0.0, -a.sin()) * 1.6, fov_y_deg: 46.0 }
+            Camera { eye, target: focus + Vec3::new(a.cos(), 0.0, -a.sin()) * side, fov_y_deg: 46.0 }
         } else {
             self.camera(&state, dt)
         };
@@ -934,9 +1352,39 @@ impl Game {
             Screen::Home => Some(Front::Home {
                 tiles: HOME_TILES.iter().map(|(t, s, c, i)| Tile { title: t.to_string(), sub: s.to_string(), color: *c, icon: *i }).collect(),
                 sel: self.home_sel,
+                sub: format!("{}  \u{00b7}  {}", split_car_name(&self.def.name).0.to_uppercase(), stages::STAGES[self.stage_idx].name),
+            }),
+            Screen::Stages => Some(Front::Stages {
+                cards: stages::STAGES
+                    .iter()
+                    .zip(&self.previews)
+                    .zip(&self.bests)
+                    .map(|((st, (outline, len)), best)| StageCard {
+                        name: st.name.into(),
+                        blurb: st.blurb.into(),
+                        length: format!("{:.1} KM", len / 1000.0),
+                        tod: st.tod,
+                        rain: st.rain,
+                        tarmac: st.tarmac_share(),
+                        mud: st.mud_share(),
+                        snow: st.snow,
+                        best: best.map(render::hud::fmt_time),
+                        outline: outline.clone(),
+                    })
+                    .collect(),
+                sel: self.stage_sel,
+                current: self.stage_idx,
+            }),
+            Screen::Garage => Some(Front::Garage {
+                cars: self.cars.iter().map(|(_, d)| car_card(d)).collect(),
+                sel: self.car_idx,
+                paints: PAINTS.iter().map(|(n, c)| Paint { color: to_srgb(c.unwrap_or(self.def.body.color)), name: n.to_uppercase() }).collect(),
+                paint: self.paint,
+                row: self.garage_row,
             }),
             Screen::Settings | Screen::Playing => None,
         };
+        let tab = self.tab();
         // the update card stays out of the way while actually driving
         let driving = self.screen == Screen::Playing && !self.paused;
         let have = update::current();
@@ -976,8 +1424,11 @@ impl Game {
             h.status = if self.muted { "MUTED".into() } else { String::new() };
             h.menu = menu;
             h.front = front;
+            h.tab = tab;
             h.update = upd;
         }
+        self.mouse_hover();
+        self.update_cursor();
         (state, cam)
     }
 
@@ -1034,7 +1485,10 @@ impl Game {
         let focus = Vec3::new(s.pos.x, self.cam_y, s.pos.z) + Vec3::Y * 0.75;
         // steer clear of trunks when the view is swung round
         let mut eye = focus + back * dist;
-        for &(x, z, r) in self.world.solids_near(eye.x, eye.z) {
+        for &(x, z, r, top) in self.world.solids_near(eye.x, eye.z) {
+            if top < eye.y - 0.3 {
+                continue;
+            }
             let d = Vec2::new(eye.x - x, eye.z - z);
             let keep = r + 0.55;
             if d.length() < keep {
@@ -1052,7 +1506,7 @@ impl Game {
     fn run_demo(&mut self, d: Demo) {
         if let Some(r) = self.renderer.as_mut() {
             r.set_controls_visible(false);
-            r.set_tod(d.tod);
+            r.set_tod(self.tod);
         }
         if let Some(at) = d.at {
             let i = (at.clamp(0.0, 0.999) * self.world.centerline.len() as f32) as usize;
@@ -1106,13 +1560,8 @@ impl ApplicationHandler for Game {
         }
         let attrs = Window::default_attributes().with_title("Apex Rally").with_inner_size(winit::dpi::LogicalSize::new(1600.0, 900.0));
         let window = Arc::new(el.create_window(attrs).expect("create window"));
-        let mut r = Renderer::new(window.clone(), &self.def, &self.world);
-        r.set_controls(&CONTROLS);
-        r.set_preset(self.preset);
-        r.set_controls_visible(false);
-        r.hud_mut().track = self.world.centerline.iter().step_by(2).map(|p| [p.x, p.z]).collect();
-        self.renderer = Some(r);
         self.window = Some(window);
+        self.build_renderer();
         if let Some(d) = self.demo.clone() {
             self.run_demo(d);
             el.exit();
@@ -1143,7 +1592,29 @@ impl ApplicationHandler for Game {
                 self.dragging = false;
                 self.release_cursor();
             }
-            WindowEvent::MouseInput { state, button: MouseButton::Left | MouseButton::Right, .. } if !self.paused => {
+            WindowEvent::CursorMoved { position, .. } => {
+                self.mouse = Some(Vec2::new(position.x as f32, position.y as f32));
+            }
+            WindowEvent::CursorLeft { .. } => self.mouse = None,
+            WindowEvent::MouseWheel { delta, .. } if self.in_menus() => {
+                let dy = match delta {
+                    MouseScrollDelta::LineDelta(_, y) => y,
+                    MouseScrollDelta::PixelDelta(p) => p.y as f32 / 40.0,
+                };
+                if dy.abs() >= 0.5 {
+                    let sideways = matches!(self.screen, Screen::Home | Screen::Stages);
+                    let c = match (dy > 0.0, sideways) {
+                        (true, false) => Cmd::Up,
+                        (false, false) => Cmd::Down,
+                        (true, true) => Cmd::Left,
+                        (false, true) => Cmd::Right,
+                    };
+                    self.command(c);
+                }
+            }
+            WindowEvent::MouseInput { state: ElementState::Pressed, button: MouseButton::Left, .. } if self.in_menus() => self.mouse_click(),
+            WindowEvent::MouseInput { .. } if self.in_menus() => {}
+            WindowEvent::MouseInput { state, button: MouseButton::Left | MouseButton::Right, .. } => {
                 self.dragging = state == ElementState::Pressed;
                 self.since_drag = 0.0;
                 if self.dragging {
@@ -1242,7 +1713,7 @@ fn main() {
             car = Some(a);
             continue;
         }
-        let d = demo.get_or_insert(Demo { secs: 12.0, shot: "shot.png".into(), tod: 0, rain: false, camera: 0, speed: 24.0, weave: 0.0, look: Vec2::ZERO, menu: false, wander: 0.0, quality: None, hud: None, free: false, screen: None, at: None });
+        let d = demo.get_or_insert(Demo { secs: 12.0, shot: "shot.png".into(), tod: 0, rain: false, camera: 0, speed: 24.0, weave: 0.0, look: Vec2::ZERO, menu: false, wander: 0.0, quality: None, hud: None, free: false, screen: None, at: None, stage: None, car: None, paint: None, mouse: None });
         let mut num = || it.next().and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.0);
         match a.as_str() {
             "--secs" => d.secs = num(),
@@ -1262,9 +1733,16 @@ fn main() {
             "--title" => d.screen = Some(Screen::Title),
             "--home" => d.screen = Some(Screen::Home),
             "--settings" => d.screen = Some(Screen::Settings),
+            "--stages" => d.screen = Some(Screen::Stages),
+            "--garage" => d.screen = Some(Screen::Garage),
+            "--stage" => d.stage = Some(num() as usize),
+            "--car" => d.car = Some(num() as usize),
+            "--paint" => d.paint = Some(num() as usize),
+            "--mouse" => d.mouse = Some(Vec2::new(num(), num())),
             _ => {}
         }
     }
+    let chosen = car.is_some();
     let path = find_car_path(car);
     let def = CarDef::load(&path).unwrap_or_else(|e| {
         // no console in a released build, so leave a note where it can be found
@@ -1283,6 +1761,6 @@ fn main() {
     }));
     let el = EventLoop::new().expect("event loop");
     el.set_control_flow(ControlFlow::Poll);
-    let mut game = Game::new(def, demo);
+    let mut game = Game::new(def, &path, chosen, demo);
     el.run_app(&mut game).expect("run");
 }

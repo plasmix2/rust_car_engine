@@ -239,7 +239,13 @@ impl Director {
             p.load4[i] = w.load;
             p.slip4[i] = w.slip_speed.abs();
             // tarmac: no loose stones to crunch, so it borrows the swept-gravel sound, quietly
-            p.surf4[i] = if w.surface == 3 /* world::SURF_ASPHALT */ { 0.0 } else { w.surface as f32 };
+            // the tyre-noise banks: 0 road (gravel, tarmac), 1 loose (shoulder, mud), 2 soft (grass, snow)
+            p.surf4[i] = match w.surface {
+                3 /* world::SURF_ASPHALT */ => 0.0,
+                4 /* world::SURF_MUD */ => 1.0,
+                5 /* world::SURF_SNOW */ => 2.0,
+                s => s as f32,
+            };
             p.con4[i] = w.on_ground as u8 as f32;
         }
         p.sanitized()

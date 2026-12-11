@@ -11,6 +11,8 @@ mod deform;
 mod world;
 #[path = "../src/quality.rs"]
 mod quality;
+#[path = "../src/stages.rs"]
+mod stages;
 #[path = "../src/render.rs"]
 mod render;
 
