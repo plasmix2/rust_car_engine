@@ -7,6 +7,8 @@
 use super::*;
 use std::f32::consts::{PI, TAU};
 
+pub(super) mod online;
+
 /// Something on screen the mouse can point at.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Hit {
@@ -30,6 +32,8 @@ pub enum Hit {
     TuneArrow(u8, bool),
     /// a button on the stage map
     Map(u8),
+    /// a button on the multiplayer screen
+    Net(u8),
 }
 
 pub const TABS: [&str; 4] = ["HOME", "STAGES", "GARAGE", "SETTINGS"];

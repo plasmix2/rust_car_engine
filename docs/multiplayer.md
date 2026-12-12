@@ -3,10 +3,15 @@
 Create a room, share its 5-letter code, and everyone who types the code drives the same stage
 together, live. In the game: **Main menu > Multiplayer**.
 
-- **Your name**: shown over your car to the others. Type to change it.
+- **Driving as** (top right): your name, shown over your car to the others. Click it to change it,
+  Enter to save.
 - **Create room**: opens a room on the stage you have picked and shows its code.
-- **Join room**: type a friend's code and press Enter. You switch to the room's stage.
-- In a room: **Drive**, choose **Mode** (Free Roam or Time Attack), or **Leave room**. Picking a
+- **Join room**: just start typing a friend's code (no need to click a box first); it joins as soon
+  as the 5th letter is in. Or press **Ctrl+V** / **Paste code** to paste it from a chat message.
+  You switch to the room's stage.
+- In a room: the code is shown big with a **Copy** button (or **Ctrl+C**) so you can paste it to
+  friends, and the **Drivers** list shows who is in, with their car, paint and best lap. Then
+  **Drive**, switch **Mode** (Free Roam or Time Attack), or **Leave room**. Picking a
   stage in the Stages tab changes it for everyone in the room. Lap times and people joining and
   leaving pop up while you drive.
 
@@ -79,8 +84,8 @@ server = "https://apex-rally-rooms.merik.workers.dev"
 
 ### 5. Play
 
-Open **Multiplayer**, **Create room**, and send the code to a friend. They pick **Join room**,
-type the code and press Enter.
+Open **Multiplayer**, **Create room**, press **Copy** and send the code to a friend. They open
+**Multiplayer** and type or paste the code; it joins by itself.
 
 ### Updating the server later
 

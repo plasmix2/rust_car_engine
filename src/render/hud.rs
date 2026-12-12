@@ -429,8 +429,45 @@ pub struct TuneHud {
     pub anchor: Option<[f32; 2]>,
 }
 
+/// Someone in a multiplayer room.
+pub struct LobbyPlayer {
+    pub name: String,
+    pub car: String,
+    /// their paint (sRGB)
+    pub color: Col,
+    /// best lap, if they have set one
+    pub best: Option<String>,
+    pub you: bool,
+}
+
+/// The multiplayer screen.
+pub struct OnlineHud {
+    /// line under the title
+    pub sub: String,
+    /// why the last try failed, if it did
+    pub error: String,
+    pub name: String,
+    /// the name is being typed
+    pub name_edit: bool,
+    /// a server address is set up
+    pub server: bool,
+    pub stage: String,
+    /// 0 create or join, 1 connecting, 2 in a room
+    pub phase: u8,
+    /// the code being typed, or the room's code
+    pub code: String,
+    pub players: Vec<LobbyPlayer>,
+    pub mode: String,
+    /// the highlighted button (its `Hit::Net` id)
+    pub focus: u8,
+    /// seconds since the room code was copied
+    pub copied: f32,
+}
+
 /// Screens before the stage starts.
 pub enum Front {
+    /// create or join a room, and the room's lobby
+    Online(OnlineHud),
     /// logo and "press enter"
     Title,
     /// the main menu; `sub` is the line under the logo
@@ -979,6 +1016,7 @@ impl Hud {
             let mut ui = menus::Ui { b: &mut *b, hits: &mut *hits, anim: &mut *anim, tab_slide: &mut *tab_slide, hover: *hover, t: time, dt, u, w, h };
             match &stage.front {
                 Some(Front::Title) => menus::title(&mut ui),
+                Some(Front::Online(o)) => menus::online::draw(&mut ui, o),
                 Some(Front::Home { tiles, sel, sub }) => menus::home(&mut ui, tiles, *sel, sub),
                 Some(Front::Stages { cards, sel, current }) => menus::stages(&mut ui, cards, *sel, *current),
                 Some(Front::Garage { cars, sel, paints, paint, row, tune }) => match tune {

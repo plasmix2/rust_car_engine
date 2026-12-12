@@ -31,7 +31,7 @@ use winit::window::{CursorGrabMode, Fullscreen, Window, WindowId};
 use car_def::CarDef;
 use common::{Env, Input, Sfx, VehicleState};
 use quality::Preset;
-use render::hud::{CarCard, Front, Hit, HudMode, MenuHud, MenuRow, Paint, StageCard, Tile, TuneHud, TuneRow, UpdateNote};
+use render::hud::{CarCard, Front, Hit, HudMode, LobbyPlayer, MenuHud, MenuRow, OnlineHud, Paint, StageCard, Tile, TuneHud, TuneRow, UpdateNote};
 use render::{Camera, Renderer};
 use stage::{Event, Stage};
 use world::World;
@@ -134,17 +134,16 @@ enum Item {
 const PAUSE_ITEMS: [Item; 13] = [Item::Resume, Item::Restart, Item::Mode, Item::Graphics, Item::Hud, Item::Camera, Item::TimeOfDay, Item::Weather, Item::Sound, Item::Fullscreen, Item::Controls, Item::MainMenu, Item::Quit];
 const SETTINGS_ITEMS: [Item; 9] = [Item::Graphics, Item::Hud, Item::Camera, Item::TimeOfDay, Item::Weather, Item::Sound, Item::Fullscreen, Item::Controls, Item::Back];
 
-/// Rows of the multiplayer screen.
-#[derive(Clone, Copy, PartialEq, Debug)]
-enum NetRow {
-    Name,
-    Create,
-    Join,
-    Code,
-    Drive,
-    Mode,
-    Leave,
-    Back,
+/// Buttons on the multiplayer screen, by their hit id (`Hit::Net`).
+mod net_btn {
+    pub const CREATE: u8 = 0;
+    pub const JOIN: u8 = 1;
+    pub const NAME: u8 = 2;
+    pub const PASTE: u8 = 3;
+    pub const DRIVE: u8 = 4;
+    pub const MODE: u8 = 5;
+    pub const LEAVE: u8 = 6;
+    pub const COPY: u8 = 7;
 }
 
 /// Another player's car to crash into, for one frame of physics.
@@ -315,7 +314,15 @@ struct Game {
     /// when the network last ticked: it runs on real time, paused or not
     net_last: Instant,
     /// multiplayer screen: highlighted row, the name and code being typed, the last problem
-    net_sel: usize,
+    net_focus: u8,
+    /// typing a new name
+    name_edit: bool,
+    /// shift / ctrl held, for Ctrl+V and Ctrl+C
+    mods: winit::keyboard::ModifiersState,
+    /// kept open: on Linux a copied code only stays copied while its owner lives
+    clipboard: Option<arboard::Clipboard>,
+    /// clock time the room code was last copied
+    copied_at: f32,
     player_name: String,
     code_input: String,
     net_note: String,
@@ -540,7 +547,11 @@ impl Game {
             damage: Damage::default(),
             net: net::Session::offline(),
             net_last: Instant::now(),
-            net_sel: 0,
+            net_focus: net_btn::CREATE,
+            name_edit: false,
+            mods: Default::default(),
+            clipboard: None,
+            copied_at: -10.0,
             player_name: default_name(),
             code_input: String::new(),
             net_note: String::new(),
@@ -995,7 +1006,7 @@ impl Game {
             let moved = match hit {
                 Some(Hit::Tile(i)) if self.screen == Screen::Home => std::mem::replace(&mut self.home_sel, i as usize) != i as usize,
                 Some(Hit::Card(i)) if self.screen == Screen::Stages => std::mem::replace(&mut self.stage_sel, i as usize) != i as usize,
-                Some(Hit::Row(i) | Hit::Arrow(i, _)) if self.screen == Screen::Online => std::mem::replace(&mut self.net_sel, i as usize) != i as usize,
+                Some(Hit::Net(b)) if self.net_buttons().contains(&b) => std::mem::replace(&mut self.net_focus, b) != b,
                 Some(Hit::Row(i) | Hit::Arrow(i, _)) if (i as usize) < self.items().len() => std::mem::replace(&mut self.menu_sel, i as usize) != i as usize,
                 Some(Hit::Tune(i) | Hit::TuneArrow(i, _)) => std::mem::replace(&mut self.tune_sel, i as usize) != i as usize,
                 Some(Hit::Tab(_) | Hit::Car(_) | Hit::Paint(_) | Hit::TuneOpen) => true,
@@ -1025,16 +1036,9 @@ impl Game {
                 self.stage_sel = i as usize;
                 self.command(Cmd::Select);
             }
-            Hit::Row(i) | Hit::Arrow(i, _) if self.screen == Screen::Online => {
-                if let Some(&row) = self.net_rows().get(i as usize) {
-                    self.net_sel = i as usize;
-                    if row == NetRow::Mode {
-                        self.toggle_mode();
-                    } else {
-                        self.net_activate(row);
-                    }
-                    self.sfx(Sfx::UiTick);
-                }
+            Hit::Net(b) => {
+                self.net_press(b);
+                self.sfx(Sfx::UiTick);
             }
             Hit::Row(i) => {
                 if let Some(&item) = self.items().get(i as usize) {
@@ -1288,7 +1292,8 @@ impl Game {
                         4 => self.go_tab(3),
                         5 => {
                             self.screen = Screen::Online;
-                            self.net_sel = if self.net.in_room() { 1 } else { 0 };
+                            self.name_edit = false;
+                            self.net_focus = self.net_buttons()[0];
                         }
                         _ => self.quit = true,
                     },
@@ -1372,14 +1377,14 @@ impl Game {
                 true
             }
             Screen::Online => {
-                let rows = self.net_rows();
-                let n = rows.len();
-                self.net_sel = self.net_sel.min(n - 1);
+                let btns = self.net_buttons();
+                let n = btns.len();
+                let i = btns.iter().position(|b| *b == self.net_focus).unwrap_or(0);
                 match c {
-                    Cmd::Up => self.net_sel = (self.net_sel + n - 1) % n,
-                    Cmd::Down => self.net_sel = (self.net_sel + 1) % n,
-                    Cmd::Left | Cmd::Right if rows[self.net_sel] == NetRow::Mode => self.toggle_mode(),
-                    Cmd::Select | Cmd::Restart => self.net_activate(rows[self.net_sel]),
+                    _ if self.name_edit && matches!(c, Cmd::Select | Cmd::Restart | Cmd::Pause) => self.finish_name(),
+                    Cmd::Left | Cmd::Up => self.net_focus = btns[(i + n - 1) % n],
+                    Cmd::Right | Cmd::Down => self.net_focus = btns[(i + 1) % n],
+                    Cmd::Select | Cmd::Restart => self.net_press(btns[i]),
                     Cmd::Pause => self.screen = Screen::Home,
                     _ => return true,
                 }
@@ -1472,113 +1477,36 @@ impl Game {
 
     // ------------------------------------------------------------------ multiplayer
 
-    fn net_rows(&self) -> &'static [NetRow] {
-        use NetRow::*;
+    /// 0 not in a room, 1 connecting, 2 in a room
+    fn net_phase(&self) -> u8 {
         if self.net.in_room() {
-            &[Code, Drive, Mode, Leave, Back]
+            2
         } else if self.net.active() {
-            &[Leave, Back]
+            1
         } else {
-            &[Name, Create, Join, Back]
+            0
         }
     }
 
-    /// The row being typed into, if any.
-    fn typing(&self) -> Option<NetRow> {
-        if self.screen != Screen::Online || self.controls_open() {
-            return None;
-        }
-        self.net_rows().get(self.net_sel).copied().filter(|r| matches!(r, NetRow::Name | NetRow::Join))
-    }
-
-    fn type_text(&mut self, text: &str) {
-        match self.typing() {
-            Some(NetRow::Name) => {
-                for ch in text.chars().filter(|c| !c.is_control()) {
-                    if self.player_name.chars().count() < NAME_LEN {
-                        self.player_name.push(ch);
-                    }
-                }
-            }
-            Some(NetRow::Join) => {
-                for ch in text.chars().filter(|c| c.is_ascii_alphanumeric()) {
-                    if self.code_input.len() < CODE_LEN {
-                        self.code_input.push(ch.to_ascii_uppercase());
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-
-    fn type_backspace(&mut self) {
-        match self.typing() {
-            Some(NetRow::Name) => {
-                self.player_name.pop();
-            }
-            Some(NetRow::Join) => {
-                self.code_input.pop();
-            }
-            _ => {}
+    /// The buttons on the multiplayer screen right now, in the order the arrow keys move.
+    fn net_buttons(&self) -> &'static [u8] {
+        use net_btn::*;
+        match self.net_phase() {
+            2 => &[DRIVE, MODE, COPY, LEAVE],
+            1 => &[LEAVE],
+            _ => &[CREATE, JOIN, NAME],
         }
     }
 
     fn net_status(&self) -> String {
-        if self.net.in_room() {
-            let n = self.net.remotes.len() + 1;
-            format!("Room {}  \u{00b7}  {n} {}", self.net.room.as_deref().unwrap_or(""), if n == 1 { "driver" } else { "drivers" })
-        } else if self.net.active() {
-            "Connecting...".into()
-        } else if !self.net_note.is_empty() {
-            self.net_note.clone()
-        } else if ws::server_url(self.server.as_deref()).is_none() {
-            "No multiplayer server set up yet".into()
-        } else {
-            "Drive together online".into()
-        }
-    }
-
-    fn net_row_text(&self, row: NetRow) -> (&'static str, String, bool, String) {
-        let blink = (self.clock * 2.0).fract() < 0.5;
-        let typing = self.typing() == Some(row);
-        let cursor = if typing && blink { "_" } else { " " };
-        let stage = stages::STAGES[self.stage_idx].name.to_string();
-        match row {
-            NetRow::Name => ("Your name", format!("{}{cursor}", self.player_name), false, "Shown over your car to the\nother drivers. Type to change it.".into()),
-            NetRow::Create => {
-                if ws::server_url(self.server.as_deref()).is_none() {
-                    ("Create room", "No server".into(), false, "This game has no multiplayer\nserver set up yet.\nSee docs/multiplayer.md.".into())
-                } else {
-                    ("Create room", stage, false, "Opens a new room on this stage\nand gives you a code to share.\nPick the stage in Stages first.".into())
-                }
+        match self.net_phase() {
+            2 => {
+                let n = self.net.remotes.len() + 1;
+                format!("In room {}  \u{00b7}  {n} {}", self.net.room.as_deref().unwrap_or(""), if n == 1 { "driver" } else { "drivers" })
             }
-            NetRow::Join => (
-                "Join room",
-                if self.code_input.is_empty() && !typing { "Type code".into() } else { format!("{}{cursor}", self.code_input) },
-                false,
-                "Type the 5-letter code a friend\ngave you, then press Enter.".into(),
-            ),
-            NetRow::Code => {
-                let mut desc = String::from("Give this code to your friends.\nThey pick Multiplayer, Join room.\n\nIN THE ROOM");
-                let mut names = vec![format!("{} (you)", self.player_name)];
-                for (_, r, _) in self.net.players(self.vehicle.state().pos) {
-                    names.push(match r.best_lap {
-                        Some(t) => format!("{}  {}", r.info.name, render::hud::fmt_time(t)),
-                        None => r.info.name.clone(),
-                    });
-                }
-                // two to a line so a full room still fits
-                for pair in names.chunks(2) {
-                    desc.push('\n');
-                    desc.push_str(&pair.join(",  "));
-                }
-                ("Room code", self.net.room.clone().unwrap_or_default(), false, desc)
-            }
-            NetRow::Drive => ("Drive", stage, false, "Start driving. Everyone in the\nroom is on this stage with you.\nChanging the stage in Stages\nchanges it for the whole room.".into()),
-            NetRow::Mode => ("Mode", if self.mode == GameMode::TimeAttack { "Time Attack" } else { "Free Roam" }.into(), true, "Free Roam: just drive together.\nTime Attack: timed laps, and\neveryone sees your lap times.".into()),
-            NetRow::Leave if !self.net.in_room() => ("Cancel", String::new(), false, "Stop connecting.".into()),
-            NetRow::Leave => ("Leave room", String::new(), false, "Leave the room and drive alone.".into()),
-            NetRow::Back => ("Back", String::new(), false, if self.net.in_room() { "Back to the main menu.\nYou stay in the room." } else { "Back to the main menu." }.into()),
+            1 => "Connecting...".into(),
+            _ if ws::server_url(self.server.as_deref()).is_none() => "No multiplayer server set up yet".into(),
+            _ => "Drive together online".into(),
         }
     }
 
@@ -1586,29 +1514,156 @@ impl Game {
         self.mode = if self.mode == GameMode::TimeAttack { GameMode::FreeRoam } else { GameMode::TimeAttack };
     }
 
-    fn net_activate(&mut self, row: NetRow) {
-        match row {
-            NetRow::Name => {
-                self.player_name = clean_name(&self.player_name);
-                if self.player_name.is_empty() {
-                    self.player_name = default_name();
+    fn finish_name(&mut self) {
+        self.name_edit = false;
+        self.player_name = clean_name(&self.player_name);
+        if self.player_name.is_empty() {
+            self.player_name = default_name();
+        }
+        self.save_settings();
+    }
+
+    /// A button on the multiplayer screen pressed (Enter, click or pad).
+    fn net_press(&mut self, b: u8) {
+        if self.name_edit && b != net_btn::NAME {
+            self.finish_name();
+        }
+        self.net_focus = b;
+        match b {
+            net_btn::CREATE => self.go_online(None),
+            net_btn::JOIN if self.code_input.len() == CODE_LEN => self.go_online(Some(self.code_input.clone())),
+            net_btn::JOIN => {}
+            net_btn::NAME => {
+                if self.name_edit {
+                    self.finish_name();
+                } else {
+                    self.name_edit = true;
                 }
-                self.save_settings();
-                self.net_sel += 1;
             }
-            NetRow::Create => self.go_online(None),
-            NetRow::Join if self.code_input.len() == CODE_LEN => self.go_online(Some(self.code_input.clone())),
-            NetRow::Join => self.net_note = "Type the 5-letter room code first".into(),
-            NetRow::Code => {}
-            NetRow::Drive => self.start_stage(),
-            NetRow::Mode => self.toggle_mode(),
-            NetRow::Leave => {
+            net_btn::PASTE => {
+                self.net_focus = net_btn::JOIN;
+                self.paste_code();
+            }
+            net_btn::DRIVE => self.start_stage(),
+            net_btn::MODE => self.toggle_mode(),
+            net_btn::COPY => self.copy_code(),
+            net_btn::LEAVE => {
                 // dropping the old session closes its socket
+                let was_in = self.net.in_room();
                 self.net = net::Session::offline();
-                self.net_note = "You left the room".into();
-                self.net_sel = 0;
+                self.net_note = if was_in { "You left the room".into() } else { String::new() };
+                self.net_focus = net_btn::CREATE;
             }
-            NetRow::Back => self.screen = Screen::Home,
+            _ => {}
+        }
+    }
+
+    fn clipboard(&mut self) -> Option<&mut arboard::Clipboard> {
+        if self.clipboard.is_none() {
+            self.clipboard = arboard::Clipboard::new().ok();
+        }
+        self.clipboard.as_mut()
+    }
+
+    fn copy_code(&mut self) {
+        let Some(code) = self.net.room.clone().filter(|_| self.net.in_room()) else { return };
+        if self.clipboard().is_some_and(|c| c.set_text(code).is_ok()) {
+            self.copied_at = self.clock;
+        }
+    }
+
+    /// Ctrl+V: a room code from the clipboard, even from inside a sentence ("join me in K7QXM!").
+    fn paste_code(&mut self) {
+        let Some(text) = self.clipboard().and_then(|c| c.get_text().ok()) else { return };
+        if let Some(code) = find_code(&text) {
+            self.code_input = code;
+            self.net_focus = net_btn::JOIN;
+            self.net_press(net_btn::JOIN);
+        } else {
+            self.net_note = "There is no room code on the clipboard".into();
+        }
+    }
+
+    /// Keys on the multiplayer screen. Letters and digits type the room code (or the name while
+    /// it is being changed), so there is nothing to select first. Returns true if used up.
+    fn net_key(&mut self, code: KeyCode, text: Option<&str>) -> bool {
+        if self.screen != Screen::Online || self.controls_open() {
+            return false;
+        }
+        let ctrl = self.mods.control_key() || self.mods.super_key();
+        if ctrl {
+            match code {
+                KeyCode::KeyV if self.net_phase() == 0 => self.paste_code(),
+                KeyCode::KeyC => self.copy_code(),
+                _ => return false,
+            }
+            return true;
+        }
+        if self.name_edit {
+            match code {
+                KeyCode::Backspace => {
+                    self.player_name.pop();
+                }
+                KeyCode::Enter | KeyCode::NumpadEnter | KeyCode::Escape | KeyCode::Tab => self.finish_name(),
+                _ => {
+                    for ch in text.unwrap_or("").chars().filter(|c| !c.is_control()) {
+                        if self.player_name.chars().count() < NAME_LEN {
+                            self.player_name.push(ch);
+                        }
+                    }
+                }
+            }
+            return true;
+        }
+        if self.net_phase() != 0 {
+            return false;
+        }
+        if code == KeyCode::Backspace {
+            self.code_input.pop();
+            self.net_focus = net_btn::JOIN;
+            self.net_note.clear();
+            return true;
+        }
+        let typed: Vec<char> = text.unwrap_or("").chars().filter(|c| c.is_ascii_alphanumeric()).collect();
+        if typed.is_empty() {
+            return false;
+        }
+        for ch in typed {
+            if self.code_input.len() < CODE_LEN {
+                self.code_input.push(ch.to_ascii_uppercase());
+            }
+        }
+        self.net_focus = net_btn::JOIN;
+        self.net_note.clear();
+        self.sfx(Sfx::UiTick);
+        // the fifth letter joins straight away
+        if self.code_input.len() == CODE_LEN {
+            self.net_press(net_btn::JOIN);
+        }
+        true
+    }
+
+    /// What the multiplayer screen shows.
+    fn online_hud(&self) -> OnlineHud {
+        let phase = self.net_phase();
+        let mut players = vec![LobbyPlayer { name: self.player_name.clone(), car: split_car_name(&self.def.name).0, color: to_srgb(PAINTS[self.paint].1.unwrap_or(self.def.body.color)), best: None, you: true }];
+        for (_, r, _) in self.net.players(self.vehicle.state().pos) {
+            let car = self.cars.iter().find(|(p, _)| std::path::Path::new(p).file_stem().is_some_and(|s| s.to_string_lossy() == r.info.car)).map_or(r.info.car.clone(), |(_, d)| split_car_name(&d.name).0);
+            players.push(LobbyPlayer { name: r.info.name.clone(), car, color: to_srgb(self.paint_of(&r.info)), best: r.best_lap.map(render::hud::fmt_time), you: false });
+        }
+        OnlineHud {
+            sub: self.net_status(),
+            error: if phase == 0 { self.net_note.clone() } else { String::new() },
+            name: self.player_name.clone(),
+            name_edit: self.name_edit,
+            server: ws::server_url(self.server.as_deref()).is_some(),
+            stage: stages::STAGES[self.stage_idx].name.to_string(),
+            phase,
+            code: if phase == 2 { self.net.room.clone().unwrap_or_default() } else { self.code_input.clone() },
+            players,
+            mode: if self.mode == GameMode::TimeAttack { "TIME ATTACK" } else { "FREE ROAM" }.into(),
+            focus: self.net_focus,
+            copied: self.clock - self.copied_at,
         }
     }
 
@@ -1626,7 +1681,8 @@ impl Game {
         s.join(code.as_deref().unwrap_or(""), stages::STAGES[self.stage_idx].id, self.player_info());
         self.net = s;
         self.net_note.clear();
-        self.net_sel = 0;
+        self.name_edit = false;
+        self.net_focus = net_btn::LEAVE;
         self.save_settings();
     }
 
@@ -1643,7 +1699,7 @@ impl Game {
                     if let Some(i) = stage_of(&stage) {
                         self.load_stage(i);
                     }
-                    self.net_sel = 1;
+                    self.net_focus = net_btn::DRIVE;
                     self.note(&format!("ROOM {room}"));
                 }
                 net::NetEvent::Joined(n) => self.note(&format!("{} JOINED", n.to_uppercase())),
@@ -1677,7 +1733,8 @@ impl Game {
                         println!("closed: {why}");
                     }
                     self.net_note = why;
-                    self.net_sel = 0;
+                    // a wrong code stays typed in, ready to fix
+                    self.net_focus = if self.code_input.is_empty() { net_btn::CREATE } else { net_btn::JOIN };
                     self.banner("OFFLINE", 2.0, [1.0, 0.55, 0.2, 1.0]);
                 }
             }
@@ -2124,16 +2181,6 @@ impl Game {
                 })
                 .collect();
             Some(MenuHud { title: if self.screen == Screen::Settings { "SETTINGS".into() } else { "PAUSED".into() }, sub: String::new(), rows, sel: self.menu_sel })
-        } else if self.screen == Screen::Online && !self.controls_open() {
-            let rows = self
-                .net_rows()
-                .iter()
-                .map(|&row| {
-                    let (label, value, adjust, desc) = self.net_row_text(row);
-                    MenuRow { label: label.into(), value, adjust, desc }
-                })
-                .collect();
-            Some(MenuHud { title: "MULTIPLAYER".into(), sub: self.net_status(), rows, sel: self.net_sel.min(self.net_rows().len() - 1) })
         } else {
             None
         };
@@ -2196,7 +2243,8 @@ impl Game {
                     }
                 }),
             }),
-            Screen::Settings | Screen::Online | Screen::Playing => None,
+            Screen::Online => Some(Front::Online(self.online_hud())),
+            Screen::Settings | Screen::Playing => None,
         };
         let tab = self.tab();
         // the update card stays out of the way while actually driving
@@ -2565,6 +2613,7 @@ impl ApplicationHandler for Game {
                 _ => {}
             },
             WindowEvent::CursorLeft { .. } => self.mouse = None,
+            WindowEvent::ModifiersChanged(m) => self.mods = m.state(),
             WindowEvent::MouseWheel { delta, .. } if self.in_menus() => {
                 let dy = match delta {
                     MouseScrollDelta::LineDelta(_, y) => y,
@@ -2599,24 +2648,9 @@ impl ApplicationHandler for Game {
             WindowEvent::KeyboardInput { event, .. } => {
                 let down = event.state == ElementState::Pressed;
                 let PhysicalKey::Code(code) = event.physical_key else { return };
-                // typing a name or room code: letters are letters, not driving keys
-                if down && self.typing().is_some() {
-                    match code {
-                        KeyCode::Backspace => self.type_backspace(),
-                        KeyCode::Enter | KeyCode::NumpadEnter => self.command(Cmd::Select),
-                        KeyCode::Escape => self.command(Cmd::Pause),
-                        KeyCode::ArrowUp => self.command(Cmd::Up),
-                        KeyCode::ArrowDown | KeyCode::Tab => self.command(Cmd::Down),
-                        KeyCode::F1 | KeyCode::F11 => {}
-                        _ => {
-                            if let Some(t) = event.text.as_ref() {
-                                self.type_text(t);
-                            }
-                        }
-                    }
-                    if !matches!(code, KeyCode::F1 | KeyCode::F11) {
-                        return;
-                    }
+                // multiplayer screen: letters type the room code (or the name), not driving keys
+                if down && self.net_key(code, event.text.as_deref()) {
+                    return;
                 }
                 if self.map.open && self.map_key(code, down, event.repeat) {
                     return;
@@ -2667,6 +2701,16 @@ impl ApplicationHandler for Game {
             el.exit();
         }
     }
+}
+
+/// The first 5-letter word in `text` (a room code), else its first 5 letters and digits.
+fn find_code(text: &str) -> Option<String> {
+    let word = text.split(|c: char| !c.is_ascii_alphanumeric()).find(|w| w.len() == CODE_LEN);
+    let code: String = match word {
+        Some(w) => w.to_string(),
+        None => text.chars().filter(|c| c.is_ascii_alphanumeric()).take(CODE_LEN).collect(),
+    };
+    (code.len() == CODE_LEN).then(|| code.to_ascii_uppercase())
 }
 
 /// A name to start with: the computer's user name.
