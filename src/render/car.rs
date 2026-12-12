@@ -5,9 +5,16 @@
 //!   for a 1.86 x 1.43 x 4.02 m car with a 2.54 m wheelbase on 0.325 m tyres.
 //! Paint vertices (M_PAINT) carry their reference position in `col.rgb`; car.wgsl paints the livery from it.
 use super::geom::{M_GLASS, M_HEAD, M_PAINT, M_RIM, M_TAIL, M_TIRE, M_TRIM, MeshBuilder, Vertex};
-use crate::car_def::CarDef;
+use crate::car_def::{BodyStyle, CarDef};
 use glam::{Mat4, Quat, Vec3, vec3};
 use std::collections::HashMap;
+
+/// Paint position offsets that pick the livery in car.wgsl: rally (none), street, truck.
+const LIVERY_STREET: Vec3 = vec3(0.0, 0.0, 100.0);
+pub(super) const LIVERY_TRUCK: Vec3 = vec3(0.0, 0.0, 200.0);
+/// Mud flaps on the hatch: top edge height and distance behind each axle (reference space).
+const FLAP_TOP: f32 = 0.33;
+const FLAP_Z: f32 = 0.4375;
 
 /// Plain clear-coat in `col.rgb`, no livery.
 pub const M_COAT: f32 = 8.0;
@@ -18,15 +25,15 @@ pub const M_CALIPER: f32 = 10.0;
 /// Lettering: col = (u, v, text id).
 pub const M_TEXT: f32 = 11.0;
 
-type Mat = (f32, [f32; 3]);
-const PAINT: Mat = (M_PAINT, [0.0; 3]);
-const GLASS: Mat = (M_GLASS, [0.02; 3]);
-const BLACK: Mat = (M_TRIM, [0.012, 0.012, 0.014]);
-const DARK: Mat = (M_CABIN, [0.004, 0.004, 0.005]);
-const CARBON: Mat = (M_TRIM, [0.022, 0.022, 0.025]);
-const WHITE: Mat = (M_COAT, [0.62, 0.62, 0.60]);
-const ACCENT: Mat = (M_COAT, [0.80, 0.16, 0.012]);
-const STEEL: Mat = (M_RIM, [0.50, 0.50, 0.50]);
+pub(super) type Mat = (f32, [f32; 3]);
+pub(super) const PAINT: Mat = (M_PAINT, [0.0; 3]);
+pub(super) const GLASS: Mat = (M_GLASS, [0.02; 3]);
+pub(super) const BLACK: Mat = (M_TRIM, [0.012, 0.012, 0.014]);
+pub(super) const DARK: Mat = (M_CABIN, [0.004, 0.004, 0.005]);
+pub(super) const CARBON: Mat = (M_TRIM, [0.022, 0.022, 0.025]);
+pub(super) const WHITE: Mat = (M_COAT, [0.62, 0.62, 0.60]);
+pub(super) const ACCENT: Mat = (M_COAT, [0.80, 0.16, 0.012]);
+pub(super) const STEEL: Mat = (M_RIM, [0.50, 0.50, 0.50]);
 
 /// Packs the lamp state into the body instance's `tint.w`. All inputs 0..1.
 pub fn lights(brake: f32, reverse: bool, night: f32) -> f32 {
@@ -41,17 +48,19 @@ struct Tri {
     c: [[f32; 3]; 3],
 }
 
-struct Kit {
+pub(super) struct Kit {
     t: Vec<Tri>,
     /// Also add everything reflected in x = 0.
-    mirror: bool,
+    pub(super) mirror: bool,
+    /// Added to the reference position paint carries, so the shader can tell bodies apart (see `livery`).
+    pub(super) rp_shift: Vec3,
 }
 
 impl Kit {
-    fn new(mirror: bool) -> Self {
-        Kit { t: Vec::new(), mirror }
+    pub(super) fn new(mirror: bool) -> Self {
+        Kit { t: Vec::new(), mirror, rp_shift: Vec3::ZERO }
     }
-    fn tri(&mut self, a: Vec3, b: Vec3, c: Vec3, m: Mat) {
+    pub(super) fn tri(&mut self, a: Vec3, b: Vec3, c: Vec3, m: Mat) {
         if (b - a).cross(c - a).length() < 1e-7 {
             return;
         }
@@ -62,7 +71,7 @@ impl Kit {
         }
     }
     /// Quad turned to face along `hint`.
-    fn quad(&mut self, p: [Vec3; 4], hint: Vec3, m: Mat) {
+    pub(super) fn quad(&mut self, p: [Vec3; 4], hint: Vec3, m: Mat) {
         let n = (p[2] - p[0]).cross(p[3] - p[1]);
         let q = if n.dot(hint) >= 0.0 { p } else { [p[3], p[2], p[1], p[0]] };
         // split across the shorter diagonal
@@ -75,7 +84,7 @@ impl Kit {
         }
     }
     /// Six-sided block: four corners of one face, then the matching four of the opposite face.
-    fn hexa(&mut self, a: [Vec3; 4], b: [Vec3; 4], m: Mat) {
+    pub(super) fn hexa(&mut self, a: [Vec3; 4], b: [Vec3; 4], m: Mat) {
         let mid = (a.iter().sum::<Vec3>() + b.iter().sum::<Vec3>()) / 8.0;
         let mut f = |p: [Vec3; 4]| {
             let c = (p[0] + p[1] + p[2] + p[3]) * 0.25;
@@ -88,12 +97,12 @@ impl Kit {
             f([a[i], a[j], b[j], b[i]]);
         }
     }
-    fn bx(&mut self, c: Vec3, h: Vec3, q: Quat, m: Mat) {
+    pub(super) fn bx(&mut self, c: Vec3, h: Vec3, q: Quat, m: Mat) {
         let f = |z: f32| [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)].map(|(x, y)| c + q * (h * vec3(x, y, z)));
         self.hexa(f(-1.0), f(1.0), m);
     }
     /// Convex outline pushed along `ext`.
-    fn prism(&mut self, o: &[Vec3], ext: Vec3, m: Mat) {
+    pub(super) fn prism(&mut self, o: &[Vec3], ext: Vec3, m: Mat) {
         let mid = o.iter().sum::<Vec3>() / o.len() as f32;
         for i in 0..o.len() {
             let (a, b) = (o[i], o[(i + 1) % o.len()]);
@@ -105,7 +114,7 @@ impl Kit {
         }
     }
     /// Cone / cylinder from a to b. `caps`: 1 = at a, 2 = at b, 3 = both; `inside` = face inwards.
-    fn cyl(&mut self, a: Vec3, b: Vec3, r: [f32; 2], n: usize, caps: u8, inside: bool, m: Mat) {
+    pub(super) fn cyl(&mut self, a: Vec3, b: Vec3, r: [f32; 2], n: usize, caps: u8, inside: bool, m: Mat) {
         let d = (b - a).normalize();
         let u = d.any_orthonormal_vector();
         let v = d.cross(u);
@@ -126,13 +135,13 @@ impl Kit {
             }
         }
     }
-    fn tube(&mut self, pts: &[Vec3], r: f32, m: Mat) {
+    pub(super) fn tube(&mut self, pts: &[Vec3], r: f32, m: Mat) {
         for w in pts.windows(2) {
             self.cyl(w[0], w[1], [r, r], 6, 3, false, m);
         }
     }
     /// Lettering panel; p = bottom-left, bottom-right, top-right, top-left as read.
-    fn text(&mut self, p: [Vec3; 4], id: f32) {
+    pub(super) fn text(&mut self, p: [Vec3; 4], id: f32) {
         self.text_part(p, id, 0.0, 1.0);
     }
     /// The slice u0..u1 of a lettering panel.
@@ -143,7 +152,7 @@ impl Kit {
     }
 
     /// Warp to body space, work out normals (smooth across bends gentler than `crease_deg`), emit.
-    fn finish(self, warp: &dyn Fn(Vec3) -> Vec3, crease_deg: f32) -> MeshBuilder {
+    pub(super) fn finish(self, warp: &dyn Fn(Vec3) -> Vec3, crease_deg: f32) -> MeshBuilder {
         let cc = crease_deg.to_radians().cos();
         let key = |p: Vec3, m: f32| [(p.x * 2000.0).round() as i32, (p.y * 2000.0).round() as i32, (p.z * 2000.0).round() as i32, m as i32];
         let mut at: HashMap<[i32; 4], Vec<Vec3>> = HashMap::new();
@@ -166,7 +175,7 @@ impl Kit {
                         s += *o;
                     }
                 }
-                let c = if t.m == M_PAINT { t.p[k].to_array() } else { t.c[k] };
+                let c = if t.m == M_PAINT { (t.p[k] + self.rp_shift).to_array() } else { t.c[k] };
                 mb.idx.push(mb.verts.len() as u32);
                 mb.verts.push(Vertex { pos: w[k].to_array(), nrm: s.try_normalize().unwrap_or(fnm).to_array(), col: [c[0], c[1], c[2], t.m] });
             }
@@ -176,28 +185,28 @@ impl Kit {
 }
 
 /// Sheet of points [column][row].
-struct Grid {
-    p: Vec<Vec<Vec3>>,
+pub(super) struct Grid {
+    pub(super) p: Vec<Vec<Vec3>>,
     /// Panels face away from this point (given the panel's own centre).
-    core: fn(Vec3) -> Vec3,
+    pub(super) core: fn(Vec3) -> Vec3,
 }
 
 impl Grid {
-    fn at(&self, c: f32, r: f32) -> Vec3 {
+    pub(super) fn at(&self, c: f32, r: f32) -> Vec3 {
         let ci = (c as usize).min(self.p.len() - 2);
         let ri = (r as usize).min(self.p[0].len() - 2);
         let (u, v) = (c - ci as f32, r - ri as f32);
         self.p[ci][ri].lerp(self.p[ci + 1][ri], u).lerp(self.p[ci][ri + 1].lerp(self.p[ci + 1][ri + 1], u), v)
     }
-    fn cell(&self, c: usize, r: usize) -> [Vec3; 4] {
+    pub(super) fn cell(&self, c: usize, r: usize) -> [Vec3; 4] {
         [self.p[c][r], self.p[c + 1][r], self.p[c + 1][r + 1], self.p[c][r + 1]]
     }
-    fn out(&self, q: &[Vec3; 4]) -> Vec3 {
+    pub(super) fn out(&self, q: &[Vec3; 4]) -> Vec3 {
         let m = (q[0] + q[1] + q[2] + q[3]) * 0.25;
         let n = (q[2] - q[0]).cross(q[3] - q[1]).normalize_or_zero();
         if n.dot(m - (self.core)(m)) < 0.0 { -n } else { n }
     }
-    fn emit(&self, k: &mut Kit, f: &dyn Fn(usize, usize) -> Option<Mat>) {
+    pub(super) fn emit(&self, k: &mut Kit, f: &dyn Fn(usize, usize) -> Option<Mat>) {
         for c in 0..self.p.len() - 1 {
             for r in 0..self.p[0].len() - 1 {
                 if let Some(m) = f(c, r) {
@@ -208,7 +217,7 @@ impl Grid {
         }
     }
     /// The same sheet seen from the other side.
-    fn emit_inside(&self, k: &mut Kit, f: &dyn Fn(usize, usize) -> Option<Mat>) {
+    pub(super) fn emit_inside(&self, k: &mut Kit, f: &dyn Fn(usize, usize) -> Option<Mat>) {
         for c in 0..self.p.len() - 1 {
             for r in 0..self.p[0].len() - 1 {
                 if let Some(m) = f(c, r) {
@@ -220,7 +229,7 @@ impl Grid {
         }
     }
     /// Sink cells cs x rs by `d`: a floor plus the walls around it.
-    fn sink(&self, k: &mut Kit, cs: (usize, usize), rs: (usize, usize), d: f32, floor: Option<Mat>, wall: Mat) {
+    pub(super) fn sink(&self, k: &mut Kit, cs: (usize, usize), rs: (usize, usize), d: f32, floor: Option<Mat>, wall: Mat) {
         let mut n = Vec3::ZERO;
         for c in cs.0..cs.1 {
             for r in rs.0..rs.1 {
@@ -267,22 +276,43 @@ const NOSE: f32 = -0.79;
 const TAIL: f32 = 3.25;
 
 /// Piecewise-linear lookup, extrapolating at both ends.
-fn pl(x: f32, k: &[(f32, f32)]) -> f32 {
+pub(super) fn pl(x: f32, k: &[(f32, f32)]) -> f32 {
     let n = k.len();
     let i = (1..n - 1).find(|&i| x < k[i].0).unwrap_or(n - 1);
     let (a, b) = (k[i - 1], k[i]);
     a.1 + (b.1 - a.1) * (x - a.0) / (b.0 - a.0)
 }
 
-fn warp(def: &CarDef) -> impl Fn(Vec3) -> Vec3 + '_ {
+/// The proportions a body is authored at.
+pub(super) struct Ref {
+    pub width: f32,
+    pub tire: f32,
+    pub wheelbase: f32,
+    pub nose: f32,
+    pub tail: f32,
+    pub height: f32,
+    /// half the length of a wheel arch: it keeps its shape round the tyre
+    pub arch: f32,
+    /// height up to which the body scales with the tyre, not the roof
+    pub belt: f32,
+}
+const HATCH: Ref = Ref { width: RW, tire: RR, wheelbase: WB, nose: NOSE, tail: TAIL, height: 1.43, arch: 0.53, belt: 0.80 };
+
+/// Reference space -> body space (origin at the centre of mass).
+pub(super) fn warp_ref<'a>(def: &'a CarDef, r: &'a Ref) -> impl Fn(Vec3) -> Vec3 + 'a {
     let [w, h, l] = def.body.size;
-    let s = def.tires.radius / RR;
+    let s = def.tires.radius / r.tire;
     let (zf, zr) = (-def.body.cg_to_front_axle, -def.body.cg_to_front_axle + def.body.wheelbase);
     let zc = (zf + zr) * 0.5 - 0.03;
-    let zk = [(NOSE, zc - l * 0.5), (-0.53, zf - 0.53 * s), (0.53, zf + 0.53 * s), (WB - 0.53, zr - 0.53 * s), (WB + 0.53, zr + 0.53 * s), (TAIL, zc + l * 0.5)];
-    let yk = [(0.0, 0.0), (0.80, 0.80 * s), (1.43, h)];
-    let (sx, cg) = (w / RW, def.body.cg_height);
+    let a = r.arch;
+    let zk = [(r.nose, zc - l * 0.5), (-a, zf - a * s), (a, zf + a * s), (r.wheelbase - a, zr - a * s), (r.wheelbase + a, zr + a * s), (r.tail, zc + l * 0.5)];
+    let yk = [(0.0, 0.0), (r.belt, r.belt * s), (r.height, h)];
+    let (sx, cg) = (w / r.width, def.body.cg_height);
     move |p: Vec3| vec3(p.x * sx, pl(p.y, &yk) - cg, pl(p.z, &zk))
+}
+
+fn warp(def: &CarDef) -> impl Fn(Vec3) -> Vec3 + '_ {
+    warp_ref(def, &HATCH)
 }
 
 // ------------------------------------------------------------------ the shape
@@ -478,10 +508,16 @@ fn flare(k: &mut Kit, z0: f32, top: f32) {
 
 /// Outside of the car without any glass. Draw `build_glass` after it, alpha blended.
 pub fn build_body(def: &CarDef) -> MeshBuilder {
+    if def.body.style.is_truck() {
+        return super::truck::build_body(def);
+    }
+    let rally = def.body.style == BodyStyle::Rally;
     let s = shape();
     let v = vec3;
-    let n = s.shell.p.len();
     let mut k = Kit::new(true);
+    if !rally {
+        k.rp_shift = LIVERY_STREET;
+    }
 
     // ---- panels
     let tl = s.tail;
@@ -497,7 +533,7 @@ pub fn build_body(def: &CarDef) -> MeshBuilder {
         }
         Some(if r == 0 || (r == 1 && c >= tl) { CARBON } else { PAINT })
     });
-    s.hood.emit(&mut k, &|c, r| if c == 2 && (r == 2 || r == 3) { None } else { Some(PAINT) });
+    s.hood.emit(&mut k, &|c, r| if rally && c == 2 && (r == 2 || r == 3) { None } else { Some(PAINT) });
     s.roof.emit(&mut k, &|_, _| Some(PAINT));
     let nf = s.screen.p.len() - 1;
     s.screen.emit(&mut k, &|c, r| match (c, r) {
@@ -527,8 +563,10 @@ pub fn build_body(def: &CarDef) -> MeshBuilder {
     s.shell.sink(&mut k, (0, 1), (3, 4), 0.05, Some(DARK), BLACK);
     s.shell.sink(&mut k, (2, 3), (1, 2), 0.07, Some(DARK), BLACK);
     s.shell.sink(&mut k, (tl, tl + 1), (1, 2), 0.04, Some(DARK), BLACK);
-    s.hood.sink(&mut k, (2, 3), (2, 4), 0.03, Some(DARK), BLACK);
-    for i in 0..4 {
+    if rally {
+        s.hood.sink(&mut k, (2, 3), (2, 4), 0.03, Some(DARK), BLACK);
+    }
+    for i in 0..if rally { 4 } else { 0 } {
         let r = 2.25 + i as f32 * 0.46;
         let (a, b) = (s.hood.at(2.02, r), s.hood.at(2.98, r));
         let q = Quat::from_rotation_z((b.y - a.y).atan2(b.x - a.x)) * Quat::from_rotation_x(0.35);
@@ -593,13 +631,10 @@ pub fn build_body(def: &CarDef) -> MeshBuilder {
             };
             k.quad([c, t(i), t(i + 1), c], Vec3::X, DARK);
         }
-        // mudflap
-        let z = z0 + 0.43;
-        k.hexa(
-            [v(0.66, 0.055, z + 0.05), v(0.925, 0.055, z + 0.05), v(0.925, 0.055, z + 0.065), v(0.66, 0.055, z + 0.065)],
-            [v(0.66, 0.33, z), v(0.925, 0.33, z), v(0.925, 0.33, z + 0.015), v(0.66, 0.33, z + 0.015)],
-            (M_TRIM, [0.03, 0.03, 0.033]),
-        );
+        // mud flap bracket: the flap itself is its own mesh and swings (see `build_flap`)
+        if rally {
+            k.bx(v(0.7925, FLAP_TOP + 0.012, z0 + FLAP_Z), v(0.14, 0.012, 0.02), Quat::IDENTITY, CARBON);
+        }
     }
     k.hexa(
         [v(0.70, 0.135, 0.46), v(0.89, 0.15, 0.50), v(0.895, 0.15, 2.06), v(0.70, 0.135, 2.10)],
@@ -611,12 +646,26 @@ pub fn build_body(def: &CarDef) -> MeshBuilder {
     k.quad([fl(0.46, 0.45), fl(0.80, 0.45), fl(0.80, 2.09), fl(0.46, 2.09)], -Vec3::Y, DARK);
 
     // ---- splitter and corner planes
+    if rally {
+        // sump guard: a bare alloy plate under the nose, and a tow strap
+        k.hexa(
+            [v(0.0, 0.10, -0.80), v(0.50, 0.10, -0.78), v(0.50, 0.11, 0.30), v(0.0, 0.11, 0.30)],
+            [v(0.0, 0.118, -0.80), v(0.50, 0.118, -0.78), v(0.50, 0.128, 0.30), v(0.0, 0.128, 0.30)],
+            (M_RIM, [0.30, 0.30, 0.31]),
+        );
+        // bonnet pins
+        for r in [0.6f32, 4.4] {
+            let p = s.hood.at(3.35, r);
+            k.cyl(p - Vec3::Y * 0.004, p + Vec3::Y * 0.010, [0.014, 0.012], 8, 2, false, STEEL);
+            k.tube(&[p + v(0.0, 0.012, -0.018), p + v(0.0, 0.012, 0.018)], 0.003, ACCENT);
+        }
+    }
     let sp = [(0.0, -0.845), (0.42, -0.835), (0.70, -0.755), (0.865, -0.60), (0.865, -0.45), (0.0, -0.45)].map(|p| v(p.0, 0.135, p.1));
     k.prism(&sp, Vec3::Y * 0.022, CARBON);
     k.hexa(
         [v(0.855, 0.15, -0.64), v(0.872, 0.15, -0.62), v(0.872, 0.15, -0.44), v(0.855, 0.15, -0.44)],
         [v(0.855, 0.19, -0.62), v(0.872, 0.19, -0.60), v(0.872, 0.27, -0.44), v(0.855, 0.27, -0.44)],
-        ACCENT,
+        if rally { ACCENT } else { CARBON },
     );
     k.hexa(
         [v(0.66, 0.425, -0.70), v(0.76, 0.425, -0.70), v(0.90, 0.455, -0.50), v(0.80, 0.455, -0.50)],
@@ -641,6 +690,26 @@ pub fn build_body(def: &CarDef) -> MeshBuilder {
         k.bx(v(p.x + 0.004, p.y - 0.035, z), v(0.014, 0.012, 0.065), Quat::IDENTITY, CARBON);
     }
 
+    if rally {
+        rally_wing_and_scoop(&mut k);
+    } else {
+        // a small lip over the tailgate glass
+        k.hexa(
+            [v(0.0, 1.355, 2.84), v(0.60, 1.335, 2.80), v(0.58, 1.32, 2.95), v(0.0, 1.335, 2.99)],
+            [v(0.0, 1.385, 2.84), v(0.60, 1.36, 2.80), v(0.58, 1.34, 2.97), v(0.0, 1.355, 3.01)],
+            PAINT,
+        );
+        k.hexa(
+            [v(0.0, 1.343, 2.99), v(0.13, 1.34, 2.985), v(0.13, 1.34, 3.002), v(0.0, 1.343, 3.008)],
+            [v(0.0, 1.353, 2.99), v(0.13, 1.35, 2.985), v(0.13, 1.35, 3.0), v(0.0, 1.353, 3.006)],
+            (M_TAIL, [1.0, 0.0, 0.0]),
+        );
+    }
+    finish_hatch(k, &s, def, rally)
+}
+
+fn rally_wing_and_scoop(k: &mut Kit) {
+    let v = vec3;
     // ---- rear wing
     let wx = 0.715;
     k.hexa(
@@ -682,6 +751,11 @@ pub fn build_body(def: &CarDef) -> MeshBuilder {
         PAINT,
     );
     k.quad([v(0.0, 1.412, 1.272), v(0.172, 1.408, 1.301), v(0.146, 1.472, 1.338), v(0.0, 1.481, 1.315)], -Vec3::Z, DARK);
+}
+
+fn finish_hatch(mut k: Kit, s: &Shape, def: &CarDef, rally: bool) -> MeshBuilder {
+    let v = vec3;
+    let n = s.shell.p.len();
 
     // ---- diffuser, plate recess, tow loops
     k.hexa(
@@ -701,8 +775,10 @@ pub fn build_body(def: &CarDef) -> MeshBuilder {
         [v(0.0, 0.565, 3.18), v(0.40, 0.565, 3.17), v(0.40, 0.565, 3.222), v(0.0, 0.565, 3.238)],
         CARBON,
     );
-    k.bx(v(0.50, 0.375, 3.235), v(0.016, 0.045, 0.02), Quat::IDENTITY, ACCENT);
-    k.bx(v(0.40, 0.30, -0.785), v(0.016, 0.045, 0.025), Quat::IDENTITY, ACCENT);
+    if rally {
+        k.bx(v(0.50, 0.375, 3.235), v(0.016, 0.045, 0.02), Quat::IDENTITY, ACCENT);
+        k.bx(v(0.40, 0.30, -0.785), v(0.016, 0.045, 0.025), Quat::IDENTITY, ACCENT);
+    }
     // wipers
     let (a, b) = (s.hood.p[0][5] + v(0.02, 0.014, 0.03), s.hood.at(2.6, 5.0) + v(0.0, 0.02, 0.04));
     k.tube(&[a, b], 0.007, BLACK);
@@ -728,7 +804,7 @@ pub fn build_body(def: &CarDef) -> MeshBuilder {
         let p = pts[i - 1].lerp(pts[i], (x.abs() - pts[i - 1].x) / (pts[i].x - pts[i - 1].x));
         v(x, p.y, p.z) + v(0.0, 0.006, -0.006)
     };
-    for (u, x0, x1) in [(0.0, 0.24, 0.0), (0.5, 0.0, -0.24)] {
+    for (u, x0, x1) in if rally { vec![(0.0, 0.24, 0.0), (0.5, 0.0, -0.24)] } else { vec![] } {
         k.text_part([strip(x0, 0.12), strip(x1, 0.12), strip(x1, 0.88), strip(x0, 0.88)], 0.0, u, u + 0.5);
     }
     let (z0, z1) = (s.shell.at((n - 1) as f32, 5.3).z + 0.016, s.shell.at((n - 1) as f32, 5.7).z + 0.016);
@@ -739,6 +815,9 @@ pub fn build_body(def: &CarDef) -> MeshBuilder {
 
 /// All window glass. Outside faces only, so it never blocks the view from within.
 pub fn build_glass(def: &CarDef) -> MeshBuilder {
+    if def.body.style.is_truck() {
+        return super::truck::build_glass(def);
+    }
     let s = shape();
     let mut k = Kit::new(true);
     let nf = s.screen.p.len() - 1;
@@ -756,8 +835,14 @@ pub fn build_glass(def: &CarDef) -> MeshBuilder {
     k.finish(&warp(def), 40.0)
 }
 
-/// Everything inside, except the steering wheel.
+/// Everything inside, except the steering wheel. Only drawn from the driver's seat: see `build_interior_lite`.
 pub fn build_interior(def: &CarDef) -> MeshBuilder {
+    if def.body.style.is_truck() {
+        return super::truck::build_interior(def, false);
+    }
+    if def.body.style == BodyStyle::Street {
+        return street_interior(def);
+    }
     let s = shape();
     let v = vec3;
     let mut k = Kit::new(true);
@@ -860,9 +945,31 @@ pub fn build_interior(def: &CarDef) -> MeshBuilder {
         cloth,
     );
 
+    // door cards: bare carbon panels with a pull strap, and the window net on the driver's door
+    for (z0, z1) in [(0.62f32, 1.60f32)] {
+        let p = side(0.5 * (z0 + z1));
+        let x = p[4].x - 0.05;
+        k.quad([v(x, 0.30, z0), v(x, 0.30, z1), v(x, 0.92, z1), v(x, 0.92, z0)], -Vec3::X, CARBON);
+        k.bx(v(x - 0.01, 0.80, 1.20), v(0.006, 0.012, 0.12), Quat::IDENTITY, orange);
+    }
+    // pedal box, foot rest
+    for (x, w) in [(0.46f32, 0.05f32)] {
+        k.bx(v(x, 0.38, 0.64), v(w, 0.05, 0.006), Quat::from_rotation_x(0.45), STEEL);
+    }
+
     // ---- one-sided: the driver sits on the left
     k.mirror = false;
     let dx = -0.36;
+    for (x, w) in [(-0.46f32, 0.03f32), (-0.36, 0.04), (-0.26, 0.05)] {
+        k.bx(v(x, 0.36, 0.62), v(w, 0.045, 0.006), Quat::from_rotation_x(0.5), STEEL);
+    }
+    // fire extinguisher on the tunnel, intercom box, rear-view mirror on the cage
+    k.cyl(v(-0.05, 0.32, 1.50), v(-0.05, 0.32, 1.86), [0.05, 0.05], 12, 3, false, (M_COAT, [0.55, 0.02, 0.01]));
+    k.bx(v(0.05, 0.36, 1.48), v(0.04, 0.03, 0.05), Quat::IDENTITY, DARK);
+    k.bx(v(0.0, 1.32, 1.02), v(0.11, 0.028, 0.01), Quat::IDENTITY, DARK);
+    k.tube(&[v(0.0, 1.355, 1.20), v(0.0, 1.34, 1.03)], 0.007, DARK);
+    // co-driver's pace-note book on the dash and footrest
+    k.bx(v(0.30, 0.50, 0.70), v(0.16, 0.01, 0.10), Quat::from_rotation_x(0.6), STEEL);
     // instrument pod
     k.hexa(
         [v(dx - 0.15, 0.90, 0.70), v(dx + 0.15, 0.90, 0.70), v(dx + 0.15, 0.90, 0.85), v(dx - 0.15, 0.90, 0.85)],
@@ -902,8 +1009,160 @@ pub fn build_interior(def: &CarDef) -> MeshBuilder {
     k.finish(&warp(def), 30.0)
 }
 
+/// What you see of the cabin through the windows from outside: dark linings, seats and dash, a few
+/// hundred triangles. The full interior is drawn only from the driver's seat.
+pub fn build_interior_lite(def: &CarDef) -> MeshBuilder {
+    if def.body.style.is_truck() {
+        return super::truck::build_interior(def, true);
+    }
+    let s = shape();
+    let v = vec3;
+    let mut k = Kit::new(true);
+    let lining = (M_CABIN, [0.03, 0.03, 0.033]);
+    let nf = s.screen.p.len() - 1;
+    s.roof.emit_inside(&mut k, &|_, _| Some(lining));
+    s.screen.emit_inside(&mut k, &|c, r| if r == 1 && c < nf - 1 { None } else { Some(lining) });
+    s.cabin.emit_inside(&mut k, &|c, r| if r == 1 && matches!(c, 1 | 2 | 4 | 5) { None } else { Some(lining) });
+    s.rear.emit_inside(&mut k, &|c, r| if r == 1 && c < 2 { None } else { Some(lining) });
+    k.quad([v(0.0, 0.24, 0.40), v(0.85, 0.24, 0.40), v(0.85, 0.24, 3.0), v(0.0, 0.24, 3.0)], Vec3::Y, lining);
+    k.hexa(
+        [v(0.0, 0.62, 0.48), v(0.80, 0.62, 0.48), v(0.80, 0.64, 0.80), v(0.0, 0.64, 0.80)],
+        [v(0.0, 1.0, 0.40), v(0.78, 0.97, 0.52), v(0.75, 0.83, 0.88), v(0.0, 0.835, 0.88)],
+        lining,
+    );
+    let seat = (M_CABIN, if def.body.style == BodyStyle::Rally { [0.018, 0.035, 0.11] } else { [0.03, 0.03, 0.032] });
+    for x in [0.36f32] {
+        k.bx(v(x, 0.40, 1.42), v(0.21, 0.07, 0.24), Quat::IDENTITY, seat);
+        k.bx(v(x, 0.82, 1.74), v(0.20, 0.38, 0.06), Quat::from_rotation_x(-0.12), seat);
+    }
+    if def.body.style == BodyStyle::Rally {
+        let cage = (M_CABIN, [0.20, 0.20, 0.205]);
+        k.tube(&[v(0.72, 0.26, 1.74), v(0.74, 0.95, 1.72), v(0.54, 1.34, 1.74), v(0.0, 1.37, 1.74)], 0.022, cage);
+        k.tube(&[v(0.72, 0.26, 0.64), v(0.725, 0.93, 0.66), v(0.525, 1.325, 1.235), v(0.54, 1.34, 1.74)], 0.02, cage);
+    } else {
+        k.bx(v(0.36, 0.42, 2.35), v(0.40, 0.08, 0.24), Quat::IDENTITY, seat);
+        k.bx(v(0.36, 0.78, 2.58), v(0.40, 0.30, 0.06), Quat::from_rotation_x(-0.18), seat);
+    }
+    k.finish(&warp(def), 30.0)
+}
+
+/// The road car's cabin: proper seats with headrests, a rear bench, soft dash, centre stack, no cage.
+fn street_interior(def: &CarDef) -> MeshBuilder {
+    let s = shape();
+    let v = vec3;
+    let mut k = Kit::new(true);
+    let lining = (M_CABIN, [0.11, 0.105, 0.10]);
+    let soft = (M_CABIN, [0.035, 0.034, 0.036]);
+    let leather = (M_CABIN, [0.05, 0.022, 0.012]);
+    let alu = (M_RIM, [0.30, 0.30, 0.31]);
+    let nf = s.screen.p.len() - 1;
+    s.roof.emit_inside(&mut k, &|_, _| Some((M_CABIN, [0.16, 0.155, 0.15])));
+    s.screen.emit_inside(&mut k, &|c, r| if r == 1 && c < nf - 1 { None } else { Some(lining) });
+    s.cabin.emit_inside(&mut k, &|c, r| if r == 1 && matches!(c, 1 | 2 | 4 | 5) { None } else { Some(lining) });
+    s.rear.emit_inside(&mut k, &|c, r| if r == 1 && c < 2 { None } else { Some(lining) });
+    let (a, b) = (s.nose, s.tail);
+    s.shell.emit_inside(&mut k, &|c, r| if c >= a + 14 && c <= b + 3 && r < 7 { Some(soft) } else { None });
+    // carpet, firewall, boot floor
+    k.quad([v(0.0, 0.26, 0.40), v(0.85, 0.26, 0.40), v(0.85, 0.26, 3.0), v(0.0, 0.26, 3.0)], Vec3::Y, (M_CABIN, [0.02, 0.02, 0.021]));
+    k.quad([v(0.0, 0.2, 0.51), v(0.87, 0.2, 0.51), v(0.87, 0.95, 0.51), v(0.0, 0.95, 0.51)], Vec3::Z, soft);
+    // door cards: armrest, pull, speaker grille, a strip of trim
+    for (z0, z1) in [(0.62, 1.60), (1.66, 2.36)] {
+        let p = side(0.5 * (z0 + z1));
+        let x = p[4].x - 0.06;
+        k.hexa(
+            [v(x, 0.66, z0 + 0.05), v(x, 0.66, z1 - 0.05), v(x, 0.70, z1 - 0.05), v(x, 0.70, z0 + 0.05)],
+            [v(x - 0.07, 0.66, z0 + 0.05), v(x - 0.07, 0.66, z1 - 0.05), v(x - 0.07, 0.70, z1 - 0.05), v(x - 0.07, 0.70, z0 + 0.05)],
+            leather,
+        );
+        k.bx(v(x - 0.005, 0.86, 0.5 * (z0 + z1)), v(0.006, 0.012, (z1 - z0) * 0.42), Quat::IDENTITY, alu);
+        k.cyl(v(x, 0.42, z0 + 0.20), v(x - 0.012, 0.42, z0 + 0.20), [0.07, 0.07], 14, 2, false, (M_CABIN, [0.012, 0.012, 0.013]));
+    }
+    // dashboard: a soft top that rolls into the doors
+    let dash = soft;
+    k.quad([v(0.0, 1.003, 0.365), v(0.775, 0.972, 0.52), v(0.755, 0.945, 0.66), v(0.0, 0.960, 0.66)], Vec3::Y, dash);
+    k.quad([v(0.0, 0.960, 0.66), v(0.755, 0.945, 0.66), v(0.755, 0.915, 0.84), v(0.0, 0.925, 0.84)], Vec3::Y, dash);
+    k.quad([v(0.0, 0.925, 0.84), v(0.755, 0.915, 0.84), v(0.75, 0.83, 0.90), v(0.0, 0.835, 0.90)], v(0.0, 0.3, 1.0), dash);
+    k.quad([v(0.0, 0.835, 0.90), v(0.75, 0.83, 0.90), v(0.75, 0.64, 0.80), v(0.0, 0.64, 0.80)], Vec3::Z, dash);
+    k.quad([v(0.0, 0.64, 0.80), v(0.75, 0.64, 0.80), v(0.75, 0.62, 0.48), v(0.0, 0.62, 0.48)], -Vec3::Y, dash);
+    k.hexa(
+        [v(0.10, 0.80, 0.895), v(0.74, 0.80, 0.895), v(0.74, 0.80, 0.905), v(0.10, 0.80, 0.905)],
+        [v(0.10, 0.815, 0.893), v(0.74, 0.815, 0.893), v(0.74, 0.815, 0.903), v(0.10, 0.815, 0.903)],
+        alu,
+    );
+    // air vents at the ends of the dash
+    k.bx(v(0.68, 0.79, 0.905), v(0.05, 0.03, 0.006), Quat::IDENTITY, (M_CABIN, [0.008, 0.008, 0.009]));
+    // seats: bolstered fronts with headrests, a bench behind
+    for (sx, z) in [(0.36f32, 1.42f32)] {
+        k.hexa(
+            [v(sx - 0.22, 0.34, z - 0.24), v(sx + 0.22, 0.34, z - 0.24), v(sx + 0.22, 0.32, z + 0.24), v(sx - 0.22, 0.32, z + 0.24)],
+            [v(sx - 0.22, 0.50, z - 0.26), v(sx + 0.22, 0.50, z - 0.26), v(sx + 0.22, 0.46, z + 0.24), v(sx - 0.22, 0.46, z + 0.24)],
+            leather,
+        );
+        for q in [-1.0f32, 1.0] {
+            k.bx(v(sx + q * 0.20, 0.52, z), v(0.035, 0.05, 0.22), Quat::IDENTITY, leather);
+        }
+        k.hexa(
+            [v(sx - 0.22, 0.46, z + 0.20), v(sx + 0.22, 0.46, z + 0.20), v(sx + 0.22, 0.46, z + 0.30), v(sx - 0.22, 0.46, z + 0.30)],
+            [v(sx - 0.20, 1.02, z + 0.33), v(sx + 0.20, 1.02, z + 0.33), v(sx + 0.20, 1.02, z + 0.42), v(sx - 0.20, 1.02, z + 0.42)],
+            leather,
+        );
+        k.bx(v(sx, 1.10, z + 0.40), v(0.12, 0.07, 0.045), Quat::from_rotation_x(-0.15), leather);
+        k.tube(&[v(sx - 0.06, 1.02, z + 0.38), v(sx - 0.06, 1.06, z + 0.39)], 0.006, alu);
+        k.tube(&[v(sx + 0.06, 1.02, z + 0.38), v(sx + 0.06, 1.06, z + 0.39)], 0.006, alu);
+    }
+    k.hexa(
+        [v(0.0, 0.32, 2.10), v(0.74, 0.32, 2.10), v(0.74, 0.32, 2.55), v(0.0, 0.32, 2.55)],
+        [v(0.0, 0.50, 2.08), v(0.74, 0.50, 2.08), v(0.74, 0.48, 2.55), v(0.0, 0.48, 2.55)],
+        leather,
+    );
+    k.hexa(
+        [v(0.0, 0.48, 2.48), v(0.74, 0.48, 2.48), v(0.74, 0.48, 2.60), v(0.0, 0.48, 2.60)],
+        [v(0.0, 0.98, 2.62), v(0.72, 0.98, 2.62), v(0.72, 0.98, 2.72), v(0.0, 0.98, 2.72)],
+        leather,
+    );
+    // ---- one-sided
+    k.mirror = false;
+    let dx = -0.36;
+    // binnacle with two dials
+    k.hexa(
+        [v(dx - 0.17, 0.90, 0.72), v(dx + 0.17, 0.90, 0.72), v(dx + 0.17, 0.90, 0.88), v(dx - 0.17, 0.90, 0.88)],
+        [v(dx - 0.16, 1.00, 0.70), v(dx + 0.16, 1.00, 0.70), v(dx + 0.16, 0.99, 0.83), v(dx - 0.16, 0.99, 0.83)],
+        dash,
+    );
+    for x in [-0.075f32, 0.075] {
+        let c = v(dx + x, 0.935, 0.86);
+        k.cyl(c, c + v(0.0, 0.01, 0.006), [0.058, 0.055], 18, 2, false, (M_CABIN, [0.006, 0.006, 0.007]));
+        k.cyl(c + v(0.0, 0.004, 0.003), c + v(0.0, 0.012, 0.007), [0.060, 0.060], 18, 0, true, alu);
+        k.bx(c + v(0.018, 0.016, 0.009), v(0.03, 0.002, 0.001), Quat::from_rotation_z(0.6), (M_CABIN, [0.8, 0.18, 0.02]));
+    }
+    k.cyl(v(dx, 0.80, 0.80), v(dx, 0.865, 0.975), [0.035, 0.03], 8, 0, false, soft);
+    // centre stack: screen, climate knobs, gear lever in a leather boot
+    k.hexa(
+        [v(-0.13, 0.30, 0.80), v(0.13, 0.30, 0.80), v(0.13, 0.30, 1.30), v(-0.13, 0.30, 1.30)],
+        [v(-0.11, 0.86, 0.86), v(0.11, 0.86, 0.86), v(0.10, 0.48, 1.30), v(-0.10, 0.48, 1.30)],
+        soft,
+    );
+    k.bx(v(0.0, 0.89, 0.86), v(0.10, 0.06, 0.008), Quat::from_rotation_x(-0.2), (M_CABIN, [0.01, 0.03, 0.05]));
+    for x in [-0.06f32, 0.0, 0.06] {
+        k.cyl(v(x, 0.70, 0.905), v(x, 0.695, 0.93), [0.018, 0.016], 10, 2, false, alu);
+    }
+    k.cyl(v(0.0, 0.55, 1.10), v(0.0, 0.58, 1.10), [0.05, 0.03], 8, 0, false, leather);
+    k.tube(&[v(0.0, 0.57, 1.10), v(0.0, 0.66, 1.08)], 0.01, alu);
+    k.cyl(v(0.0, 0.66, 1.08), v(0.0, 0.70, 1.08), [0.024, 0.02], 10, 2, false, leather);
+    // rear-view mirror and pedals
+    k.tube(&[v(0.0, 1.38, 0.98), v(0.0, 1.33, 0.99)], 0.008, soft);
+    k.bx(v(0.0, 1.31, 1.0), v(0.12, 0.03, 0.012), Quat::IDENTITY, soft);
+    for (x, w) in [(-0.46f32, 0.03f32), (-0.36, 0.04), (-0.26, 0.05)] {
+        k.bx(v(x, 0.36, 0.62), v(w, 0.04, 0.006), Quat::from_rotation_x(0.5), alu);
+    }
+    k.finish(&warp(def), 30.0)
+}
+
 /// Four-lamp pod for the bonnet; show it at night. Uses the body's matrix and tint.
 pub fn build_lightpod(def: &CarDef) -> MeshBuilder {
+    if def.body.style != BodyStyle::Rally {
+        return MeshBuilder::default();
+    }
     let s = shape();
     let v = vec3;
     let mut k = Kit::new(true);
@@ -976,6 +1235,9 @@ pub fn build_steering_wheel(_def: &CarDef) -> MeshBuilder {
 
 /// Where the steering wheel sits (body space) and how far its face tilts up, in radians.
 pub fn steering_wheel_mount(def: &CarDef) -> (Vec3, f32) {
+    if def.body.style.is_truck() {
+        return super::truck::steering_wheel_mount(def);
+    }
     (warp(def)(vec3(-0.36, 0.885, 1.02)), 0.36)
 }
 
@@ -987,12 +1249,66 @@ pub fn steering_wheel_matrix(def: &CarDef, angle: f32) -> Mat4 {
 
 /// Driver's eyes, body space. Look along -Z.
 pub fn driver_eye(def: &CarDef) -> Vec3 {
+    if def.body.style.is_truck() {
+        return super::truck::driver_eye(def);
+    }
     warp(def)(vec3(-0.36, 1.145, 1.46))
 }
 
 /// Bonnet camera, body space.
 pub fn hood_eye(def: &CarDef) -> Vec3 {
+    if def.body.style.is_truck() {
+        return super::truck::hood_eye(def);
+    }
     warp(def)(vec3(0.0, 1.17, 0.36))
+}
+
+// ------------------------------------------------------------------ mud flaps
+/// One mud flap, hinged along its top edge at the origin and hanging down -Y, in body-space metres.
+/// Drawn four times (see `flap_hinges`), each swinging on its own.
+pub fn build_flap(def: &CarDef) -> MeshBuilder {
+    let Some(&Flap { len, width: w, .. }) = flap_hinges(def).first() else { return MeshBuilder::default() };
+    let mut k = Kit::new(false);
+    let rubber = (M_TRIM, [0.026, 0.026, 0.029]);
+    let t = 0.009;
+    // a stiff top strip, then the flap that thins and flares a little at the bottom
+    k.hexa(
+        [vec3(-w * 0.5, -len, -t), vec3(w * 0.5, -len, -t), vec3(w * 0.5, -len, t * 0.6), vec3(-w * 0.5, -len, t * 0.6)],
+        [vec3(-w * 0.47, -0.02, -t), vec3(w * 0.47, -0.02, -t), vec3(w * 0.47, -0.02, t), vec3(-w * 0.47, -0.02, t)],
+        rubber,
+    );
+    k.bx(vec3(0.0, -0.012, 0.0), vec3(w * 0.5, 0.012, t * 1.6), Quat::IDENTITY, (M_TRIM, [0.012, 0.012, 0.014]));
+    // a white logo block on the back face
+    k.bx(vec3(0.0, -len * 0.62, t * 0.7), vec3(w * 0.32, len * 0.10, 0.002), Quat::IDENTITY, (M_COAT, [0.50, 0.50, 0.48]));
+    k.finish(&|p| p, 30.0)
+}
+
+/// A mud flap's hinge (body space) and size in metres.
+#[derive(Clone, Copy, Debug)]
+pub struct Flap {
+    pub hinge: Vec3,
+    pub len: f32,
+    pub width: f32,
+}
+
+/// The mud flaps, in wheel order. Empty for cars without them.
+pub fn flap_hinges(def: &CarDef) -> Vec<Flap> {
+    match def.body.style {
+        BodyStyle::Street => Vec::new(),
+        BodyStyle::Pickup | BodyStyle::Raid => super::truck::flap_hinges(def),
+        BodyStyle::Rally => {
+            let wp = warp(def);
+            let w = 0.265 * def.body.size[0] / RW;
+            [(-1.0f32, 0.0f32), (1.0, 0.0), (-1.0, WB), (1.0, WB)]
+                .iter()
+                .map(|&(sx, z0)| {
+                    let top = wp(vec3(0.7925 * sx, FLAP_TOP, z0 + FLAP_Z));
+                    let bot = wp(vec3(0.7925 * sx, 0.055, z0 + FLAP_Z));
+                    Flap { hinge: top, len: top.y - bot.y, width: w }
+                })
+                .collect()
+        }
+    }
 }
 
 // ------------------------------------------------------------------ wheel

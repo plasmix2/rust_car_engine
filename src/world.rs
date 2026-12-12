@@ -21,9 +21,9 @@ pub const SURF_GRASS: u8 = 2; // off road: grass / forest floor
 pub const SURF_ASPHALT: u8 = 3; // tarmac sections of the stage
 pub const SURF_MUD: u8 = 4; // boggy patches: slippery, draggy, deep ruts
 pub const SURF_SNOW: u8 = 5; // packed snow on the road, deep snow off it
-pub const SURF_GRIP: [f32; 6] = [0.72, 0.64, 0.52, 0.97, 0.40, 0.46]; // multiplier vs. dry asphalt
+pub const SURF_GRIP: [f32; 6] = [0.72, 0.64, 0.52, 0.97, 0.36, 0.46]; // multiplier vs. dry asphalt
 /// Rolling resistance each surface adds (sinking in, pushing material aside).
-pub const SURF_DRAG: [f32; 6] = [0.012, 0.030, 0.042, 0.010, 0.095, 0.050];
+pub const SURF_DRAG: [f32; 6] = [0.012, 0.030, 0.042, 0.010, 0.115, 0.050];
 /// Grip off the road in deep snow.
 const SNOW_DEEP_GRIP: f32 = 0.34;
 
@@ -871,8 +871,12 @@ impl Ground for World {
     }
 
     fn drag(&self, x: f32, z: f32) -> f32 {
-        let base = SURF_DRAG[self.surface(x, z) as usize];
-        base * (1.0 + 0.5 * self.wet) * (1.0 - 0.4 * self.deform.swept(x, z))
+        let s = self.surface(x, z);
+        if s == SURF_MUD {
+            // rain turns a bog to soup, and old ruts in mud are no easier going: the tyre sinks into them
+            return SURF_DRAG[4] * (1.0 + 0.25 * self.wet) * (1.0 - 0.1 * self.deform.swept(x, z));
+        }
+        SURF_DRAG[s as usize] * (1.0 + 0.5 * self.wet) * (1.0 - 0.4 * self.deform.swept(x, z))
     }
 
     fn grip(&self, x: f32, z: f32) -> f32 {

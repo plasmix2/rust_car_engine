@@ -21,6 +21,8 @@ pub mod car;
 pub mod hud;
 #[path = "render/nature.rs"]
 mod nature;
+#[path = "render/truck.rs"]
+mod truck;
 
 use geom::{Instance, MeshBuilder, Vertex};
 
@@ -182,6 +184,8 @@ pub struct SceneFx {
 
 /// Most other cars (ghost and other players) drawn at once.
 pub const MAX_OTHERS: usize = 16;
+/// Our car's instances: body, four wheels, steering wheel, four mud flaps. Other cars follow.
+const CAR_INSTS: usize = 10;
 
 const MAX_STONES: usize = 300;
 const RAIN_DROPS: u32 = 5000;
@@ -217,6 +221,16 @@ pub struct Renderer {
     glass: GpuMesh,
     interior: GpuMesh,
     lightpod: GpuMesh,
+    /// cabin seen from outside (the full interior is only drawn from the driver's seat)
+    interior_lite: GpuMesh,
+    /// one mud flap, drawn at each hinge
+    flap: GpuMesh,
+    flaps: Vec<car::Flap>,
+    /// swing of each flap: angle (rad, + = bottom swung back) and its rate
+    flap_swing: [(f32, f32); 4],
+    prev_vel: Vec3,
+    /// 0..1 how wet the car's paint is (rain, spray, puddles, mud)
+    pub car_wet: f32,
     steering: GpuMesh,
     car_def: CarDef,
     p_sh_mesh: wgpu::RenderPipeline,
@@ -685,6 +699,8 @@ impl Renderer {
         let glass = mesh_to_gpu(&device, &car::build_glass(car), "glass");
         let interior = mesh_to_gpu(&device, &car::build_interior(car), "interior");
         let lightpod = mesh_to_gpu(&device, &car::build_lightpod(car), "lightpod");
+        let interior_lite = mesh_to_gpu(&device, &car::build_interior_lite(car), "interior lite");
+        let flap = mesh_to_gpu(&device, &car::build_flap(car), "flap");
         let steering = mesh_to_gpu(&device, &car::build_steering_wheel(car), "steering");
         let wheel = mesh_to_gpu(&device, &car::build_wheel(car), "wheel");
         let stone = {
@@ -723,7 +739,7 @@ impl Renderer {
             })
             .collect();
         let dust_vb = device.create_buffer(&wgpu::BufferDescriptor { label: Some("dust"), size: (MAX_DUST * 6 * std::mem::size_of::<DustVert>()) as u64, usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
-        let car_inst = device.create_buffer(&wgpu::BufferDescriptor { label: Some("car instances"), size: ((6 + MAX_OTHERS) * std::mem::size_of::<Instance>()) as u64, usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+        let car_inst = device.create_buffer(&wgpu::BufferDescriptor { label: Some("car instances"), size: ((CAR_INSTS + MAX_OTHERS) * std::mem::size_of::<Instance>()) as u64, usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
 
         loading("ALMOST READY", 0.96);
         drop(loading);
@@ -758,6 +774,12 @@ impl Renderer {
             glass,
             interior,
             lightpod,
+            interior_lite,
+            flap,
+            flaps: car::flap_hinges(car),
+            flap_swing: [(0.0, 0.0); 4],
+            prev_vel: Vec3::ZERO,
+            car_wet: 0.0,
             steering,
             car_def: car.clone(),
             p_sh_mesh,
@@ -1066,6 +1088,9 @@ impl Renderer {
         self.glass = mesh_to_gpu(d, &car::build_glass(car), "glass");
         self.interior = mesh_to_gpu(d, &car::build_interior(car), "interior");
         self.lightpod = mesh_to_gpu(d, &car::build_lightpod(car), "lightpod");
+        self.interior_lite = mesh_to_gpu(d, &car::build_interior_lite(car), "interior lite");
+        self.flap = mesh_to_gpu(d, &car::build_flap(car), "flap");
+        self.flaps = car::flap_hinges(car);
         self.steering = mesh_to_gpu(d, &car::build_steering_wheel(car), "steering");
         self.wheel = mesh_to_gpu(d, &car::build_wheel(car), "wheel");
         self.car_def = car.clone();
@@ -1217,10 +1242,11 @@ impl Renderer {
             }
         }
         self.car_mud = (self.car_mud - dt * (0.002 + 0.010 * self.fx.rain) * (0.3 + v.min(30.0) / 30.0)).clamp(0.0, 1.0);
+        self.update_wet_and_flaps(s, dt);
         let back = s.rot * Vec3::Z;
         for w in &s.wheels {
             let rate = (w.slip_speed * 9.0 + (v - 8.0).max(0.0) * 0.8).min(70.0);
-            if !w.on_ground || w.surface > 1 || self.stones.len() >= MAX_STONES || self.rnd() > rate * dt {
+            if !w.on_ground || (w.surface > 1 && w.surface != crate::world::SURF_MUD) || self.stones.len() >= MAX_STONES || self.rnd() > rate * dt {
                 continue;
             }
             let (a, b, c, d) = (self.rnd() - 0.5, self.rnd(), self.rnd() - 0.5, self.rnd());
@@ -1254,6 +1280,56 @@ impl Renderer {
                     seed: e,
                 });
             }
+        }
+    }
+
+    /// The paint gets wet in rain, from spray off a wet road and from mud, and dries in the airflow.
+    /// The mud flaps swing like pendulums under the body's accelerations, bumps and the wind.
+    fn update_wet_and_flaps(&mut self, s: &VehicleState, dt: f32) {
+        let v = s.vel.length();
+        let fx = self.fx;
+        let mut gain = 0.09 * fx.rain + 0.035 * fx.wet * (v / 20.0).min(1.0);
+        for w in &s.wheels {
+            if w.on_ground && w.surface == crate::world::SURF_MUD {
+                gain += 0.03 * (0.3 + (v / 10.0).min(1.0));
+            }
+            if w.on_ground && w.surface == crate::world::SURF_SNOW {
+                gain += 0.004 * (v / 15.0).min(1.0);
+            }
+        }
+        let dry = (0.010 + 0.0012 * v.min(40.0)) * (1.0 - fx.rain).max(0.0) * (1.0 - 0.6 * fx.wet);
+        self.car_wet = (self.car_wet + dt * (gain * (1.05 - self.car_wet) - dry)).clamp(0.0, 1.0);
+
+        // ---- mud flaps
+        let acc = ((s.vel - self.prev_vel) / dt.max(1e-3)).clamp_length_max(60.0);
+        self.prev_vel = s.vel;
+        let inv = s.rot.inverse();
+        // what a hanging flap feels in the car's frame: gravity minus the body's acceleration
+        let g_b = inv * (Vec3::new(0.0, -9.81, 0.0) - acc);
+        let air = inv * -s.vel; // wind over the car, body space (+z = blowing towards the back)
+        for i in 0..self.flaps.len().min(4) {
+            let (mut th, mut om) = self.flap_swing[i];
+            let l = (self.flaps[i].len * 0.55).max(0.05);
+            let (sn, cs) = th.sin_cos();
+            // tangent of the swing (bottom moving back): body (0, sin, cos)
+            let tang = g_b.y * sn + g_b.z * cs;
+            let wind = air.z.max(0.0).powi(2) * 0.0045 * cs * cs;
+            // the tyre in front flings grit at it on loose ground
+            let wh = &s.wheels[i.min(3)];
+            let kick = if wh.on_ground && wh.surface != crate::world::SURF_ASPHALT { (self.rnd() - 0.5) * (wh.slip_speed.min(12.0) * 2.5 + v.min(30.0) * 0.6) } else { 0.0 };
+            let alpha = tang / l + wind / l + kick - 2.6 * om;
+            om += alpha * dt;
+            th += om * dt;
+            // the tyre stops it swinging forward, the bodywork stops it flying up too far
+            if th < -0.35 {
+                th = -0.35;
+                om = om.abs() * 0.3;
+            }
+            if th > 1.2 {
+                th = 1.2;
+                om = -om.abs() * 0.3;
+            }
+            self.flap_swing[i] = (th, om);
         }
     }
 
@@ -1340,7 +1416,7 @@ impl Renderer {
             wx: [fx.rain, fx.wet, self.night(), fx.flash],
             patch_c: [patch_snap(s.pos.x), patch_snap(s.pos.z), nature::PATCH_HALF, fx.inside as u8 as f32],
             lamp_p: [lamp.x, lamp.y, lamp.z, if fx.lights { if self.night() > 0.5 { 5.0 } else { 0.9 } } else { 0.0 }],
-            lamp_d: lamp_dir.extend(0.0).to_array(),
+            lamp_d: lamp_dir.extend(self.car_wet).to_array(),
             mot: [fx.cam_vel.x, fx.cam_vel.y, fx.cam_vel.z, ((fx.cam_vel.length() - 18.0) / 30.0).clamp(0.0, 1.0)],
             qual: [1.0 / self.quality.shadow_px as f32, if !self.quality.shadows { -1.0 } else { self.quality.wide_pcf as u8 as f32 }, self.quality.shafts as u8 as f32, self.quality.speed_blur as u8 as f32],
             qual2: [self.quality.view, self.quality.soft_shadows as u8 as f32, self.scale, self.quality.bloom_boost as u8 as f32],
@@ -1349,7 +1425,7 @@ impl Renderer {
 
         // car instances: body + 4 wheels
         let body_m = Mat4::from_rotation_translation(s.rot, s.pos);
-        let mut insts = [Instance::new(body_m, [self.car_color[0], self.car_color[1], self.car_color[2], car::lights(s.brake, s.gear < 0, if fx.lights { 1.0 } else { 0.0 })]); 6];
+        let mut insts = [Instance::new(body_m, [self.car_color[0], self.car_color[1], self.car_color[2], car::lights(s.brake, s.gear < 0, if fx.lights { 1.0 } else { 0.0 })]); CAR_INSTS];
         for i in 0..4 {
             let wh = &s.wheels[i];
             // the tyre flattens under load, so the hub sits that much lower
@@ -1359,11 +1435,15 @@ impl Renderer {
         }
         let turn = (s.wheels[0].steer_angle + s.wheels[1].steer_angle) * 4.5;
         insts[5] = Instance::new(body_m * car::steering_wheel_matrix(&self.car_def, turn), [1.0; 4]);
+        for (i, f) in self.flaps.iter().enumerate().take(4) {
+            insts[6 + i] = Instance::new(body_m * Mat4::from_translation(f.hinge) * Mat4::from_rotation_x(-self.flap_swing[i].0), [1.0; 4]);
+        }
+        let n_flaps = 6 + self.flaps.len().min(4) as u32;
         self.queue.write_buffer(&self.car_inst, 0, bytemuck::cast_slice(&insts));
         // other cars fade out of the way when they sit right on top of ours
         let others: Vec<Instance> = self.others.iter().filter(|(p, _)| p.distance(s.pos) > 2.5).take(MAX_OTHERS).map(|(p, q)| Instance::new(Mat4::from_rotation_translation(*q, *p), [1.0, 1.0, 1.0, -1.0])).collect();
         if !others.is_empty() {
-            self.queue.write_buffer(&self.car_inst, (6 * std::mem::size_of::<Instance>()) as u64, bytemuck::cast_slice(&others));
+            self.queue.write_buffer(&self.car_inst, (CAR_INSTS * std::mem::size_of::<Instance>()) as u64, bytemuck::cast_slice(&others));
         }
 
         let stones: Vec<Instance> = self
@@ -1401,7 +1481,7 @@ impl Renderer {
 
         let mut enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("frame") });
         let draw = |pass: &mut wgpu::RenderPass<'_>, m: &GpuMesh, inst: &wgpu::Buffer, range: std::ops::Range<u32>| {
-            if range.is_empty() {
+            if range.is_empty() || m.n == 0 {
                 return;
             }
             pass.set_vertex_buffer(0, m.vb.slice(..));
@@ -1429,6 +1509,7 @@ impl Renderer {
             pass.set_pipeline(&self.p_sh_mesh);
             draw(&mut pass, &self.body, &self.car_inst, 0..1);
             draw(&mut pass, &self.wheel, &self.car_inst, 1..5);
+            draw(&mut pass, &self.flap, &self.car_inst, 6..n_flaps);
             draw(&mut pass, &self.post, &self.posts.0, 0..self.posts.1);
             draw(&mut pass, &self.gate, &self.gates.0, 0..self.gates.1);
             draw(&mut pass, &self.structures, &self.world_inst.0, 0..self.world_inst.1);
@@ -1464,7 +1545,13 @@ impl Renderer {
 
             pass.set_pipeline(&pp.mesh);
             draw(&mut pass, &self.body, &self.car_inst, 0..1);
-            draw(&mut pass, &self.interior, &self.car_inst, 0..1);
+            draw(&mut pass, &self.flap, &self.car_inst, 6..n_flaps);
+            // the full cabin only from the driver's seat; from outside a cheap stand-in shows through the glass
+            if fx.inside {
+                draw(&mut pass, &self.interior, &self.car_inst, 0..1);
+            } else {
+                draw(&mut pass, &self.interior_lite, &self.car_inst, 0..1);
+            }
             draw(&mut pass, &self.steering, &self.car_inst, 5..6);
             if self.night() > 0.3 {
                 draw(&mut pass, &self.lightpod, &self.car_inst, 0..1);
@@ -1520,7 +1607,7 @@ impl Renderer {
             draw(&mut pass, &self.glass, &self.car_inst, 0..1);
             if !others.is_empty() {
                 pass.set_pipeline(&pp.ghost);
-                draw(&mut pass, &self.body, &self.car_inst, 6..6 + others.len() as u32);
+                draw(&mut pass, &self.body, &self.car_inst, CAR_INSTS as u32..(CAR_INSTS + others.len()) as u32);
             }
             if !dust.is_empty() {
                 pass.set_pipeline(&pp.dust);
@@ -1593,5 +1680,43 @@ impl Renderer {
             }
         }
         enc
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// The scene shader parses and validates (no GPU needed), so a shader mistake fails CI instead
+    /// of the game at start-up.
+    #[test]
+    fn scene_shader_validates() {
+        use wgpu::naga;
+        let src = [include_str!("render/common.wgsl"), include_str!("render/scene.wgsl"), include_str!("render/car.wgsl"), include_str!("render/sway.wgsl"), include_str!("render/nature.wgsl")].join("\n");
+        let module = naga::front::wgsl::parse_str(&src).unwrap_or_else(|e| panic!("{}", e.emit_to_string(&src)));
+        naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all()).validate(&module).unwrap_or_else(|e| panic!("{}", e.emit_to_string(&src)));
+    }
+
+    /// Every car in the garage builds all its meshes, with sane sizes, and its flaps hang under the body.
+    #[test]
+    fn every_car_builds() {
+        for e in std::fs::read_dir("assets/cars").unwrap() {
+            let p = e.unwrap().path();
+            let def = crate::car_def::CarDef::load(&p.to_string_lossy()).unwrap();
+            let body = super::car::build_body(&def);
+            let glass = super::car::build_glass(&def);
+            let full = super::car::build_interior(&def);
+            let lite = super::car::build_interior_lite(&def);
+            let flap = super::car::build_flap(&def);
+            println!("{}: body {} tris, glass {}, interior {} (lite {}), flap {}", def.name, body.idx.len() / 3, glass.idx.len() / 3, full.idx.len() / 3, lite.idx.len() / 3, flap.idx.len() / 3);
+            assert!(body.idx.len() > 3000 && !glass.idx.is_empty());
+            assert!(lite.idx.len() * 3 < full.idx.len(), "{}: lite interior should be much lighter", def.name);
+            for v in body.verts.iter() {
+                let [x, y, z] = v.pos;
+                assert!(x.is_finite() && y.is_finite() && z.is_finite());
+                assert!(x.abs() < def.body.size[0] * 0.75 && y.abs() < def.body.size[1] * 1.6 && z.abs() < def.body.size[2] * 0.75, "{}: vertex {:?} outside the car", def.name, v.pos);
+            }
+            for f in super::car::flap_hinges(&def) {
+                assert!(f.len > 0.1 && f.hinge.y - f.len > -def.body.cg_height, "{}: flap {f:?}", def.name);
+            }
+        }
     }
 }

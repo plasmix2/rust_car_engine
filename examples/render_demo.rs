@@ -38,6 +38,9 @@ struct Args {
     size: (u32, u32),
     preset: Option<String>,
     car: String,
+    /// wet paint (0..1) and caked mud (0..1) for the screenshot
+    wet: f32,
+    mud: f32,
     stage: Option<String>,
     tod: Option<usize>,
 }
@@ -89,7 +92,7 @@ fn fake_state(def: &car_def::CarDef, world: &world::World, t: f32) -> VehicleSta
     s
 }
 
-fn camera(view: &str, s: &VehicleState, t: f32) -> Camera {
+fn camera(view: &str, s: &VehicleState, t: f32, def: &car_def::CarDef) -> Camera {
     let fwd = s.rot * -Vec3::Z;
     let right = s.rot * Vec3::X;
     let c = s.pos;
@@ -97,6 +100,11 @@ fn camera(view: &str, s: &VehicleState, t: f32) -> Camera {
         "side" => (c + right * 7.0 + Vec3::Y * 0.9, c),
         "front" => (c + fwd * 6.0 + right * 2.5 + Vec3::Y * 1.0, c),
         "top" => (c + Vec3::Y * 30.0 + Vec3::Z * 0.01, c),
+        "close" => (c + right * 2.6 - fwd * 1.2 + Vec3::Y * 0.9, c - fwd * 0.4),
+        "cockpit" => {
+            let e = c + s.rot * render::driver_eye(def);
+            (e, e + fwd * 10.0)
+        }
         "rear" => (c - fwd * 7.0 + right * 2.2 + Vec3::Y * 1.4, c),
         _ => (c - fwd * 7.5 + Vec3::Y * 2.4 - right * 1.0, c + fwd * 3.0),
     };
@@ -140,7 +148,10 @@ impl ApplicationHandler for App {
                 s = fake_state(&self.def, &self.world, i as f32 / 60.0);
                 r.step_effects(&s);
             }
-            let cam = camera(&self.args.view, &s, self.args.t);
+            r.fx.inside = self.args.view == "cockpit";
+            r.car_wet = self.args.wet;
+            r.car_mud = self.args.mud;
+            let cam = camera(&self.args.view, &s, self.args.t, &self.def);
             for _ in 0..40 {
                 let _ = r.capture(&s, &cam);
             }
@@ -173,7 +184,7 @@ impl ApplicationHandler for App {
                     }
                 }
                 let s = fake_state(&self.def, &self.world, t);
-                let cam = camera(&self.args.view, &s, t);
+                let cam = camera(&self.args.view, &s, t, &self.def);
                 if let Some(r) = &mut self.renderer {
                     r.render(&s, &cam);
                 }
@@ -189,7 +200,7 @@ impl ApplicationHandler for App {
 
 fn main() {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
-    let mut a = Args { secs: None, shot: None, t: 6.0, debug: false, controls: true, view: "chase".into(), size: (1600, 900), preset: None, car: "assets/cars/rally.toml".into(), stage: None, tod: None };
+    let mut a = Args { secs: None, shot: None, t: 6.0, debug: false, controls: true, view: "chase".into(), size: (1600, 900), preset: None, car: "assets/cars/rally.toml".into(), stage: None, tod: None, wet: 0.0, mud: 0.0 };
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
         match arg.as_str() {
@@ -199,6 +210,8 @@ fn main() {
             "--debug" => a.debug = true,
             "--no-controls" => a.controls = false,
             "--car" => a.car = it.next().unwrap_or_default(),
+            "--wet" => a.wet = it.next().and_then(|v| v.parse().ok()).unwrap_or(1.0),
+            "--mud" => a.mud = it.next().and_then(|v| v.parse().ok()).unwrap_or(0.6),
             "--stage" => a.stage = it.next(),
             "--tod" => a.tod = it.next().and_then(|v| v.parse().ok()),
             "--view" => a.view = it.next().unwrap_or_default(),

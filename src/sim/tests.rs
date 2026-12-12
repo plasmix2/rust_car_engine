@@ -711,6 +711,72 @@ fn can_drive_out_of_its_own_holes() {
     }
 }
 
+/// Uniform ground of one surface, as the stage would give it.
+struct Patch(u8, f32);
+impl Ground for Patch {
+    fn height(&self, _: f32, _: f32) -> f32 { 0.0 }
+    fn normal(&self, _: f32, _: f32) -> Vec3 { Vec3::Y }
+    fn grip(&self, _: f32, _: f32) -> f32 { crate::world::SURF_GRIP[self.0 as usize] }
+    fn drag(&self, _: f32, _: f32) -> f32 { crate::world::SURF_DRAG[self.0 as usize] * self.1 }
+    fn surface(&self, _: f32, _: f32) -> u8 { self.0 }
+}
+
+/// Mud is hard going: much slower to pick up speed, it scrubs speed off fast, and yet every car can
+/// still drive out of it, even wet.
+#[test]
+fn mud_is_hard_going() {
+    use crate::world::{SURF_GRAVEL, SURF_MUD};
+    let cars: Vec<CarDef> = std::fs::read_dir("assets/cars").unwrap().filter_map(|e| e.ok()).map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "toml")).map(|p| CarDef::load(&p.to_string_lossy()).unwrap()).collect();
+    for def in &cars {
+        let full = Input { throttle: 1.0, ..Default::default() };
+        let launch = |g: &dyn Ground| {
+            let mut v = Vehicle::new(def, Vec3::new(0.0, def.body.cg_height, 0.0));
+            run(&mut v, &Input { handbrake: 1.0, ..Default::default() }, g, 1.0);
+            run(&mut v, &full, g, 6.0);
+            v.state().speed_kmh
+        };
+        let coast = |g: &dyn Ground| {
+            let mut v = Vehicle::new(def, Vec3::new(0.0, def.body.cg_height, 0.0));
+            run(&mut v, &Input { handbrake: 1.0, ..Default::default() }, g, 1.0);
+            set_speed(&mut v, 80.0 / 3.6, 3);
+            run(&mut v, &Input::default(), g, 2.0);
+            v.state().speed_kmh
+        };
+        let (gl, ml, wl) = (launch(&Patch(SURF_GRAVEL, 1.0)), launch(&Patch(SURF_MUD, 1.0)), launch(&Patch(SURF_MUD, 1.25)));
+        let (gc, mc) = (coast(&Patch(SURF_GRAVEL, 1.0)), coast(&Patch(SURF_MUD, 1.0)));
+        println!("{}: 6 s launch gravel {gl:.0} km/h, mud {ml:.0}, wet mud {wl:.0}; 80 km/h after 2 s off throttle: gravel {gc:.0}, mud {mc:.0}", def.name);
+        assert!(ml < gl * 0.75, "{}: mud launch {ml} vs gravel {gl}", def.name);
+        assert!(mc < gc - 9.0, "{}: mud coast {mc} vs gravel {gc}", def.name);
+        assert!(wl > 15.0, "{}: stuck in wet mud ({wl} km/h)", def.name);
+    }
+}
+
+/// Every car in the garage sits level at its ride height, and survives a hard drive and a slalom
+/// on gravel without rolling over.
+#[test]
+fn every_car_settles_and_drives() {
+    for e in std::fs::read_dir("assets/cars").unwrap() {
+        let def = CarDef::load(&e.unwrap().path().to_string_lossy()).unwrap();
+        let mut v = Vehicle::new(&def, Vec3::new(0.0, def.body.cg_height + 0.05, 0.0));
+        run(&mut v, &Input { handbrake: 1.0, ..Default::default() }, &FlatGround, 5.0);
+        let st = v.state();
+        assert!((st.pos.y - def.body.cg_height).abs() < 0.01, "{}: ride height {} vs {}", def.name, st.pos.y, def.body.cg_height);
+        let g = Gravel;
+        let mut v = Vehicle::new(&def, Vec3::new(0.0, def.body.cg_height, 0.0));
+        run(&mut v, &Input { throttle: 1.0, ..Default::default() }, &g, 8.0);
+        let top = v.state().speed_kmh;
+        for i in 0..8 {
+            let steer = if i % 2 == 0 { 1.0 } else { -1.0 };
+            run(&mut v, &Input { throttle: 0.6, steer, ..Default::default() }, &g, 0.8);
+        }
+        let st = v.state();
+        let up = (st.rot * Vec3::Y).y;
+        println!("{}: 8 s on gravel {top:.0} km/h, after slalom {:.0} km/h, upright {up:.2}", def.name, st.speed_kmh);
+        assert!(finite(&v) && up > 0.8, "{}: rolled ({up})", def.name);
+        assert!(top > 70.0, "{}: too slow ({top})", def.name);
+    }
+}
+
 /// The automatic driver goes through every tunnel at speed without touching its walls, and a car
 /// steered into a wall is stopped by it.
 #[test]
