@@ -1,5 +1,5 @@
 //! Render demo: a fake car drifts in circles. Usage:
-//!   cargo run --example render_demo -- [--secs N] [--screenshot out.png] [--t SECONDS] [--debug] [--no-controls] [--view chase|side|front|top] [--size WxH] [--preset NAME]
+//!   cargo run --example render_demo -- [--stage ID] [--tod 0-3] [--secs N] [--screenshot out.png] [--t SECONDS] [--debug] [--no-controls] [--view chase|side|front|top] [--size WxH] [--preset NAME]
 #![allow(dead_code)]
 #[path = "../src/car_def.rs"]
 mod car_def;
@@ -38,6 +38,8 @@ struct Args {
     size: (u32, u32),
     preset: Option<String>,
     car: String,
+    stage: Option<String>,
+    tod: Option<usize>,
 }
 
 fn fake_state(def: &car_def::CarDef, world: &world::World, t: f32) -> VehicleState {
@@ -124,6 +126,9 @@ impl ApplicationHandler for App {
             r.set_preset(p);
         }
         r.set_debug(self.args.debug);
+        if let Some(t) = self.args.tod {
+            r.set_tod(t);
+        }
         r.set_controls_visible(self.args.controls);
         r.set_hud_input(0.8, 0.0, -0.4);
         if let Some(path) = self.args.shot.clone() {
@@ -184,7 +189,7 @@ impl ApplicationHandler for App {
 
 fn main() {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
-    let mut a = Args { secs: None, shot: None, t: 6.0, debug: false, controls: true, view: "chase".into(), size: (1600, 900), preset: None, car: "assets/cars/rally.toml".into() };
+    let mut a = Args { secs: None, shot: None, t: 6.0, debug: false, controls: true, view: "chase".into(), size: (1600, 900), preset: None, car: "assets/cars/rally.toml".into(), stage: None, tod: None };
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
         match arg.as_str() {
@@ -194,6 +199,8 @@ fn main() {
             "--debug" => a.debug = true,
             "--no-controls" => a.controls = false,
             "--car" => a.car = it.next().unwrap_or_default(),
+            "--stage" => a.stage = it.next(),
+            "--tod" => a.tod = it.next().and_then(|v| v.parse().ok()),
             "--view" => a.view = it.next().unwrap_or_default(),
             "--preset" => a.preset = it.next(),
             "--size" => {
@@ -207,9 +214,21 @@ fn main() {
         }
     }
     let def = car_def::CarDef::load(&a.car).expect("load car");
+    let world = match &a.stage {
+        Some(id) => {
+            let st = stages::STAGES.iter().find(|s| s.id == id).expect("no such stage");
+            let w = world::World::generate_with(st.seed, st.layout());
+            // --t for the car to be at each tunnel's entrance
+            for t in &w.tunnels {
+                println!("tunnel at --t {:.1}", (t.start as f32 - 12.0) * w.length / w.centerline.len() as f32 / 22.0);
+            }
+            w
+        }
+        None => world::World::generate(7),
+    };
     let el = EventLoop::new().unwrap();
     el.set_control_flow(ControlFlow::Poll);
-    let mut app = App { args: a, def, world: world::World::generate(7), window: None, renderer: None, start: Instant::now(), frames: 0 };
+    let mut app = App { args: a, def, world, window: None, renderer: None, start: Instant::now(), frames: 0 };
     el.run_app(&mut app).unwrap();
 }
 
