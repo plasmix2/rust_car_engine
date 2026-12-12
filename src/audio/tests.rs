@@ -704,3 +704,44 @@ fn render_scenarios() {
     m.render(&mut x[96000..]);
     save("horn", x);
 }
+
+/// Recordings in `sfx/` are loaded and play in place of the synthesised crash.
+#[test]
+fn recordings_replace_synth() {
+    let dir = std::env::temp_dir().join(format!("apex_sfx_{}", std::process::id()));
+    std::fs::create_dir_all(dir.join("sfx")).unwrap();
+    // a 440 Hz "recording", 0.5 s, 22.05 kHz 16-bit mono
+    let sr0 = 22050u32;
+    let pcm: Vec<u8> = (0..sr0 / 2).flat_map(|i| (((i as f32 * 440.0 * TAU / sr0 as f32).sin() * 12000.0) as i16).to_le_bytes()).collect();
+    let mut wav = b"RIFF".to_vec();
+    wav.extend((36 + pcm.len() as u32).to_le_bytes());
+    wav.extend(b"WAVEfmt ");
+    wav.extend(16u32.to_le_bytes());
+    wav.extend(1u16.to_le_bytes());
+    wav.extend(1u16.to_le_bytes());
+    wav.extend(sr0.to_le_bytes());
+    wav.extend((sr0 * 2).to_le_bytes());
+    wav.extend(2u16.to_le_bytes());
+    wav.extend(16u16.to_le_bytes());
+    wav.extend(b"data");
+    wav.extend((pcm.len() as u32).to_le_bytes());
+    wav.extend(&pcm);
+    std::fs::write(dir.join("sfx/hit_light_1.wav"), &wav).unwrap();
+    let bank = super::samples::Bank::load(&dir.to_string_lossy(), SR);
+    assert!(bank.has(super::samples::Kind::HitLight));
+    assert!(!bank.has(super::samples::Kind::Glass));
+    let car = car("rally");
+    let mut m = Mixer::new(&car, SR, vec![]);
+    m.set_recordings(bank);
+    m.solo = layer::BODY;
+    m.raw = true;
+    let mut out = vec![0.0; (SR as usize / 2) * 2];
+    m.set_params(&Params { master: 1.0, ..Default::default() });
+    m.render(&mut out[..1024]);
+    m.event(Event::Crash(4.0));
+    m.render(&mut out);
+    let hz = bright_hz(&out);
+    println!("recorded crash: {:.1} dBFS, {hz:.0} Hz", rms_db(&out));
+    assert!(rms_db(&out) > -40.0 && (300.0..700.0).contains(&hz), "{hz}");
+    std::fs::remove_dir_all(&dir).ok();
+}
