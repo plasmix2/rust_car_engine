@@ -1,4 +1,4 @@
-# Apex Rally multiplayer relay. Not deployed yet: see ../docs/multiplayer.md
+# Apex Rally multiplayer rooms. How to put it online: ../docs/multiplayer.md
 name = "apex-rally-rooms"
 main = "src/index.ts"
 compatibility_date = "2026-12-01"

@@ -17,6 +17,8 @@ A rally driving game for Windows written in Rust with wgpu. The physics, graphic
 - Gravel, tarmac, mud and snow. Mud is slippery and drags at the wheels, and it cakes onto the car
   the longer you drive through it
 - Updates itself: the game checks for a new build, shows *Update needed*, and U downloads and installs it
+- **Multiplayer rooms**: create a room and share its 5-letter code, or join a friend's, then drive
+  the stage together and see each other's cars and lap times live (server setup: [docs/multiplayer.md](docs/multiplayer.md))
 
 - Car physics at 1000 steps per second: tyre slip, suspension, turbo, differentials, gearbox, driving assists
 - Tyres dig real ruts, which stay there and affect the car. Gravel only marks lightly, mud ruts

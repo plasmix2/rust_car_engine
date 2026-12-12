@@ -139,6 +139,21 @@ pub struct SceneFx {
 /// Most other cars (ghost and other players) drawn at once.
 pub const MAX_OTHERS: usize = 16;
 
+/// Another player's car, drawn solid in their paint (with this car's shape for now).
+#[derive(Clone, Copy, Debug)]
+pub struct PlayerCar {
+    pub pos: Vec3,
+    pub rot: Quat,
+    /// linear RGB
+    pub color: [f32; 3],
+    /// front wheel angle and wheel roll, radians
+    pub steer: f32,
+    pub spin: f32,
+    pub brake: bool,
+    pub reverse: bool,
+    pub headlights: bool,
+}
+
 const MAX_STONES: usize = 300;
 const RAIN_DROPS: u32 = 5000;
 /// Tiles per side of the scrolling rut texture (covers 128 m).
@@ -148,6 +163,8 @@ pub struct Renderer {
     pub fx: SceneFx,
     /// Other cars to draw, see-through: the best-lap ghost and other players.
     pub others: Vec<(Vec3, Quat)>,
+    /// Other players' cars, drawn solid.
+    pub players: Vec<PlayerCar>,
     /// crash damage: how much (0..1) and where the worst hit was (angle round the car, 0 = front)
     pub damage: [f32; 2],
     _window: Arc<Window>,
@@ -223,6 +240,8 @@ pub struct Renderer {
     snow: f32,
     rng: u32,
     car_inst: wgpu::Buffer,
+    /// other players: MAX_OTHERS bodies, then 4 wheels each
+    player_inst: wgpu::Buffer,
     posts: (wgpu::Buffer, u32),
     gates: (wgpu::Buffer, u32),
     hud_vb: wgpu::Buffer,
@@ -694,6 +713,7 @@ impl Renderer {
             .collect();
         let dust_vb = device.create_buffer(&wgpu::BufferDescriptor { label: Some("dust"), size: (MAX_DUST * 6 * std::mem::size_of::<DustVert>()) as u64, usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
         let car_inst = device.create_buffer(&wgpu::BufferDescriptor { label: Some("car instances"), size: ((6 + MAX_OTHERS) * std::mem::size_of::<Instance>()) as u64, usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+        let player_inst = device.create_buffer(&wgpu::BufferDescriptor { label: Some("player instances"), size: (5 * MAX_OTHERS * std::mem::size_of::<Instance>()) as u64, usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
 
         loading("ALMOST READY", 0.96);
         drop(loading);
@@ -708,6 +728,7 @@ impl Renderer {
         let mut this = Renderer {
             fx: SceneFx::default(),
             others: Vec::new(),
+            players: Vec::new(),
             damage: [0.0; 2],
             _window: window,
             surface,
@@ -776,6 +797,7 @@ impl Renderer {
             stone_inst,
             rng: 0x1234_5677,
             car_inst,
+            player_inst,
             posts,
             gates,
             hud_vb,
@@ -1315,6 +1337,29 @@ impl Renderer {
             self.queue.write_buffer(&self.car_inst, (6 * std::mem::size_of::<Instance>()) as u64, bytemuck::cast_slice(&others));
         }
 
+        // other players: bodies first, then their wheels, placed where this car's wheels sit at rest
+        let np = self.players.len().min(MAX_OTHERS);
+        if np > 0 {
+            let b = &self.car_def.body;
+            let hub_y = -b.cg_height + self.car_def.tires.radius;
+            let (tf, tr) = (b.track_front * 0.5, b.track_rear * 0.5);
+            let hubs = [(Vec3::new(-tf, hub_y, -b.cg_to_front_axle), true), (Vec3::new(tf, hub_y, -b.cg_to_front_axle), true), (Vec3::new(-tr, hub_y, b.wheelbase - b.cg_to_front_axle), false), (Vec3::new(tr, hub_y, b.wheelbase - b.cg_to_front_axle), false)];
+            let mut v = Vec::with_capacity(np * 5);
+            for p in &self.players[..np] {
+                let m = Mat4::from_rotation_translation(p.rot, p.pos);
+                v.push(Instance::new(m, [p.color[0], p.color[1], p.color[2], car::lights(p.brake as u8 as f32, p.reverse, if p.headlights { 1.0 } else { 0.0 })]));
+            }
+            for p in &self.players[..np] {
+                let m = Mat4::from_rotation_translation(p.rot, p.pos);
+                for (hub, front) in hubs {
+                    let wm = m * Mat4::from_translation(hub) * Mat4::from_rotation_y(if front { -p.steer } else { 0.0 }) * Mat4::from_rotation_x(-p.spin);
+                    v.push(Instance::new(wm, [1.0, 1.0, 1.0, 0.0]));
+                }
+            }
+            self.queue.write_buffer(&self.player_inst, 0, bytemuck::cast_slice(&v));
+        }
+        let np = np as u32;
+
         let stones: Vec<Instance> = self
             .stones
             .iter()
@@ -1376,6 +1421,10 @@ impl Renderer {
             pass.set_pipeline(&self.p_sh_mesh);
             draw(&mut pass, &self.body, &self.car_inst, 0..1);
             draw(&mut pass, &self.wheel, &self.car_inst, 1..5);
+            if np > 0 {
+                draw(&mut pass, &self.body, &self.player_inst, 0..np);
+                draw(&mut pass, &self.wheel, &self.player_inst, np..np * 5);
+            }
             draw(&mut pass, &self.post, &self.posts.0, 0..self.posts.1);
             draw(&mut pass, &self.gate, &self.gates.0, 0..self.gates.1);
             draw(&mut pass, &self.structures, &self.world_inst.0, 0..self.world_inst.1);
@@ -1417,6 +1466,13 @@ impl Renderer {
                 draw(&mut pass, &self.lightpod, &self.car_inst, 0..1);
             }
             draw(&mut pass, &self.wheel, &self.car_inst, 1..5);
+            if np > 0 {
+                draw(&mut pass, &self.body, &self.player_inst, 0..np);
+                draw(&mut pass, &self.wheel, &self.player_inst, np..np * 5);
+                if self.night() > 0.3 {
+                    draw(&mut pass, &self.lightpod, &self.player_inst, 0..np);
+                }
+            }
             draw(&mut pass, &self.post, &self.posts.0, 0..self.posts.1);
             draw(&mut pass, &self.gate, &self.gates.0, 0..self.gates.1);
             draw(&mut pass, &self.structures, &self.world_inst.0, 0..self.world_inst.1);

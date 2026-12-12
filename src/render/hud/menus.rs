@@ -368,7 +368,7 @@ fn tile_art(b: &mut HudBuilder, x: f32, y: f32, w: f32, h: f32, c: Col, icon: u8
     icon_draw(b, icon, cx, cy, r, time, on);
 }
 
-/// The animated icons. 0 stopwatch, 1 free roam, 2 settings, 3 controls, 4 quit, 5 garage, 6 stages.
+/// The animated icons. 0 stopwatch, 1 free roam, 2 settings, 3 controls, 4 quit, 5 garage, 6 stages, 7 multiplayer.
 fn icon_draw(b: &mut HudBuilder, icon: u8, cx: f32, cy: f32, r: f32, t: f32, on: f32) {
     let ic = [1.0, 1.0, 1.0, 0.94];
     let ic2 = [1.0, 1.0, 1.0, 0.6];
@@ -482,6 +482,19 @@ fn icon_draw(b: &mut HudBuilder, icon: u8, cx: f32, cy: f32, r: f32, t: f32, on:
                     let c = if (i + j) % 2 == 0 { [shade, shade, shade, 0.96] } else { [0.08, 0.08, 0.1, 0.96] };
                     b.quad([[xa, ya + wa], [xb, ya + wb], [xb, yb + wb], [xa, yb + wa]], [c; 4]);
                 }
+            }
+        }
+        // multiplayer: two drivers side by side, signal rings pulsing out between them
+        7 => {
+            for k in 0..3 {
+                let f = (t * 0.6 * speed + k as f32 / 3.0).fract();
+                b.ring(cx, cy - r * 0.55, r * (0.2 + f * 1.1), r * (0.28 + f * 1.1), alpha(ACC, 0.7 * (1.0 - f)));
+            }
+            for (dx, c) in [(-0.55f32, ic), (0.55, ic2)] {
+                let x = cx + dx * r;
+                let bob = (t * 2.0 * speed + dx * 3.0).sin() * r * 0.04;
+                b.disc(x, cy - r * 0.05 + bob, r * 0.3, c);
+                b.arc(x, cy + r * 0.95, 0.0, r * 0.62, 0.0, PI, c);
             }
         }
         _ => {

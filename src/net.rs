@@ -1,11 +1,11 @@
-//! Multiplayer groundwork. Nothing goes over the network yet: the game runs a [`Session`] with the
-//! [`Offline`] transport, and the best-lap ghost is drawn through the same remote-car path that
-//! other players will use.
+//! Multiplayer rooms (see docs/multiplayer.md). Every game simulates its own car and sends
+//! snapshots of it ~20 times a second. A Cloudflare Worker (server/) gives each room a Durable
+//! Object that relays those over WebSockets to everyone else in the room. Other cars are drawn a
+//! little in the past, smoothly interpolated between the snapshots either side, so network jitter
+//! does not show.
 //!
-//! The plan (see docs/multiplayer.md): every game simulates its own car and sends snapshots of it
-//! ~20 times a second. A Cloudflare Worker gives each room a Durable Object that relays those over
-//! WebSockets to everyone else in the room. Other cars are drawn a little in the past, smoothly
-//! interpolated between the snapshots either side, so network jitter does not show.
+//! Single player runs a [`Session`] with the [`Offline`] transport; a room uses
+//! [`crate::ws::WsTransport`].
 use std::collections::{HashMap, VecDeque};
 
 use glam::{Quat, Vec3};
@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use crate::common::{Input, VehicleState};
 
 /// Bumped whenever a message changes shape. Server and client refuse to talk across versions.
-pub const PROTOCOL: u16 = 1;
+pub const PROTOCOL: u16 = 2;
 /// Snapshots per second each car sends.
 pub const SEND_HZ: f32 = 20.0;
 /// How far in the past other cars are drawn, so there is a snapshot on each side to blend between.
@@ -140,8 +140,15 @@ pub struct PlayerInfo {
 pub enum Msg {
     /// client -> server, first message after connecting
     Hello { protocol: u16, room: String, stage: String, player: PlayerInfo },
-    /// server -> client: you are in
-    Welcome { protocol: u16, id: PlayerId },
+    /// server -> client: you are in, this is the room's code and the stage it drives
+    Welcome {
+        protocol: u16,
+        id: PlayerId,
+        #[serde(default)]
+        room: String,
+        #[serde(default)]
+        stage: String,
+    },
     /// server -> client: you are not (wrong protocol, room full, ...)
     Refused { reason: String },
     /// server -> clients: someone joined (also sent once for each player already there)
@@ -151,6 +158,8 @@ pub enum Msg {
     Snap { id: PlayerId, snap: CarSnapshot },
     /// a finished lap, for the room's results and later the leaderboard
     Lap { id: PlayerId, time: f32 },
+    /// client -> server: let's all drive this stage; server -> clients: `id` picked it
+    Stage { id: PlayerId, stage: String },
 }
 
 impl Msg {
@@ -163,12 +172,16 @@ impl Msg {
     }
 }
 
-/// How messages get to the room. A WebSocket to the Worker later; nothing at all today.
+/// How messages get to the room: a WebSocket to the Worker, or nowhere at all.
 pub trait Transport {
     fn send(&mut self, msg: &Msg);
     /// Messages that arrived since the last call.
     fn poll(&mut self) -> Vec<Msg>;
     fn connected(&self) -> bool;
+    /// Why the connection ended (or never started), once it has.
+    fn closed(&self) -> Option<String> {
+        None
+    }
 }
 
 /// Single player: sends go nowhere and nothing ever arrives.
@@ -194,7 +207,7 @@ impl Transport for Loopback {
         let msg = Msg::decode(&msg.encode()).expect("round trip");
         match msg {
             Msg::Hello { player, .. } => {
-                self.inbox.push(Msg::Welcome { protocol: PROTOCOL, id: 1 });
+                self.inbox.push(Msg::Welcome { protocol: PROTOCOL, id: 1, room: "ABCDE".into(), stage: "stage1".into() });
                 self.inbox.push(Msg::Joined { id: self.echo_as, player });
             }
             Msg::Snap { snap, .. } => self.inbox.push(Msg::Snap { id: self.echo_as, snap }),
@@ -256,15 +269,36 @@ impl RemoteCar {
     }
 }
 
+/// Something the player should hear about.
+#[derive(Clone, Debug, PartialEq)]
+pub enum NetEvent {
+    /// we are in `room`, which drives `stage`
+    Entered { room: String, stage: String },
+    Joined(String),
+    Left(String),
+    Lap(String, f32),
+    /// someone (named) picked another stage for the room
+    Stage { by: String, stage: String },
+    /// the room is gone: refused, connection lost or never made
+    Closed(String),
+}
+
 /// The game's side of multiplayer: who is in the room and where their cars are.
 pub struct Session {
     transport: Box<dyn Transport>,
     pub me: Option<PlayerId>,
     pub remotes: HashMap<PlayerId, RemoteCar>,
+    /// the room's code, once we are in
+    pub room: Option<String>,
     /// our clock, seconds
     clock: f32,
     send_acc: f32,
     pub refused: Option<String>,
+    events: Vec<NetEvent>,
+    /// the transport was asked to connect (so going quiet means it was lost)
+    live: bool,
+    /// our clock when we got in
+    entered: f32,
 }
 
 impl Session {
@@ -273,7 +307,41 @@ impl Session {
     }
 
     pub fn new(transport: Box<dyn Transport>) -> Self {
-        Session { transport, me: None, remotes: HashMap::new(), clock: 0.0, send_acc: 0.0, refused: None }
+        Session { transport, me: None, remotes: HashMap::new(), room: None, clock: 0.0, send_acc: 0.0, refused: None, events: Vec::new(), live: false, entered: 0.0 }
+    }
+
+    /// In a room, or on the way into one.
+    pub fn active(&self) -> bool {
+        self.live && self.refused.is_none()
+    }
+
+    /// In a room right now.
+    pub fn in_room(&self) -> bool {
+        self.active() && self.me.is_some() && self.online()
+    }
+
+    /// What happened since the last call.
+    pub fn take_events(&mut self) -> Vec<NetEvent> {
+        std::mem::take(&mut self.events)
+    }
+
+    /// Ask the room to drive another stage.
+    pub fn pick_stage(&mut self, stage: &str) {
+        if let (true, Some(id)) = (self.in_room(), self.me) {
+            self.transport.send(&Msg::Stage { id, stage: stage.into() });
+        }
+    }
+
+    fn name_of(&self, id: PlayerId) -> String {
+        self.remotes.get(&id).map_or_else(|| "Someone".into(), |r| r.info.name.clone())
+    }
+
+    fn close(&mut self, reason: String) {
+        if self.refused.is_none() {
+            self.events.push(NetEvent::Closed(reason.clone()));
+            self.refused = Some(reason);
+            self.remotes.clear();
+        }
     }
 
     pub fn online(&self) -> bool {
@@ -282,6 +350,7 @@ impl Session {
 
     /// Ask to join `room` on `stage`.
     pub fn join(&mut self, room: &str, stage: &str, player: PlayerInfo) {
+        self.live = true;
         self.transport.send(&Msg::Hello { protocol: PROTOCOL, room: room.into(), stage: stage.into(), player });
     }
 
@@ -303,15 +372,33 @@ impl Session {
             }
         }
         for msg in self.transport.poll() {
+            if self.refused.is_some() {
+                break;
+            }
             match msg {
-                Msg::Welcome { protocol, id } if protocol == PROTOCOL => self.me = Some(id),
-                Msg::Welcome { protocol, .. } => self.refused = Some(format!("server speaks protocol {protocol}, this game {PROTOCOL}: update needed")),
-                Msg::Refused { reason } => self.refused = Some(reason),
+                Msg::Welcome { protocol, id, room, stage } if protocol == PROTOCOL => {
+                    self.me = Some(id);
+                    self.entered = self.clock;
+                    self.room = Some(room.clone());
+                    self.events.push(NetEvent::Entered { room, stage });
+                }
+                Msg::Welcome { protocol, .. } => self.close(format!("The server is on a different version of the game ({protocol}, yours {PROTOCOL}). Update the game.")),
+                Msg::Refused { reason } => self.close(reason),
                 Msg::Joined { id, player } if Some(id) != self.me && self.remotes.len() < MAX_REMOTE => {
+                    // players already in the room are announced as we arrive: only newcomers get a message
+                    if self.me.is_some() && self.clock - self.entered > 0.5 {
+                        self.events.push(NetEvent::Joined(player.name.clone()));
+                    }
                     self.remotes.entry(id).or_insert_with(|| RemoteCar::new(player));
                 }
                 Msg::Left { id } => {
-                    self.remotes.remove(&id);
+                    if let Some(r) = self.remotes.remove(&id) {
+                        self.events.push(NetEvent::Left(r.info.name));
+                    }
+                }
+                Msg::Stage { id, stage } => {
+                    let by = if Some(id) == self.me { "You".into() } else { self.name_of(id) };
+                    self.events.push(NetEvent::Stage { by, stage });
                 }
                 Msg::Snap { id, snap } if Some(id) != self.me => {
                     if let Some(r) = self.remotes.get_mut(&id) {
@@ -321,9 +408,16 @@ impl Session {
                 Msg::Lap { id, time } => {
                     if let Some(r) = self.remotes.get_mut(&id) {
                         r.best_lap = Some(r.best_lap.map_or(time, |b| b.min(time)));
+                        let name = r.info.name.clone();
+                        self.events.push(NetEvent::Lap(name, time));
                     }
                 }
                 _ => {}
+            }
+        }
+        if self.live && self.refused.is_none() {
+            if let Some(why) = self.transport.closed() {
+                self.close(why);
             }
         }
     }
@@ -331,6 +425,13 @@ impl Session {
     /// Where to draw every other car right now.
     pub fn cars(&self) -> Vec<CarSnapshot> {
         self.remotes.values().filter_map(|r| r.sample(self.clock)).collect()
+    }
+
+    /// Every other player and where to draw their car right now (None until they have sent one).
+    pub fn players(&self) -> Vec<(PlayerId, &RemoteCar, Option<CarSnapshot>)> {
+        let mut v: Vec<_> = self.remotes.iter().map(|(id, r)| (*id, r, r.sample(self.clock))).collect();
+        v.sort_by_key(|p| p.0);
+        v
     }
 }
 
@@ -357,7 +458,8 @@ mod tests {
     /// Exactly what the Worker in server/ sent in a local test run.
     #[test]
     fn decodes_what_the_worker_sends() {
-        assert_eq!(Msg::decode(r#"{"type":"welcome","protocol":1,"id":1}"#), Some(Msg::Welcome { protocol: 1, id: 1 }));
+        assert_eq!(Msg::decode(r#"{"type":"welcome","protocol":2,"id":1,"room":"K7QXM","stage":"forest"}"#), Some(Msg::Welcome { protocol: 2, id: 1, room: "K7QXM".into(), stage: "forest".into() }));
+        assert_eq!(Msg::decode(r#"{"type":"stage","id":3,"stage":"snow"}"#), Some(Msg::Stage { id: 3, stage: "snow".into() }));
         assert!(matches!(Msg::decode(r#"{"type":"joined","id":2,"player":{"name":"B","car":"rally","paint":1}}"#), Some(Msg::Joined { id: 2, .. })));
         let snap = Msg::decode(r#"{"type":"snap","id":1,"snap":{"t":1,"pos":[1,2,3],"rot":[0,0,0,1],"vel":[0,0,0],"steer":0,"spin":0,"rpm":3000,"gear":2,"flags":0}}"#);
         assert!(matches!(snap, Some(Msg::Snap { id: 1, snap }) if snap.pos == [1.0, 2.0, 3.0] && snap.gear == 2));
