@@ -169,7 +169,9 @@ impl Soil {
             // compacted stones: shallow tracks, a little loose stuff kicked aside
             SURF_GRAVEL => Soil { roll: 0.013, deepest: 0.045, dig_rate: 0.5, berm: 0.14, push: 0.18 },
             SURF_ROAD_EDGE => Soil { roll: 0.022, deepest: 0.065, dig_rate: 0.7, berm: 0.15, push: 0.20 },
-            SURF_GRASS => Soil { roll: 0.030, deepest: 0.090, dig_rate: 0.8, berm: 0.16, push: 0.18 },
+            // turf: the blades lie down rather than the ground giving way (the renderer squashes
+            // them where it has been swept), so only a faint dent; wheelspin can still tear it up
+            SURF_GRASS => Soil { roll: 0.005, deepest: 0.030, dig_rate: 0.35, berm: 0.10, push: 0.04 },
             // mud: deep, and squeezed up into tall ridges
             SURF_MUD => Soil { roll: 0.060, deepest: 0.170, dig_rate: 1.4, berm: 0.22, push: 0.30 },
             // snow: the deepest, packs down rather than digging, pushes up wide banks

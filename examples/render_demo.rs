@@ -1,5 +1,5 @@
 //! Render demo: a fake car drifts in circles. Usage:
-//!   cargo run --example render_demo -- [--secs N] [--screenshot out.png] [--t SECONDS] [--debug] [--no-controls] [--view chase|side|front|top] [--size WxH]
+//!   cargo run --example render_demo -- [--secs N] [--screenshot out.png] [--t SECONDS] [--debug] [--no-controls] [--view chase|side|front|top] [--size WxH] [--preset NAME]
 #![allow(dead_code)]
 #[path = "../src/car_def.rs"]
 mod car_def;
@@ -36,6 +36,7 @@ struct Args {
     controls: bool,
     view: String,
     size: (u32, u32),
+    preset: Option<String>,
     car: String,
 }
 
@@ -119,6 +120,9 @@ impl ApplicationHandler for App {
         let attrs = Window::default_attributes().with_title("render_demo").with_inner_size(winit::dpi::PhysicalSize::new(self.args.size.0, self.args.size.1));
         let window = Arc::new(el.create_window(attrs).unwrap());
         let mut r = Renderer::new(window.clone(), &self.def, &self.world);
+        if let Some(p) = self.args.preset.as_deref().and_then(quality::Preset::from_name) {
+            r.set_preset(p);
+        }
         r.set_debug(self.args.debug);
         r.set_controls_visible(self.args.controls);
         r.set_hud_input(0.8, 0.0, -0.4);
@@ -180,7 +184,7 @@ impl ApplicationHandler for App {
 
 fn main() {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
-    let mut a = Args { secs: None, shot: None, t: 6.0, debug: false, controls: true, view: "chase".into(), size: (1600, 900), car: "assets/cars/rally.toml".into() };
+    let mut a = Args { secs: None, shot: None, t: 6.0, debug: false, controls: true, view: "chase".into(), size: (1600, 900), preset: None, car: "assets/cars/rally.toml".into() };
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
         match arg.as_str() {
@@ -191,6 +195,7 @@ fn main() {
             "--no-controls" => a.controls = false,
             "--car" => a.car = it.next().unwrap_or_default(),
             "--view" => a.view = it.next().unwrap_or_default(),
+            "--preset" => a.preset = it.next(),
             "--size" => {
                 if let Some(v) = it.next() {
                     if let Some((w, h)) = v.split_once('x') {
