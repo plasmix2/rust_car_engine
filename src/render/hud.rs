@@ -14,6 +14,9 @@ use crate::common::VehicleState;
 #[path = "hud/menus.rs"]
 mod menus;
 pub use menus::{CarCard, Hit, Paint, StageCard};
+#[path = "hud/map.rs"]
+mod mapui;
+pub use mapui::MapFrame;
 
 const REGULAR: &[u8] = include_bytes!("../../assets/fonts/Inter-Regular.ttf");
 const BOLD: &[u8] = include_bytes!("../../assets/fonts/Inter-Bold.otf");
@@ -171,7 +174,7 @@ fn pt(cx: f32, cy: f32, r: f32, a: f32) -> [f32; 2] {
 
 impl HudBuilder {
     pub fn new(_atlas: &Atlas) -> Self {
-        let cap = 160_000;
+        let cap = 400_000;
         HudBuilder { verts: Vec::with_capacity(cap), cap, text: TextCache::new(), solid: [4.0 / ATLAS_W as f32, 4.0 / ATLAS_H as f32], slant: 0.0 }
     }
     pub fn clear(&mut self) {
@@ -492,6 +495,12 @@ pub struct Hud {
     /// road centreline (x, z) for the minimap
     pub track: Vec<[f32; 2]>,
     pub car_xz: [f32; 2],
+    /// the stage map, while it is open
+    pub map: Option<MapFrame>,
+    /// road from the car to the waypoint (x, z), for the minimap
+    pub route: Vec<[f32; 2]>,
+    /// waypoint (x, z) and how far along the road it is (m)
+    pub waypoint: Option<([f32; 2], f32)>,
     /// unit forward vector (x, z)
     pub fwd: [f32; 2],
     /// e.g. "Balanced  85%"
@@ -532,6 +541,9 @@ impl Hud {
             free_roam: false,
             track: Vec::new(),
             car_xz: [0.0; 2],
+            map: None,
+            route: Vec::new(),
+            waypoint: None,
             fwd: [0.0, -1.0],
             quality: String::new(),
             stage: StageHud::default(),
@@ -606,7 +618,7 @@ impl Hud {
         let u = (h / 1080.0).max(0.5);
         let m = 30.0 * u;
         let (disp_rpm, gear_flash, time, steer, throttle, brake, g_head, g_trail, g_s, debug, controls_visible) = (self.disp_rpm, self.gear_flash, self.time, self.steer, self.throttle, self.brake, self.g_head, self.g_trail, self.g_s, self.debug, self.controls_visible);
-        let Hud { b, car, scratch, controls, stage, mode, free_roam, track, car_xz, fwd, quality, hits, hover, anim, tab_slide, .. } = &mut *self;
+        let Hud { b, car, scratch, controls, stage, mode, free_roam, track, car_xz, fwd, quality, hits, hover, anim, tab_slide, map, route, waypoint, .. } = &mut *self;
         b.clear();
         hits.clear();
 
@@ -616,7 +628,8 @@ impl Hud {
         let full = *mode == HudMode::Full;
         let free = *free_roam;
         let (track, car_xz, fwd, quality_label) = (&*track, *car_xz, *fwd, &*quality);
-        let menu_open = stage.menu.is_some() || stage.front.is_some();
+        let map_open = map.is_some();
+        let menu_open = stage.menu.is_some() || stage.front.is_some() || map_open;
 
 
         if !off && !menu_open {
@@ -688,6 +701,37 @@ impl Hud {
                     } else {
                         prev = None;
                     }
+                }
+                // the way to the waypoint, and the waypoint (on the rim when it is further away)
+                let mut prev: Option<[f32; 2]> = None;
+                for p in route.iter() {
+                    let q = to_map(p);
+                    let inside = (q[0] - mx) * (q[0] - mx) + (q[1] - my) * (q[1] - my) < r2;
+                    if inside {
+                        if let Some(a) = prev {
+                            b.stroke(a, q, 5.0 * u, 5.0 * u, [0.25, 0.70, 1.0, 0.95]);
+                        }
+                        prev = Some(q);
+                    } else {
+                        prev = None;
+                    }
+                }
+                if let Some((wp, dist)) = *waypoint {
+                    let q = to_map(&wp);
+                    let (dx, dy) = (q[0] - mx, q[1] - my);
+                    let l = (dx * dx + dy * dy).sqrt();
+                    let lim = r - 12.0 * u;
+                    let q = if l > lim { [mx + dx / l * lim, my + dy / l * lim] } else { q };
+                    b.disc(q[0], q[1], 9.0 * u, [0.03, 0.10, 0.18, 1.0]);
+                    b.disc(q[0], q[1], 7.0 * u, [0.25, 0.70, 1.0, 1.0]);
+                    b.disc(q[0], q[1], 2.5 * u, [1.0, 1.0, 1.0, 1.0]);
+                    scratch.clear();
+                    if dist >= 1000.0 {
+                        let _ = write!(scratch, "WAYPOINT  {:.1} KM", dist / 1000.0);
+                    } else {
+                        let _ = write!(scratch, "WAYPOINT  {:.0} M", dist);
+                    }
+                    st(b, mx, my - r - 18.0 * u, 16.0 * u, scratch, [0.25, 0.70, 1.0, 1.0], Align::Center, true, 0.08, u);
                 }
                 // lap progress around the rim
                 b.ring(mx, my, r - 1.5 * u, r, [1.0, 1.0, 1.0, 0.20]);
@@ -908,6 +952,11 @@ impl Hud {
             let a = (stage.banner_t * 2.5).min(1.0);
             let px = if stage.banner.len() <= 2 { 230.0 } else { 78.0 } * u;
             it(b, w * 0.5, h * 0.34, px, &stage.banner, alpha(stage.banner_col, a), Align::Center, false, u);
+        }
+
+        // =============== Stage map ===============
+        if let Some(f) = map.as_ref() {
+            mapui::draw(b, hits, *hover, f, w, h, time);
         }
 
         // =============== Title, main menu tabs, pause menu, update card, controls ===============

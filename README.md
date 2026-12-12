@@ -34,6 +34,9 @@ A rally driving game for Windows written in Rust with wgpu. The physics, graphic
 - 2.6 km stages with jumps, solid trees and boulders. Clip a boulder at speed and the car can roll
 - Rain with puddles and lightning; morning, midday, sunset and night
 - Lap timer, splits, saved best lap with a ghost car, and spoken pace notes
+- Stage map (M): painted terrain, rivers, bridges, the road coloured by surface, jumps and corners,
+  your trail and the ghost. Pan, zoom, and click the road to set a waypoint: a route to it shows on
+  the map and the minimap, and in Free Roam you can fast travel there
 - Engine, tyre and weather sounds generated live
 
 ## Planned
@@ -84,6 +87,8 @@ To drive a different car: `cargo run --release -- assets/cars/coupe.toml`
 | Enter | Restart the stage |
 | T / P | Time of day / rain |
 | L / H | Headlights / horn |
+| M | Stage map: drag to pan, scroll to zoom, click the road for a waypoint, right click clears it, C follows the car, F shows the whole stage, Enter drives there (Free Roam) |
+| N | Sound on / off |
 | E / Q | Shift up / down |
 | F1 | Show controls |
 | F2 / F4 | HUD style / graphics preset |

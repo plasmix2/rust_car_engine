@@ -93,6 +93,15 @@ impl Stage {
         self.seek_note();
     }
 
+    /// The car was moved to centreline index `i` (free roam fast travel).
+    pub fn warp(&mut self, i: usize) {
+        let i = i % self.n.max(1);
+        self.idx = i;
+        self.done = i as i32 - GATE_INDEX as i32;
+        self.far = self.done;
+        self.seek_note();
+    }
+
     /// Car is held on the line until the countdown ends.
     pub fn held(&self) -> bool {
         self.countdown > 0.0
