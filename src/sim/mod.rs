@@ -233,7 +233,7 @@ impl Vehicle {
             steer_red_speed: def.steering.reduction_speed_kmh.max(1.0),
             ackermann: def.steering.ackermann,
             // `rate` is steering-wheel slew; map to normalised steer units per second.
-            steer_rate: def.steering.rate * 0.5,
+            steer_rate: def.steering.rate * 0.7,
         };
 
         // Static ride height: mount points chosen so that the body sits level at cg_height.
@@ -498,9 +498,10 @@ impl Vehicle {
         if self.gear >= 1 {
             // Brake held at standstill with no throttle -> reverse
             // (near enough stopped: go straight into reverse)
-            if input.brake > 0.05 && thr < 0.05 && vf < 1.2 {
+            // (only once stopped: braking to a halt should not drop it straight into reverse)
+            if input.brake > 0.05 && thr < 0.05 && vf < 0.4 {
                 self.rev_timer += h;
-                if self.rev_timer > 0.06 {
+                if self.rev_timer > 0.25 {
                     self.rev_timer = 0.0;
                     self.start_shift(-1);
                     return;
@@ -557,22 +558,28 @@ impl Vehicle {
         let vlat = self.vel.dot(right);
         let beta = if vf > 1.5 { (vlat / vf).atan() } else { 0.0 }; // body slip, + = velocity right of heading
         let v_ms = speed.max(0.1);
-        let mut max_ang = c.max_steer * (1.0 - c.steer_red * (speed * 3.6 / c.steer_red_speed).clamp(0.0, 1.0));
-        if a.steer_limit > 0.0 {
-            // angle at which the front tyres reach their peak slip angle at this speed
-            // (less grip underfoot = less cornering to ask for)
-            let grip_f = (0.5 * (self.wheels[0].grip + self.wheels[1].grip)).clamp(0.2, 1.2);
-            let lim = ((c.wb * 10.0 * grip_f / (v_ms * v_ms)).atan() + a.steer_margin).min(c.max_steer);
-            max_ang = max_ang + (max_ang.min(lim) - max_ang) * a.steer_limit.min(1.0);
-        }
+        let max_ang = c.max_steer * (1.0 - c.steer_red * (speed * 3.6 / c.steer_red_speed).clamp(0.0, 1.0));
         let target = input.steer.clamp(-1.0, 1.0);
         let dmax = c.steer_rate * h;
         self.steer_n += (target - self.steer_n).clamp(-dmax, dmax);
+        let mut d_drv = self.steer_n * max_ang;
+        if a.steer_limit > 0.0 && vf > 3.0 {
+            // keep the front tyres at (just past) their peak slip angle: winding on more lock than that
+            // only scrubs the nose wide. The window follows where the front axle is actually heading,
+            // so it still lets you steer into a slide.
+            let vy_f = (self.vel + omega_w.cross(fwd * c.a)).dot(right);
+            let heading = (vy_f / vf).atan();
+            let l = self.tire.alpha_peak.atan() + 0.35 * a.steer_margin;
+            let lim = d_drv.clamp(heading - l, heading + l);
+            d_drv += (lim - d_drv) * a.steer_limit.min(1.0) * smoothstep(3.0, 8.0, vf);
+        }
+        let _ = v_ms;
         // automatic counter-steer into a slide
-        let dz = a.counter_deadzone_deg.to_radians();
+        // a car on its tyres' grip peak runs some body slip in a normal corner: only catch a real slide
+        let dz = a.counter_deadzone_deg.to_radians() + 0.6 * self.tire.alpha_peak.atan();
         let cs_t = if a.counter_steer > 0.0 { (a.counter_steer * beta.signum() * (beta.abs() - dz).max(0.0)).clamp(-0.5, 0.5) } else { 0.0 };
         self.cs += (cs_t - self.cs) * (1.0 - (-h / 0.05).exp());
-        let d = (self.steer_n * max_ang + self.cs).clamp(-c.max_steer, c.max_steer);
+        let d = (d_drv + self.cs).clamp(-c.max_steer, c.max_steer);
         let td = d.tan();
         let dl = (c.wb * td / (c.wb + 0.5 * c.track_f * td)).atan();
         let dr = (c.wb * td / (c.wb - 0.5 * c.track_f * td)).atan();
@@ -754,7 +761,10 @@ impl Vehicle {
         let esc_wheel = if yaw < 0.0 { 0 } else { 1 };
         let mut kmax = 0.0f32;
         for i in 0..4 { if c.shares[i] > 0.0 { kmax = kmax.max(self.wheels[i].kappa); } }
-        let tcs = 1.0 - self.def.assists.traction_control * smoothstep(0.10, 0.24, kmax);
+        // traction control trims part throttle, but a floored pedal is allowed to light up the tyres
+        let floor = thr_cmd * thr_cmd;
+        let tc_lo = 0.10 + 0.38 * floor;
+        let tcs = 1.0 - self.def.assists.traction_control * (1.0 - 0.5 * floor) * smoothstep(tc_lo, tc_lo + 0.25, kmax);
         let esc = (1.0 - self.def.assists.stability * smoothstep(0.20, 0.50, if input.handbrake > 0.1 { 0.0 } else { beta.abs() })) * (1.0 - 0.9 * esc_lvl);
         let pedal = (thr_cmd * tcs * esc).powf(0.85);
         let mut thr_eff = 1.0 - (1.0 - pedal) * (1.0 - idle_thr);
@@ -776,7 +786,9 @@ impl Vehicle {
         let mut w_in0 = 0.0;
         for i in 0..4 { w_in0 += c.shares[i] * self.wheels[i].omega; }
         let rpm_in = (ratio * w_in0).abs() * RPM_PER_RAD;
-        let cen = smoothstep(1000.0, 3400.0, rpm);
+        // launch: the harder the pedal, the more the engine revs before the clutch bites, so flooring
+        // it from a standstill dumps the clutch at high revs and spins the tyres instead of bogging
+        let cen = smoothstep(1000.0 + 1900.0 * thr_cmd, 3400.0 + 900.0 * thr_cmd, rpm);
         let lock_rpm = 1100.0 + 1900.0 * thr_cmd;
         let lock = smoothstep(lock_rpm, lock_rpm + 300.0, rpm_in);
         let eng = 0.028f32.max(cen).max(lock) * smoothstep(500.0, 800.0, rpm);
@@ -832,7 +844,9 @@ impl Vehicle {
             let dw = h * (rest[i] + drive) / ie_w[i];
             let mut om = w.omega + dw;
             // brake torque (exact Coulomb clamp)
-            let abs_f = if self.def.assists.abs && speed > 3.0 { ((w.kappa + 0.26) / 0.07).clamp(0.0, 1.0) } else { 1.0 };
+            // ABS holds each tyre near its peak slip, so the fronts still steer while braking hard
+            let kp = self.tire.kappa_peak;
+            let abs_f = if self.def.assists.abs && speed > 3.0 { ((w.kappa + 1.5 * kp) / (0.45 * kp)).clamp(0.0, 1.0) } else { 1.0 };
             let brk_cmd = (if i == esc_wheel { brk_cmd.max(0.7 * esc_lvl) } else if i >= 2 { brk_cmd * (1.0 - 0.85 * esc_lvl) } else { brk_cmd }) * abs_f;
             let tb = if w.front {
                 brk_cmd * c.brk_f
