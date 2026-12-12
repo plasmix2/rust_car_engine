@@ -434,6 +434,58 @@ fn fs_mesh(in: MOut) -> @location(0) vec4<f32> {
             let deep = mix(vec3<f32>(0.018, 0.036, 0.034), vec3<f32>(0.05, 0.045, 0.03), g.wx.x);
             col = deep * (sun * max(dot(Nw, L), 0.0) * 0.4 + ambient(Nw)) + env(reflect(-V, Nw)) * fres * 0.85 + min(sun * ggx(Nw, V, L, 0.07, 0.02) * 0.9, vec3<f32>(6.0));
         }
+        case 12: {
+            // tunnel lamp: glows, a touch brighter at night
+            col = in.col.rgb * (5.0 + 4.0 * f32(g.lamp_p.w > 0.0));
+        }
+        case 13: {
+            // dressed stone: courses 0.7 m high, blocks 1.5 m long, each laid half over the joint
+            // below; col.rg = metres across and up the wall, col.b = how pale the stone is
+            let p = in.col.rg;
+            let row = floor(p.y / 0.7);
+            let q = vec2<f32>(p.x / (1.2 + 0.6 * hash21(vec2<f32>(row, 9.0))) + row * 0.5 + hash21(vec2<f32>(row, 3.0)) * 0.3, p.y / 0.7);
+            let cell = floor(q);
+            let f = fract(q);
+            let edge = min(min(f.x, 1.0 - f.x) * 1.5, min(f.y, 1.0 - f.y) * 0.7);
+            let joint = 1.0 - smoothstep(0.010, 0.028 + px * 2.0, edge);
+            let tone = 0.62 + 0.6 * hash21(cell + vec2<f32>(17.0, 5.0));
+            let grain = 0.82 + 0.36 * vnoise(p * 7.0) * vnoise(p * 23.0 + 4.0);
+            var alb = vec3<f32>(0.25, 0.225, 0.19) * in.col.b * tone * grain;
+            // rain stains running down from the coping, lichen near the ground
+            alb *= 1.0 - 0.38 * smoothstep(0.5, 0.85, vnoise(vec2<f32>(p.x * 2.6, p.y * 0.18)));
+            alb = mix(alb, vec3<f32>(0.10, 0.12, 0.05), 0.5 * smoothstep(0.55, 0.8, vnoise(p * 1.7)) * smoothstep(2.5, 0.0, p.y));
+            alb = mix(alb, vec3<f32>(0.035, 0.032, 0.03), joint);
+            // the blocks are pitched: a little rounding towards each joint catches the light
+            let bev = (1.0 - smoothstep(0.0, 0.09, edge)) * (1.0 - joint);
+            col = alb * (sun * nl * (1.0 - 0.3 * bev) + amb * (1.0 - 0.4 * joint) + hl) + sun * ggx(N, V, L, 0.65, 0.04) * 0.12 * (1.0 - joint);
+        }
+        case 14: {
+            // tunnel lining; col.r = metres along, col.g = height above the road, col.b = daylight
+            let u = in.col.r;
+            let h = in.col.g;
+            let day = in.col.b;
+            var alb = vec3<f32>(0.30, 0.29, 0.27) * (0.86 + 0.24 * vnoise(vec2<f32>(u * 0.9, h * 1.3)) + 0.08 * vnoise(vec2<f32>(u * 7.0, h * 7.0)));
+            // a band of pale glazed tiles at eye height, with grout lines
+            let tiles = smoothstep(0.85, 0.88, h) * (1.0 - smoothstep(2.35, 2.38, h));
+            let tq = abs(fract(vec2<f32>(u / 0.3, h / 0.15)) - 0.5);
+            let grout = 1.0 - smoothstep(0.42, 0.46, max(tq.x * 1.0, tq.y));
+            alb = mix(alb, mix(vec3<f32>(0.40, 0.385, 0.33), vec3<f32>(0.14, 0.13, 0.12), 1.0 - grout), tiles);
+            // a reflective yellow line along the walkway, and the kerb painted in blocks
+            alb = mix(alb, vec3<f32>(0.75, 0.55, 0.06), smoothstep(0.62, 0.64, h) * (1.0 - smoothstep(0.76, 0.78, h)));
+            let kerb = 1.0 - step(0.25, h);
+            alb = mix(alb, select(vec3<f32>(0.55, 0.55, 0.52), vec3<f32>(0.08, 0.08, 0.08), fract(u / 2.0) < 0.5), kerb * step(-0.05, h) * 0.85);
+            // concrete rings every 4 m, road grime low down and soot on the roof
+            let ring = abs(fract(u / 4.0 + 0.5) - 0.5) * 4.0;
+            alb *= 1.0 - 0.6 * (1.0 - smoothstep(0.01, 0.035 + px, ring)) * (1.0 - tiles);
+            alb *= mix(0.5, 1.0, smoothstep(0.0, 1.0, h));
+            alb *= mix(1.0, 0.32, smoothstep(3.6, 5.6, h)) * (1.0 - 0.25 * vnoise(vec2<f32>(u * 0.35, h * 2.0)) * smoothstep(3.0, 5.0, h));
+            // warm light pooling under each roof lamp (every 12 m) and from the amber guide lamps
+            let lu = abs(fract((u - 5.2) / 12.0 + 0.5) - 0.5) * 12.0;
+            let pool = exp(-lu * lu / 20.0) * (0.35 + 0.65 * smoothstep(0.0, 4.5, h));
+            let lamp_light = vec3<f32>(1.0, 0.80, 0.52) * (0.75 * pool + 0.06);
+            let sheen = ggx(N, V, normalize(vec3<f32>(0.0, 1.0, 0.0)), 0.35, 0.04) * pool * tiles * 0.6;
+            col = alb * ((sun * nl + amb) * day + lamp_light + hl) + vec3<f32>(1.0, 0.8, 0.52) * sheen;
+        }
         default: {
             let w = 1.0 / 4.0;
             if (in.col.b > 1.5) {

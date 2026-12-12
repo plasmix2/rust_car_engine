@@ -102,6 +102,38 @@ pub struct Bridge {
     hi: Vec2,
 }
 
+/// Half the width inside a tunnel, wall to wall.
+pub const TUNNEL_HALF: f32 = ROAD_HALF_WIDTH + 1.4;
+/// Height of a tunnel's side walls, and of the top of its arched roof, above the road.
+pub const TUNNEL_WALL: f32 = 3.6;
+pub const TUNNEL_CROWN: f32 = 5.8;
+/// The hill over a tunnel is at least this high above the road.
+const TUNNEL_COVER: f32 = 15.0;
+/// Road points (2 m apart) in a tunnel, and in the rock cutting leading to each end.
+const TUNNEL_POINTS: usize = 42;
+const TUNNEL_APPROACH: usize = 16;
+/// How far either side of the road the hill over a tunnel is cut away (and covered again by its roof).
+pub const TUNNEL_SLOT: f32 = TUNNEL_HALF + 3.2;
+
+/// A tunnel carrying the road through a hill.
+#[derive(Clone, Debug)]
+pub struct Tunnel {
+    /// centreline index of the entry portal; the tunnel runs to `start + len`
+    pub start: usize,
+    pub len: usize,
+    /// the road through it, entry portal to exit portal (2 m apart)
+    pub path: Vec<Vec3>,
+    /// the hillside over it: for each road point, the ground across the slot from left to right
+    pub cover: Vec<Vec<Vec3>>,
+}
+
+impl Tunnel {
+    /// Is centreline index `i` inside the tunnel?
+    pub fn contains(&self, i: usize, n: usize) -> bool {
+        (i + n - self.start) % n < self.len
+    }
+}
+
 /// What a stage is made of, besides its shape.
 #[derive(Clone, Copy, Default)]
 pub struct Layout<'a> {
@@ -115,6 +147,8 @@ pub struct Layout<'a> {
     pub land: Land,
     /// rivers across the map; each crossing gets a bridge
     pub rivers: u8,
+    /// tunnels through hills
+    pub tunnels: u8,
 }
 /// Stretches of the lap (fraction start, end) that are tarmac, and how long each end blends into gravel.
 /// Tarmac stretches of the original stage, as fractions of the lap.
@@ -197,6 +231,7 @@ pub struct World {
     pub deform: crate::deform::Deform,
     rivers: Vec<River>,
     pub bridges: Vec<Bridge>,
+    pub tunnels: Vec<Tunnel>,
     /// water surface along each river: (centre, half the width across), in runs
     pub water: Vec<Vec<(Vec3, Vec3)>>,
     /// Centreline indices of the jump crests.
@@ -344,6 +379,53 @@ impl World {
             }
         }
         let near_bridge = |i: usize, margin: usize| spans.iter().any(|&(st, len)| (0..len).any(|o| ((st + o) % n_pts).abs_diff(i).min(n_pts - ((st + o) % n_pts).abs_diff(i)) <= margin));
+        let ring = |a: usize, b: usize| a.abs_diff(b).min(n_pts - a.abs_diff(b));
+
+        // tunnels: where the road already runs deepest below the land and bends least, away from the
+        // start and the bridges. A hill is raised over each so there is always rock to go through
+        let cover: Vec<f32> = (0..n_pts).map(|i| base_height(pts2[i].x, pts2[i].y, seed, land) - ys[i]).collect();
+        let heading = |i: usize| { let d = pts2[(i + 1) % n_pts] - pts2[i]; d.y.atan2(d.x) };
+        let mut tunnel_spans: Vec<(usize, usize, f32)> = Vec::new();
+        for _ in 0..layout.tunnels {
+            let room = TUNNEL_POINTS + 2 * TUNNEL_APPROACH;
+            let best = (90..n_pts - room - 40)
+                .filter(|&s| (0..=room).all(|o| !near_bridge(s + o, 30)))
+                .filter(|&s| tunnel_spans.iter().all(|&(t, _, _)| ring(s, t) > 3 * room))
+                .filter_map(|s| {
+                    let mid = s + TUNNEL_APPROACH;
+                    let turn: f32 = (mid..mid + TUNNEL_POINTS).map(|i| { let a = heading(i + 1) - heading(i); a.sin().atan2(a.cos()).abs() }).sum();
+                    (turn < 0.9).then(|| (s, (mid..mid + TUNNEL_POINTS).map(|i| cover[i]).fold(f32::MAX, f32::min) - turn * 8.0))
+                })
+                .max_by(|a, b| a.1.total_cmp(&b.1));
+            if let Some((s, _)) = best {
+                let start = s + TUNNEL_APPROACH;
+                let low = (start..start + TUNNEL_POINTS).map(|i| cover[i]).fold(f32::MAX, f32::min);
+                tunnel_spans.push((start, TUNNEL_POINTS, (TUNNEL_COVER + 3.0 - low).max(0.0)));
+            }
+        }
+        let near_tunnel = |i: usize, margin: usize| tunnel_spans.iter().any(|&(st, len, _)| (i + n_pts + margin - st) % n_pts < len + 2 * margin);
+        // the hill raised over a tunnel: full height along it, falling away over 60 m
+        let mounds: Vec<(Vec<Vec2>, f32, Vec2, Vec2)> = tunnel_spans
+            .iter()
+            .map(|&(st, len, need)| {
+                let path: Vec<Vec2> = (0..=len).map(|o| pts2[(st + o) % n_pts]).collect();
+                let lo = path.iter().fold(Vec2::splat(f32::MAX), |a, p| a.min(*p)) - 62.0;
+                let hi = path.iter().fold(Vec2::splat(f32::MIN), |a, p| a.max(*p)) + 62.0;
+                (path, need, lo, hi)
+            })
+            .collect();
+        let mound = |x: f32, z: f32| -> f32 {
+            let p = Vec2::new(x, z);
+            mounds
+                .iter()
+                .filter(|m| m.1 > 0.0 && p.x > m.2.x && p.y > m.2.y && p.x < m.3.x && p.y < m.3.y)
+                .map(|(path, need, _, _)| {
+                    let d = path.iter().map(|q| q.distance_squared(p)).fold(f32::MAX, f32::min).sqrt();
+                    need * (1.0 - smoothstep(4.0, 60.0, d))
+                })
+                .fold(0.0, f32::max)
+        };
+        let land_at = |x: f32, z: f32| base_height(x, z, seed, land) + mound(x, z);
 
         // jumps: crests on the straightest stretches, well apart from each other and the start
         let bend = |i: usize| -> f32 {
@@ -352,7 +434,7 @@ impl World {
                 ((p(4) - p(2)).normalize()).perp_dot((p(2) - p(0)).normalize()).abs()
             }).sum()
         };
-        let mut order: Vec<usize> = (70..n_pts - 70).filter(|&i| !near_bridge(i, 40)).collect();
+        let mut order: Vec<usize> = (70..n_pts - 70).filter(|&i| !near_bridge(i, 40) && !near_tunnel(i, TUNNEL_APPROACH + 30)).collect();
         let bends: Vec<f32> = (0..n_pts).map(bend).collect();
         order.sort_by(|a, b| bends[*a].total_cmp(&bends[*b]));
         let mut jumps: Vec<usize> = Vec::new();
@@ -428,9 +510,25 @@ impl World {
             for i in 0..N {
                 let x = -HALF_EXTENT + i as f32 * CELL;
                 let idx = j * N + i;
-                let h_base = base_height(x, z, seed, land);
+                let h_base = land_at(x, z);
                 let d = dist[idx];
-                let w = smoothstep(ROAD_HALF_WIDTH + 2.5, ROAD_HALF_WIDTH + 34.0, d);
+                // the road is cut into the land, in a gentle cutting; through a tunnel the slot is
+                // only as wide as the tunnel, and it narrows to a rock cutting on the way in
+                let (mut inner, mut outer) = (ROAD_HALF_WIDTH + 2.5, ROAD_HALF_WIDTH + 34.0);
+                if d < 60.0 {
+                    let sg = seg[idx] as usize;
+                    for &(st, len, _) in &tunnel_spans {
+                        let off = (sg + n_pts + TUNNEL_APPROACH - st) % n_pts;
+                        if off < len + 2 * TUNNEL_APPROACH {
+                            // 0 at the far end of an approach, 0.8 at a portal, 1 inside the tunnel
+                            let a = TUNNEL_APPROACH as f32;
+                            let k = if off < TUNNEL_APPROACH { off as f32 / a * 0.8 } else if off < TUNNEL_APPROACH + len { 1.0 } else { (len + 2 * TUNNEL_APPROACH - off) as f32 / a * 0.8 };
+                            inner += (TUNNEL_HALF + 1.0 - inner) * k;
+                            outer += (TUNNEL_SLOT - outer) * k;
+                        }
+                    }
+                }
+                let w = smoothstep(inner, outer, d);
                 let mut h = if d < f32::MAX { ry[idx] + (h_base - ry[idx]) * w } else { h_base };
                 // shallow ditch beside the road, small camber / crown
                 if d < f32::MAX {
@@ -491,7 +589,7 @@ impl World {
         }
 
         // ---- 4. trees -----------------------------------------------------------------------------
-        let mut w = World { heights, surf, asphalt, mud, snow: layout.snow, grip, road_dist: dist.clone(), centerline, trees: Vec::new(), rocks: Vec::new(), solid: Default::default(), deform: crate::deform::Deform::new(), rivers: rivers.clone(), bridges: Vec::new(), water: Vec::new(), jumps, wet: 0.0, length };
+        let mut w = World { heights, surf, asphalt, mud, snow: layout.snow, grip, road_dist: dist.clone(), centerline, trees: Vec::new(), rocks: Vec::new(), solid: Default::default(), deform: crate::deform::Deform::new(), rivers: rivers.clone(), bridges: Vec::new(), tunnels: Vec::new(), water: Vec::new(), jumps, wet: 0.0, length };
         // bridge decks follow the road over the gorge, a little past each bank
         for &(st, len) in &spans {
             let deck: Vec<Vec3> = (0..len + 6).map(|o| w.centerline[(st + n_pts + o - 3) % n_pts]).collect();
@@ -501,6 +599,25 @@ impl World {
                 hi = hi.max(Vec2::new(p.x, p.z));
             }
             w.bridges.push(Bridge { deck, lo: lo - DECK_HALF, hi: hi + DECK_HALF });
+        }
+        // tunnels: the road through each, and the hillside that roofs it over
+        for &(st, len, _) in &tunnel_spans {
+            let path: Vec<Vec3> = (0..=len).map(|o| w.centerline[(st + o) % n_pts]).collect();
+            let cover = (0..=len)
+                .map(|o| {
+                    let i = st + o;
+                    let f = w.centerline[(i + 1) % n_pts] - w.centerline[(i + n_pts - 1) % n_pts];
+                    let side = Vec2::new(-f.z, f.x).normalize_or_zero();
+                    let c = Vec2::new(path[o].x, path[o].z);
+                    (0..=12)
+                        .map(|k| {
+                            let q = c + side * (k as f32 / 6.0 - 1.0) * (TUNNEL_SLOT + 1.5);
+                            Vec3::new(q.x, land_at(q.x, q.y).max(path[o].y + TUNNEL_CROWN + 1.2), q.y)
+                        })
+                        .collect()
+                })
+                .collect();
+            w.tunnels.push(Tunnel { start: st, len, path, cover });
         }
         // the water: a strip along each river, a little below the lower bank
         for r in &rivers {
@@ -572,7 +689,7 @@ impl World {
             let off = (ROAD_HALF_WIDTH + 1.6 + rnd() * 13.0) * if rnd() < 0.5 { -1.0 } else { 1.0 };
             let (x, z) = (a.x - d.z * off, a.z + d.x * off);
             let k = (((z + HALF_EXTENT) / CELL) as usize).min(N - 1) * N + (((x + HALF_EXTENT) / CELL) as usize).min(N - 1);
-            if w.road_dist[k] < ROAD_HALF_WIDTH + 1.4 || w.river_dist(x, z) < 26.0 { continue; }
+            if w.road_dist[k] < ROAD_HALF_WIDTH + 1.4 || w.river_dist(x, z) < 26.0 || near_tunnel(i, TUNNEL_APPROACH) { continue; }
             let scale = 0.35 + 0.65 * rnd() + rnd().powi(6) * 1.8;
             w.rocks.push((Vec3::new(x, w.height(x, z), z), scale, rnd() * 6.28));
         }
@@ -595,6 +712,35 @@ impl World {
                 for s in [-1.0, 1.0] {
                     let o = s * (DECK_HALF - 0.15);
                     solids.push((pair[0].x - d.z * o, pair[0].z + d.x * o, 0.14, f32::INFINITY));
+                }
+            }
+        }
+        // tunnel walls, and the rock face either side of each portal
+        for t in &w.tunnels {
+            // the bore and its walkways run on 1.2 m into each portal's headwall
+            let (f0, f1) = ((t.path[1] - t.path[0]).normalize_or_zero(), (t.path[t.len] - t.path[t.len - 1]).normalize_or_zero());
+            let mut bore = vec![t.path[0] - f0 * 1.2];
+            bore.extend(t.path.iter().copied());
+            bore.push(t.path[t.len] + f1 * 1.2);
+            for pair in bore.windows(2) {
+                let d = (pair[1] - pair[0]).normalize_or_zero();
+                for f in [0.0, 0.5] {
+                    let p = pair[0].lerp(pair[1], f);
+                    for s in [-1.0, 1.0] {
+                        // the walkway kerb
+                        let o = s * (TUNNEL_HALF - 0.6);
+                        solids.push((p.x - d.z * o, p.z + d.x * o, 0.4, f32::INFINITY));
+                    }
+                }
+            }
+            for (p, q) in [(bore[0], bore[1]), (bore[t.len + 2], bore[t.len + 1])] {
+                let d = (q - p).normalize_or_zero();
+                let mut o = TUNNEL_HALF - 0.6;
+                while o < TUNNEL_SLOT + 2.0 {
+                    for s in [-1.0, 1.0] {
+                        solids.push((p.x - d.z * o * s, p.z + d.x * o * s, 0.4, f32::INFINITY));
+                    }
+                    o += 0.6;
                 }
             }
         }
@@ -767,6 +913,22 @@ mod tests {
             }
             println!("{}: {:.0} m, grade {:.1}%, radius {:.0} m, {} trees, {} bridges", st.name, w.length, max_grade * 100.0, min_radius, w.trees.len(), w.bridges.len());
             assert_eq!(w.bridges.len(), 2 * st.rivers as usize, "{}: every river is crossed twice", st.name);
+            assert_eq!(w.tunnels.len(), st.tunnels as usize, "{}: tunnels", st.name);
+            for t in &w.tunnels {
+                // the road through is clear of the walls, there is rock over the roof, and no jump inside
+                let over = t.path.iter().zip(&t.cover).map(|(p, row)| row[row.len() / 2].y - p.y).fold(f32::MAX, f32::min);
+                println!("  tunnel at {:.3} of the lap, {:.0} m long, at least {over:.1} m of hill above the road", t.start as f32 / n as f32, t.len as f32 * 2.0);
+                assert!(over > TUNNEL_CROWN + 1.0, "{}: tunnel roof sticks out", st.name);
+                assert!(w.jumps.iter().all(|&j| !t.contains(j, n)), "{}: jump in a tunnel", st.name);
+                for p in &t.path {
+                    assert!(w.solids_near(p.x, p.z).all(|s| Vec2::new(s.0 - p.x, s.1 - p.z).length() - s.2 > ROAD_HALF_WIDTH), "{}: something blocks the tunnel", st.name);
+                }
+                // the land beside the slot really is a hill
+                let mid = t.path[t.len / 2];
+                let row = &t.cover[t.len / 2];
+                let edge = row[0];
+                assert!(w.height(edge.x, edge.z) > mid.y + TUNNEL_CROWN, "{}: no hill beside the tunnel", st.name);
+            }
             for b in &w.bridges {
                 let i = w.centerline.iter().position(|p| *p == b.deck[0]).unwrap();
                 println!("  bridge at {:.3} of the lap, {:.0} m long, {:.1} m above the river bed", i as f32 / n as f32, b.deck.len() as f32 * 2.0, b.deck[b.deck.len() / 2].y - w.height(b.deck[b.deck.len() / 2].x, b.deck[b.deck.len() / 2].z));
