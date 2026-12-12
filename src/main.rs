@@ -147,6 +147,23 @@ enum NetRow {
     Back,
 }
 
+/// Another player's car to crash into, for one frame of physics.
+struct Rival {
+    id: net::PlayerId,
+    /// seconds until we bounce off it again
+    cool: f32,
+    /// middle of the body (not the centre of gravity)
+    pos: Vec3,
+    rot: Quat,
+    vel: Vec3,
+    half: (f32, f32),
+    mass: f32,
+}
+
+/// After bouncing off another player's car, keep clear of it without bouncing again for this
+/// long: their car only reacts once we hear about it.
+const BUMP_COOLDOWN: f32 = 0.3;
+
 /// Longest player name.
 const NAME_LEN: usize = 16;
 /// Room codes are this many letters and digits.
@@ -304,6 +321,11 @@ struct Game {
     net_note: String,
     /// server address from settings.toml
     server: Option<String>,
+    /// other players' cars that can be hit, and where each was last frame
+    rival_solid: std::collections::HashSet<net::PlayerId>,
+    rival_last: std::collections::HashMap<net::PlayerId, Vec3>,
+    /// seconds until we bounce off that car again
+    rival_cool: std::collections::HashMap<net::PlayerId, f32>,
     world: World,
     vehicle: sim::Vehicle,
     stage: Stage,
@@ -523,6 +545,9 @@ impl Game {
             code_input: String::new(),
             net_note: String::new(),
             server: None,
+            rival_solid: Default::default(),
+            rival_last: Default::default(),
+            rival_cool: Default::default(),
             def,
             world,
             vehicle,
@@ -657,6 +682,8 @@ impl Game {
 
     fn place(&mut self, pos: Vec3, rot: Quat) {
         self.vehicle.place(pos, rot);
+        // we may land on someone: ghost through everyone until clear
+        self.rival_solid.clear();
         self.cam_yaw = heading(rot);
         self.cam_init = true;
         self.last_wheels = None;
@@ -1526,7 +1553,7 @@ impl Game {
             NetRow::Code => {
                 let mut desc = String::from("Give this code to your friends.\nThey pick Multiplayer, Join room.\n\nIN THE ROOM");
                 let mut names = vec![format!("{} (you)", self.player_name)];
-                for (_, r, _) in self.net.players() {
+                for (_, r, _) in self.net.players(self.vehicle.state().pos) {
                     names.push(match r.best_lap {
                         Some(t) => format!("{}  {}", r.info.name, render::hud::fmt_time(t)),
                         None => r.info.name.clone(),
@@ -1624,6 +1651,19 @@ impl Game {
                         self.note(&format!("{} PICKED {}", by.to_uppercase(), stages::STAGES[i].name));
                     }
                 }
+                net::NetEvent::Bumped(from, dv) => {
+                    // they saw the crash first; don't bounce off them again for it
+                    if self.demo.is_some() && self.rival_cool.get(&from).is_some_and(|c| *c > 0.0) {
+                        println!("ignored a bump from {from}: already bounced");
+                    }
+                    if self.screen == Screen::Playing && self.rival_cool.get(&from).is_none_or(|c| *c <= 0.0) {
+                        self.vehicle.nudge(dv);
+                        if self.demo.is_some() {
+                            println!("bumped by {from}: {:.1} m/s", dv.length());
+                        }
+                        self.rival_cool.insert(from, BUMP_COOLDOWN);
+                    }
+                }
                 net::NetEvent::Closed(why) => {
                     if self.demo.is_some() {
                         println!("closed: {why}");
@@ -1634,6 +1674,39 @@ impl Game {
                 }
             }
         }
+    }
+
+    /// Other players' cars we can hit, where they are right now. A car only turns solid once it
+    /// has been clear of ours, so cars that start on the same line, or are put back on the road
+    /// on top of each other, drive apart instead of exploding.
+    fn solid_rivals(&mut self) -> Vec<Rival> {
+        let me = self.vehicle.state().pos;
+        let mut out = Vec::new();
+        let mut seen = std::collections::HashMap::new();
+        for (id, info, snap) in self.net.bodies() {
+            let (pos, rot) = snap.pose();
+            let flat = Vec2::new(pos.x - me.x, pos.z - me.z).length();
+            // jumped a long way since last frame: put back on the road, ghost again
+            let teleported = self.rival_last.get(&id).is_some_and(|p: &Vec3| p.distance(pos) > 15.0);
+            if teleported {
+                self.rival_solid.remove(&id);
+            }
+            if flat > 7.0 {
+                self.rival_solid.insert(id);
+            }
+            seen.insert(id, pos);
+            if !self.rival_solid.contains(&id) || flat > 12.0 {
+                continue;
+            }
+            let def = self.cars.iter().find(|(p, _)| std::path::Path::new(p).file_stem().is_some_and(|s| s.to_string_lossy() == info.car)).map_or(&self.def, |(_, d)| d);
+            let b = &def.body;
+            let zc = -b.cg_to_front_axle + b.wheelbase * 0.5;
+            out.push(Rival { id, cool: self.rival_cool.get(&id).copied().unwrap_or(0.0), pos: pos + rot * Vec3::new(0.0, 0.0, zc), rot, vel: Vec3::from_array(snap.vel), half: (b.size[0] * 0.5, b.size[2] * 0.5), mass: b.mass });
+        }
+        self.rival_solid.retain(|id| seen.contains_key(id));
+        self.rival_cool.retain(|id, _| seen.contains_key(id));
+        self.rival_last = seen;
+        out
     }
 
     /// The colour another player's car is painted.
@@ -1850,11 +1923,22 @@ impl Game {
             let p = self.vehicle.state().pos;
             self.world.solids_near(p.x, p.z).copied().collect()
         };
+        let mut rivals = if in_menu { Vec::new() } else { self.solid_rivals() };
+        let mut bumps = Vec::new();
         self.acc += dt;
         let mut steps = 0;
         while self.acc >= PHYSICS_DT && steps < 100 {
             self.vehicle.step(PHYSICS_DT, &input, &self.world);
             self.vehicle.collide(solids.iter());
+            for r in rivals.iter_mut() {
+                r.pos += r.vel * PHYSICS_DT;
+                r.cool -= PHYSICS_DT;
+                if let Some(dv) = self.vehicle.collide_car(r.pos, r.rot, r.vel, r.half, r.mass, r.cool <= 0.0) {
+                    // we saw it first: their share goes to their game, and one crash is one bounce
+                    r.cool = BUMP_COOLDOWN;
+                    bumps.push((r.id, dv));
+                }
+            }
             input.shift_up = false;
             input.shift_down = false;
             self.acc -= PHYSICS_DT;
@@ -1862,6 +1946,15 @@ impl Game {
         }
         if steps == 100 {
             self.acc = 0.0;
+        }
+        for r in &rivals {
+            self.rival_cool.insert(r.id, r.cool);
+        }
+        for (id, dv) in bumps {
+            if self.demo.is_some() {
+                println!("crashed into {id} at {:.1} m/s, sent them {:.1} m/s", self.vehicle.state().vel.length(), dv.length());
+            }
+            self.net.bump(id, dv);
         }
         let state = self.vehicle.state();
         self.vehicle.clear_events();
@@ -2108,7 +2201,7 @@ impl Game {
         // other players, solid in their own paint, with their names over them while driving
         let mut players = Vec::new();
         let mut names = Vec::new();
-        for (_, rc, snap) in self.net.players() {
+        for (_, rc, snap) in self.net.players(state.pos) {
             let Some(c) = snap else { continue };
             let (pos, rot) = c.pose();
             players.push(render::PlayerCar { pos, rot, color: self.paint_of(&rc.info), steer: c.steer, spin: c.spin, brake: c.flags & 1 != 0, reverse: c.gear < 0, headlights: c.flags & 2 != 0 });
