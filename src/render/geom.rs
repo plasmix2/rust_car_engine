@@ -13,6 +13,8 @@ pub const M_RIM: f32 = 5.0;
 pub const M_TRIM: f32 = 6.0;
 pub const M_PROP: f32 = 7.0;
 pub const M_WATER: f32 = 11.0;
+/// open sea; col.r = depth of water under the surface (m)
+pub const M_SEA: f32 = 15.0;
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]

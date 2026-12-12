@@ -38,11 +38,16 @@ pub struct Shape {
     pub switchbacks: f32,
     /// how wiggly the bends are, 1 = normal
     pub twist: f32,
+    /// bends the whole loop round into a horseshoe; how far round it goes, in radians either side
+    /// of the middle (0 = straight)
+    pub bend: f32,
+    /// snakes the whole loop into an S, as a share of the base radius (0 = none)
+    pub snake: f32,
 }
 
 impl Default for Shape {
     fn default() -> Self {
-        Shape { stretch: 1.0, lobe: 0.0, switchbacks: 0.0, twist: 1.0 }
+        Shape { stretch: 1.0, lobe: 0.0, switchbacks: 0.0, twist: 1.0, bend: 0.0, snake: 0.0 }
     }
 }
 
@@ -53,11 +58,114 @@ pub struct Land {
     pub hills: f32,
     /// 0 = rounded hills, 1 = sharp mountain ridges
     pub ridged: f32,
+    /// how much of the horizon is open sea: 0 = inland, 0.5 = a coast along one side, 1 = an
+    /// island with water all round. The shore follows the outside of the road at a short distance,
+    /// so the road runs along it
+    pub sea: f32,
 }
 
 impl Default for Land {
     fn default() -> Self {
-        Land { hills: 1.0, ridged: 0.0 }
+        Land { hills: 1.0, ridged: 0.0, sea: 0.0 }
+    }
+}
+
+/// Height of the sea's surface.
+pub const SEA_LEVEL: f32 = 2.0;
+/// How far below the sea the bed goes at its deepest.
+const SEABED: f32 = SEA_LEVEL - 16.0;
+/// Angular resolution of the shoreline.
+const SHORE_BINS: usize = 720;
+
+/// The open sea: where the shore is, and how the land falls into the water.
+#[derive(Clone, Debug)]
+pub struct Coast {
+    /// distance of the shoreline from the middle of the map, per angle bin
+    shore: Vec<f32>,
+    /// 0..1 how open to the sea each bearing is
+    open: Vec<f32>,
+    seed: u32,
+}
+
+impl Coast {
+    /// The shore round a road: a short way outside its outermost point at each bearing, within the
+    /// sea's share of the horizon (facing a bearing picked by the seed).
+    fn new(road: &[Vec2], seed: u32, sea: f32) -> Coast {
+        use std::f32::consts::{PI, TAU};
+        let bin = |a: f32| ((a.rem_euclid(TAU) / TAU * SHORE_BINS as f32) as usize).min(SHORE_BINS - 1);
+        let mut far = vec![0.0f32; SHORE_BINS];
+        for p in road {
+            let b = bin(p.y.atan2(p.x));
+            far[b] = far[b].max(p.length());
+        }
+        // no narrow inlets between road points: the furthest road within a few degrees, smoothed
+        let ring = |v: &[f32], k: isize| v[(k.rem_euclid(SHORE_BINS as isize)) as usize];
+        let mut out: Vec<f32> = (0..SHORE_BINS as isize).map(|k| (-10..=10).map(|o| ring(&far, k + o)).fold(0.0, f32::max)).collect();
+        for _ in 0..4 {
+            let src = out.clone();
+            out = (0..SHORE_BINS as isize).map(|k| (-6..=6).map(|o| ring(&src, k + o)).sum::<f32>() / 13.0).collect();
+        }
+        let facing = hash2(5, 9, seed ^ 0x5EA) * TAU;
+        let mut open_at = Vec::with_capacity(SHORE_BINS);
+        let shore = (0..SHORE_BINS)
+            .map(|k| {
+                let a = (k as f32 + 0.5) / SHORE_BINS as f32 * TAU;
+                // coves and headlands
+                let gap = 24.0 + 38.0 * fbm(a * 4.0, 0.5, seed ^ 0xC0A5, 3);
+                let off = ((a - facing + PI).rem_euclid(TAU) - PI).abs();
+                let open = if sea >= 1.0 { 1.0 } else { 1.0 - smoothstep(PI * sea - 0.5, PI * sea + 0.5, off) };
+                open_at.push(open);
+                // where the sea gives way to land the shore swings out past the edge of the map
+                let r = out[k] + gap;
+                r + (2400.0 - r) * (1.0 - open)
+            })
+            .collect();
+        Coast { shore, open: open_at, seed }
+    }
+
+    /// Distance of the shore from the middle of the map at this bearing.
+    fn shore_at(&self, a: f32) -> f32 {
+        Self::lerp_bins(&self.shore, a)
+    }
+
+    fn lerp_bins(v: &[f32], a: f32) -> f32 {
+        let f = a.rem_euclid(std::f32::consts::TAU) / std::f32::consts::TAU * SHORE_BINS as f32 - 0.5;
+        let i = f.floor();
+        let t = f - i;
+        let k = i as isize;
+        let at = |k: isize| v[k.rem_euclid(SHORE_BINS as isize) as usize];
+        at(k) + (at(k + 1) - at(k)) * t
+    }
+
+    /// How far a point is out to sea past the shoreline (negative inland), measured from the
+    /// middle of the map, and how much the shore there is cliff rather than beach (0..1).
+    fn place(&self, x: f32, z: f32) -> (f32, f32) {
+        let a = z.atan2(x);
+        let shore = self.shore_at(a);
+        let along = a.rem_euclid(std::f32::consts::TAU) * shore / 140.0;
+        (x.hypot(z) - shore, smoothstep(0.48, 0.62, fbm(along, 3.7, self.seed ^ 0xC1FF, 2)))
+    }
+
+    /// The land as the sea shapes it: beaches sloping gently into the water, or cliffs dropping
+    /// straight in.
+    fn shape(&self, h: f32, x: f32, z: f32) -> f32 {
+        // the hills round the edge of the map sink away on the side facing the sea
+        let h = h - rim(x.hypot(z)) * Self::lerp_bins(&self.open, z.atan2(x));
+        let (d, cliff) = self.place(x, z);
+        if d < -320.0 {
+            return h;
+        }
+        let beach = if d < -6.0 { h + (SEA_LEVEL + 1.1 - h) * smoothstep(-80.0, -6.0, d) } else { SEA_LEVEL + 1.1 - (d + 6.0) * 0.2 };
+        // cliffs: as steep as rock stands, so the higher the land the further back the drop begins
+        let top = h.max(SEA_LEVEL + 9.0);
+        let rock = top + (SEA_LEVEL - 7.0 - d.max(0.0) * 0.12 - top) * smoothstep(-9.0 - (top - SEA_LEVEL) * 0.7, 5.0, d);
+        (beach + (rock - beach) * cliff).max(SEABED)
+    }
+
+    /// 0..1 how much this point is sandy beach.
+    fn sand(&self, h: f32, x: f32, z: f32) -> f32 {
+        let (d, cliff) = self.place(x, z);
+        (1.0 - smoothstep(SEA_LEVEL + 2.2, SEA_LEVEL + 3.4, h)) * smoothstep(-110.0, -70.0, d) * (1.0 - cliff * 0.8)
     }
 }
 
@@ -166,7 +274,7 @@ fn track_curve(seed: u32, shape: Shape) -> impl Fn(f32) -> Vec2 {
     let base_r = 400.0f32;
     let harm: [(f32, f32); 5] = [(2.0, 0.11), (3.0, 0.07), (5.0, 0.032), (7.0, 0.016), (11.0, 0.006)];
     let phases: Vec<f32> = (0..24).map(ph).collect();
-    move |t: f32| -> Vec2 {
+    let raw = move |t: f32| -> Vec2 {
         let mut r = 1.0;
         for (i, (k, a)) in harm.iter().enumerate() {
             r += a * (k * t + phases[i + 1]).sin();
@@ -181,11 +289,56 @@ fn track_curve(seed: u32, shape: Shape) -> impl Fn(f32) -> Vec2 {
             let da = (t - c + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU) - std::f32::consts::PI;
             r += shape.switchbacks * (-(da / 0.30).powi(2)).exp() * (20.0 * t + phases[17]).sin();
         }
-        let r = base_r * r;
-        let k = shape.stretch.sqrt();
-        Vec2::new(r * t.cos() * k, r * t.sin() / k)
-    }
+        if shape.bend <= 0.0 && shape.snake == 0.0 {
+            let r = base_r * r;
+            let k = shape.stretch.sqrt();
+            return Vec2::new(r * t.cos() * k, r * t.sin() / k);
+        }
+        // bent and snaking loops start as a long capsule: two sides `w` apart joined by round ends,
+        // the length along x, with the same wiggles pushed out along its normal
+        let w = base_r / shape.stretch.max(1.0);
+        let len = (std::f32::consts::TAU * base_r * 1.05 - std::f32::consts::TAU * w) * 0.5;
+        let s = t.rem_euclid(std::f32::consts::TAU) / std::f32::consts::TAU * (2.0 * len + std::f32::consts::TAU * w);
+        let cap = std::f32::consts::PI * w;
+        let (q, n) = if s < len {
+            (Vec2::new(-len * 0.5 + s, -w), Vec2::new(0.0, -1.0))
+        } else if s < len + cap {
+            let a = -std::f32::consts::FRAC_PI_2 + (s - len) / w;
+            let n = Vec2::new(a.cos(), a.sin());
+            (Vec2::new(len * 0.5, 0.0) + n * w, n)
+        } else if s < 2.0 * len + cap {
+            (Vec2::new(len * 0.5 - (s - len - cap), w), Vec2::new(0.0, 1.0))
+        } else {
+            let a = std::f32::consts::FRAC_PI_2 + (s - 2.0 * len - cap) / w;
+            let n = Vec2::new(a.cos(), a.sin());
+            (Vec2::new(-len * 0.5, 0.0) + n * w, n)
+        };
+        let mut p = q + n * (r - 1.0) * base_r * 0.55;
+        let reach = len * 0.5 + w;
+        if shape.snake != 0.0 {
+            // one and a half waves, so the loop's ends lie flat on the crests and are not sheared
+            p.y += shape.snake * base_r * (1.5 * std::f32::consts::PI * p.x / reach).sin();
+        }
+        if shape.bend > 0.0 {
+            // wrap x round an arc, keeping lengths along the middle of the loop; centred on the map
+            let rad = reach / shape.bend;
+            let (a, rho) = (p.x / rad, rad - p.y);
+            p = Vec2::new(rho * a.sin(), rad - rho * a.cos() - rad * (1.0 - shape.bend.cos()) * 0.5);
+        }
+        p
+    };
+    // a bent or snaking loop is shrunk to keep it clear of the hills round the edge of the map
+    let fit = if shape.bend > 0.0 || shape.snake != 0.0 {
+        let far = (0..720).map(|i| raw(i as f32 / 720.0 * std::f32::consts::TAU).length()).fold(0.0f32, f32::max);
+        (FIT_RADIUS / far).min(1.0)
+    } else {
+        1.0
+    };
+    move |t: f32| raw(t) * fit
 }
+
+/// The furthest a bent or snaking road reaches from the middle of the map.
+const FIT_RADIUS: f32 = 510.0;
 
 /// A stage's road from above, for menu pictures: `n` points round the loop (x, z in metres) and its length.
 pub fn track_outline(seed: u32, shape: Shape, n: usize) -> (Vec<Vec2>, f32) {
@@ -239,6 +392,8 @@ pub struct World {
     /// 0 = dry, 1 = soaked. Wet gravel grips less.
     pub wet: f32,
     pub length: f32,
+    /// the open sea, on coastal stages
+    pub coast: Option<Coast>,
 }
 
 // ------------------------------------------------------------------------------------------ noise
@@ -288,7 +443,12 @@ fn base_height(x: f32, z: f32, seed: u32, land: Land) -> f32 {
     let ridge = 1.0 - (2.0 * f - 1.0).abs();
     let big = f + (ridge * ridge * 1.25 - f) * land.ridged;
     let hills = land.hills * (38.0 * big + 6.0 * fbm(x * 0.02, z * 0.02, seed ^ 0x55, 3));
-    8.0 + hills + smoothstep(540.0, 700.0, r) * 75.0
+    8.0 + hills + rim(r)
+}
+
+/// The ring of high ground round the edge of the map.
+fn rim(r: f32) -> f32 {
+    smoothstep(540.0, 700.0, r) * 75.0
 }
 
 // ------------------------------------------------------------------------------------------ world
@@ -323,7 +483,13 @@ impl World {
         }
         // the road follows the land, smoothed along its length like a real graded track
         let land = layout.land;
-        let mut ys: Vec<f32> = pts2.iter().map(|p| base_height(p.x, p.y, seed, land)).collect();
+        // the sea, its shore tracing the outside of the road
+        let coast = (land.sea > 0.0).then(|| Coast::new(&pts2, seed, land.sea));
+        let ground0 = |x: f32, z: f32| {
+            let h = base_height(x, z, seed, land);
+            coast.as_ref().map_or(h, |c| c.shape(h, x, z))
+        };
+        let mut ys: Vec<f32> = pts2.iter().map(|p| ground0(p.x, p.y)).collect();
         // grade it until no stretch is steeper than a rally car can climb comfortably
         let steepest = |ys: &[f32]| (0..ys.len()).map(|i| (ys[(i + 1) % ys.len()] - ys[i]).abs() / spacing).fold(0.0f32, f32::max);
         let mut passes = 0;
@@ -383,7 +549,7 @@ impl World {
 
         // tunnels: where the road already runs deepest below the land and bends least, away from the
         // start and the bridges. A hill is raised over each so there is always rock to go through
-        let cover: Vec<f32> = (0..n_pts).map(|i| base_height(pts2[i].x, pts2[i].y, seed, land) - ys[i]).collect();
+        let cover: Vec<f32> = (0..n_pts).map(|i| ground0(pts2[i].x, pts2[i].y) - ys[i]).collect();
         let heading = |i: usize| { let d = pts2[(i + 1) % n_pts] - pts2[i]; d.y.atan2(d.x) };
         let mut tunnel_spans: Vec<(usize, usize, f32)> = Vec::new();
         for _ in 0..layout.tunnels {
@@ -425,7 +591,7 @@ impl World {
                 })
                 .fold(0.0, f32::max)
         };
-        let land_at = |x: f32, z: f32| base_height(x, z, seed, land) + mound(x, z);
+        let land_at = |x: f32, z: f32| ground0(x, z) + mound(x, z);
 
         // jumps: crests on the straightest stretches, well apart from each other and the start
         let bend = |i: usize| -> f32 {
@@ -566,6 +732,15 @@ impl World {
                         s = SURF_MUD;
                     }
                 }
+                if let Some(c) = &coast {
+                    if h < SEA_LEVEL - 0.3 {
+                        // under the sea: soft sand and weed
+                        (s, g) = (SURF_GRASS, 0.30);
+                    } else if s == SURF_GRASS && c.sand(h, x, z) > 0.5 {
+                        // beach: soft, loose sand
+                        (s, g) = (SURF_ROAD_EDGE, 0.50);
+                    }
+                }
                 surf[idx] = s;
                 grip[idx] = g;
             }
@@ -589,7 +764,7 @@ impl World {
         }
 
         // ---- 4. trees -----------------------------------------------------------------------------
-        let mut w = World { heights, surf, asphalt, mud, snow: layout.snow, grip, road_dist: dist.clone(), centerline, trees: Vec::new(), rocks: Vec::new(), solid: Default::default(), deform: crate::deform::Deform::new(), rivers: rivers.clone(), bridges: Vec::new(), tunnels: Vec::new(), water: Vec::new(), jumps, wet: 0.0, length };
+        let mut w = World { heights, surf, asphalt, mud, snow: layout.snow, grip, road_dist: dist.clone(), centerline, trees: Vec::new(), rocks: Vec::new(), solid: Default::default(), deform: crate::deform::Deform::new(), rivers: rivers.clone(), bridges: Vec::new(), tunnels: Vec::new(), water: Vec::new(), jumps, wet: 0.0, length, coast: coast.clone() };
         // bridge decks follow the road over the gorge, a little past each bank
         for &(st, len) in &spans {
             let deck: Vec<Vec3> = (0..len + 6).map(|o| w.centerline[(st + n_pts + o - 3) % n_pts]).collect();
@@ -670,6 +845,11 @@ impl World {
             if !occ.insert(key) { continue; }
             let h = w.height(x, z);
             if h > 95.0 { continue; }
+            // nothing grows on the beach or in the sea, and the trees thin out towards the shore
+            if let Some(c) = &w.coast {
+                let d = c.place(x, z).0;
+                if h < SEA_LEVEL + 3.0 || c.sand(h, x, z) > 0.1 || rnd() < 0.7 * smoothstep(-150.0, -50.0, d) { continue; }
+            }
             let kind_r = rnd();
             let alt = fbm(x * 0.01, z * 0.01, seed ^ 0x91, 2);
             let mut kind = if alt > 0.55 { if kind_r < 0.55 { 2 } else { 0 } } else if kind_r < 0.55 { 1 } else if kind_r < 0.8 { 0 } else { 2 };
@@ -689,7 +869,7 @@ impl World {
             let off = (ROAD_HALF_WIDTH + 1.6 + rnd() * 13.0) * if rnd() < 0.5 { -1.0 } else { 1.0 };
             let (x, z) = (a.x - d.z * off, a.z + d.x * off);
             let k = (((z + HALF_EXTENT) / CELL) as usize).min(N - 1) * N + (((x + HALF_EXTENT) / CELL) as usize).min(N - 1);
-            if w.road_dist[k] < ROAD_HALF_WIDTH + 1.4 || w.river_dist(x, z) < 26.0 || near_tunnel(i, TUNNEL_APPROACH) { continue; }
+            if w.road_dist[k] < ROAD_HALF_WIDTH + 1.4 || w.river_dist(x, z) < 26.0 || near_tunnel(i, TUNNEL_APPROACH) || w.height(x, z) < w.sea_level() + 0.3 { continue; }
             let scale = 0.35 + 0.65 * rnd() + rnd().powi(6) * 1.8;
             w.rocks.push((Vec3::new(x, w.height(x, z), z), scale, rnd() * 6.28));
         }
@@ -754,6 +934,16 @@ impl World {
     pub fn solids_near(&self, x: f32, z: f32) -> impl Iterator<Item = &(f32, f32, f32, f32)> {
         let (cx, cz) = ((x / 10.0).floor() as i32, (z / 10.0).floor() as i32);
         (-1..=1).flat_map(move |j| (-1..=1).map(move |i| (cx + i, cz + j))).filter_map(|k| self.solid.get(&k)).flatten()
+    }
+
+    /// Height of the sea's surface; far below the land on stages without one.
+    pub fn sea_level(&self) -> f32 {
+        if self.coast.is_some() { SEA_LEVEL } else { -1000.0 }
+    }
+
+    /// How deep the sea is here (0 on land or with no sea).
+    pub fn sea_depth(&self, x: f32, z: f32) -> f32 {
+        (self.sea_level() - self.height(x, z)).max(0.0)
     }
 
     /// Distance to the nearest river's centre line (f32::MAX with none).
@@ -872,6 +1062,11 @@ impl Ground for World {
 
     fn drag(&self, x: f32, z: f32) -> f32 {
         let s = self.surface(x, z);
+        // wading into the sea: the water holds the car back harder the deeper it gets
+        let sea = self.sea_depth(x, z);
+        if sea > 0.05 && self.deck_height(x, z).is_none() {
+            return SURF_DRAG[2] + 0.45 * smoothstep(0.05, 1.0, sea);
+        }
         if s == SURF_MUD {
             // rain turns a bog to soup, and old ruts in mud are no easier going: the tyre sinks into them
             return SURF_DRAG[4] * (1.0 + 0.25 * self.wet) * (1.0 - 0.1 * self.deform.swept(x, z));
@@ -946,6 +1141,36 @@ mod tests {
             assert_eq!(outline.len(), 64);
             assert!((len - w.length).abs() / w.length < 0.05, "{}: outline length {len} vs {}", st.name, w.length);
         }
+    }
+
+    /// Stages by the sea keep the road dry, with water close beside it, and the sea holds back a
+    /// car that drives in.
+    #[test]
+    fn coastal_roads_run_by_the_sea() {
+        for st in crate::stages::STAGES.iter().filter(|s| s.land.sea > 0.0) {
+            let w = World::generate_with(st.seed, st.layout());
+            assert!(w.coast.is_some());
+            let n = w.centerline.len();
+            let lowest = w.centerline.iter().map(|p| w.ground_y(p.x, p.z)).fold(f32::MAX, f32::min);
+            assert!(lowest > SEA_LEVEL + 0.5, "{}: road dips to {lowest}", st.name);
+            // share of the road with the sea within 60 m on one side
+            let by_sea = (0..n)
+                .filter(|&i| {
+                    let (a, b) = (w.centerline[i], w.centerline[(i + 1) % n]);
+                    let d = (b - a).normalize();
+                    [-60.0f32, 60.0].iter().any(|o| w.sea_depth(a.x - d.z * o, a.z + d.x * o) > 0.5)
+                })
+                .count() as f32
+                / n as f32;
+            println!("{}: lowest road {lowest:.1} m, {:.0}% of the lap beside the sea", st.name, by_sea * 100.0);
+            assert!(by_sea > if st.land.sea >= 1.0 { 0.6 } else { 0.25 }, "{}: only {:.0}% by the sea", st.name, by_sea * 100.0);
+            // somewhere a few metres deep, the water drags far harder than gravel
+            let deep = (0..N * N).step_by(97).map(|k| (-HALF_EXTENT + (k % N) as f32 * CELL, -HALF_EXTENT + (k / N) as f32 * CELL)).find(|&(x, z)| w.sea_depth(x, z) > 2.0).expect("no sea");
+            assert!(Ground::drag(&w, deep.0, deep.1) > 0.3);
+        }
+        // inland stages have no sea at all
+        let w = World::generate(7);
+        assert!(w.coast.is_none() && w.sea_depth(0.0, 0.0) == 0.0);
     }
 
     #[test]

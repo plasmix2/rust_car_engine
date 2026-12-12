@@ -1273,8 +1273,16 @@ impl Game {
             Screen::Stages => {
                 let n = stages::STAGES.len();
                 match c {
-                    Cmd::Left | Cmd::Up => self.stage_sel = (self.stage_sel + n - 1) % n,
-                    Cmd::Right | Cmd::Down => self.stage_sel = (self.stage_sel + 1) % n,
+                    Cmd::Left => self.stage_sel = (self.stage_sel + n - 1) % n,
+                    Cmd::Right => self.stage_sel = (self.stage_sel + 1) % n,
+                    // the cards sit in two rows once there are more than six
+                    Cmd::Up | Cmd::Down if n > 6 => {
+                        let cols = n.div_ceil(2);
+                        let other = if self.stage_sel < cols { self.stage_sel + cols } else { self.stage_sel - cols };
+                        self.stage_sel = other.min(n - 1);
+                    }
+                    Cmd::Up => self.stage_sel = (self.stage_sel + n - 1) % n,
+                    Cmd::Down => self.stage_sel = (self.stage_sel + 1) % n,
                     Cmd::Pause => self.screen = Screen::Home,
                     Cmd::Select | Cmd::Restart => {
                         self.load_stage(self.stage_sel);
@@ -1893,9 +1901,14 @@ impl Game {
             }
         }
         let upright = (state.rot * Vec3::Y).y;
-        if upright < 0.35 && state.vel.length() < 2.0 && !in_menu && !self.paused {
+        // driven into the sea: the car is fished out and put back on the road
+        let swamped = state.pos.y < self.world.sea_level() - 0.2;
+        if ((upright < 0.35 && state.vel.length() < 2.0) || swamped) && !in_menu && !self.paused {
             self.damage.stuck += dt;
-            if self.damage.stuck > 3.0 {
+            if self.damage.stuck > if swamped { 2.0 } else { 3.0 } {
+                if swamped {
+                    self.banner("SPLASHDOWN", 2.0, [0.4, 0.8, 1.0, 1.0]);
+                }
                 self.recover();
             }
         } else {
@@ -2042,6 +2055,7 @@ impl Game {
                         tarmac: st.tarmac_share(),
                         mud: st.mud_share(),
                         snow: st.snow,
+                        sea: st.land.sea > 0.0,
                         best: best.map(render::hud::fmt_time),
                         outline: outline.clone(),
                     })

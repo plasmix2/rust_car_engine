@@ -103,6 +103,7 @@ fn camera(view: &str, s: &VehicleState, t: f32, def: &car_def::CarDef) -> Camera
         "side" => (c + right * 7.0 + Vec3::Y * 0.9, c),
         "front" => (c + fwd * 6.0 + right * 2.5 + Vec3::Y * 1.0, c),
         "top" => (c + Vec3::Y * 30.0 + Vec3::Z * 0.01, c),
+        "aerial" => (c - fwd * 70.0 + right * 20.0 + Vec3::Y * 45.0, c + fwd * 60.0),
         "close" => (c + right * 2.6 - fwd * 1.2 + Vec3::Y * 0.9, c - fwd * 0.4),
         "cockpit" => {
             let e = c + s.rot * render::driver_eye(def);
@@ -237,6 +238,18 @@ fn main() {
             // --t for the car to be at each tunnel's entrance
             for t in &w.tunnels {
                 println!("tunnel at --t {:.1}", (t.start as f32 - 12.0) * w.length / w.centerline.len() as f32 / 22.0);
+            }
+            // and where the road runs closest to the sea
+            if w.coast.is_some() {
+                let n = w.centerline.len();
+                let wet = |i: usize| {
+                    let (a, b) = (w.centerline[i], w.centerline[(i + 1) % n]);
+                    let d = (b - a).normalize();
+                    [-1.0f32, 1.0].iter().map(|s| w.sea_depth(a.x - d.z * 30.0 * s, a.z + d.x * 30.0 * s)).fold(0.0, f32::max)
+                };
+                if let Some(i) = (0..n).max_by(|a, b| wet(*a).total_cmp(&wet(*b))) {
+                    println!("sea beside the road at --t {:.1}", (i as f32 - 12.0) * w.length / n as f32 / 22.0);
+                }
             }
             w
         }

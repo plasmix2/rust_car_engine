@@ -2,7 +2,7 @@
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Quat, Vec2, Vec3, Vec4};
 
-use super::geom::{Instance, MeshBuilder, Vertex, M_PROP, M_WATER};
+use super::geom::{Instance, MeshBuilder, Vertex, M_PROP, M_SEA, M_WATER};
 use crate::world::{World, CELL, HALF_EXTENT, N, ROAD_HALF_WIDTH};
 
 // ------------------------------------------------------------------------------------------ sky
@@ -592,7 +592,7 @@ pub fn build_plants(w: &World) -> Vec<Species> {
                 let off = ROAD_HALF_WIDTH + 0.6 + 20.0 * rng.f().powf(1.6);
                 let (p, d) = place(s * off, rng.r(0.0, 2.0));
                 let patch = crate::world::fbm(p.x * 0.3, p.z * 0.3, 77, 2);
-                if d < ROAD_HALF_WIDTH + 0.5 + patch * 1.3 || (bored && off < crate::world::TUNNEL_SLOT + 1.5) {
+                if d < ROAD_HALF_WIDTH + 0.5 + patch * 1.3 || (bored && off < crate::world::TUNNEL_SLOT + 1.5) || p.y < w.sea_level() + 3.2 {
                     continue;
                 }
                 let dry = crate::world::fbm(p.x * 0.05, p.z * 0.05, 5, 2);
@@ -912,11 +912,55 @@ pub fn build_structures(w: &World) -> MeshBuilder {
             mb.quad([a - sa, c - sc, c + sc, a + sa], [Vec3::Y; 4], [0.0; 3], M_WATER);
         }
     }
+    if w.coast.is_some() {
+        build_sea(&mut mb, w);
+    }
     if mb.idx.is_empty() {
         // GPU buffers cannot be empty: one invisible triangle
         mb.quad([Vec3::ZERO; 4], [Vec3::Y; 4], [0.0; 3], M_PROP);
     }
     mb
+}
+
+/// The open sea: a flat sheet at sea level wherever the land dips below it, finely meshed over the
+/// stage so each vertex knows how deep the water is (for the shallows and the surf), then out to
+/// the horizon on the seaward side.
+fn build_sea(mb: &mut MeshBuilder, w: &World) {
+    let y = w.sea_level();
+    let depth = |x: f32, z: f32| y - w.height(x, z);
+    let mut sheet = |x0: f32, z0: f32, step: f32, x1: f32, z1: f32| {
+        let mut z = z0;
+        while z < z1 - 1e-3 {
+            let mut x = x0;
+            while x < x1 - 1e-3 {
+                let c = [(x, z), (x + step, z), (x + step, z + step), (x, z + step)];
+                let d = c.map(|(a, b)| depth(a, b));
+                let (cx, cz) = (x + step * 0.5, z + step * 0.5);
+                if d.iter().any(|&v| v > -0.4) && cx.hypot(cz) < 1010.0 {
+                    mb.quad_c(c.map(|(a, b)| Vec3::new(a, y, b)), [Vec3::Y; 4], d.map(|v| [v.clamp(-3.0, 40.0), 0.0, 0.0]), M_SEA);
+                }
+                x += step;
+            }
+            z += step;
+        }
+    };
+    // fine over the stage, coarse round it to just past the corners of the map
+    sheet(-HALF_EXTENT, -HALF_EXTENT, 4.0, HALF_EXTENT, HALF_EXTENT);
+    let e = 1008.0;
+    sheet(-e, -e, 16.0, e, -HALF_EXTENT);
+    sheet(-e, HALF_EXTENT, 16.0, e, e);
+    sheet(-e, -HALF_EXTENT, 16.0, -HALF_EXTENT, HALF_EXTENT);
+    sheet(HALF_EXTENT, -HALF_EXTENT, 16.0, e, HALF_EXTENT);
+    // and on to the horizon all round (behind the hills on the landward side)
+    let segs = 160;
+    for k in 0..segs {
+        let a0 = k as f32 / segs as f32 * std::f32::consts::TAU;
+        let a1 = (k + 1) as f32 / segs as f32 * std::f32::consts::TAU;
+        let am = (a0 + a1) * 0.5;
+        let at = |a: f32, r: f32| Vec3::new(a.cos() * r, y, a.sin() * r);
+        let (lo, hi) = (998.0, 30_000.0);
+        mb.quad_c([at(a0 - 0.002, lo), at(a1 + 0.002, lo), at(a1 + 0.002, hi), at(a0 - 0.002, hi)], [Vec3::Y; 4], [[40.0, 0.0, 0.0]; 4], M_SEA);
+    }
 }
 
 // ------------------------------------------------------------------------------------------ culling

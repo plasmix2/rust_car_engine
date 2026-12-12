@@ -115,7 +115,7 @@ pub fn draw(b: &mut HudBuilder, hits: &mut Vec<([f32; 4], Hit)>, hover: Option<H
     let fa = |c: Col| alpha(c, fade);
 
     // ---------------- ground ----------------
-    b.rect(0.0, 0.0, w, h, fa([0.035, 0.045, 0.06, 1.0]));
+    b.rect(0.0, 0.0, w, h, fa(if d.sea { [0.09, 0.24, 0.43, 1.0] } else { [0.035, 0.045, 0.06, 1.0] }));
     {
         let gn = map::GRID + 1;
         // coarser cells when zoomed out, so a cell is never much under 7 px

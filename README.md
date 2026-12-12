@@ -8,12 +8,16 @@ A rally driving game for Windows written in Rust with wgpu. The physics, graphic
 
 - Title screen, main menu, pause and settings menus in a Forza Horizon style, with animated icons,
   gradients and full mouse support
-- Six stages to pick from (pine forest, ridge, sunset tarmac, midnight woods, storm, frozen pass)
+- Ten stages to pick from (pine forest, ridge, sunset tarmac, midnight woods, storm, frozen pass,
+  ocean road, island loop, horseshoe canyon, serpent valley)
 - Garage: five cars to choose from, each with its own paint: the RS Rally hatch, a road coupe, a
   front-drive hot hatch, a V8 4x4 pickup truck and a desert raid truck
 - Stages that look and drive differently: rolling hills, sharp mountain ridges with big drops,
   runs of hairpins, rivers crossed on bridges, and tunnels through the hills on Ridge Sprint,
   Midnight Woods and Frozen Pass
+- Not all one shape: round loops, a horseshoe, an S-shaped snake, a coast road along the sea past
+  beaches, surf and cliffs, and a loop right round an island (drive into the sea and you are fished
+  out and put back on the road)
 - Garage: tune the car (suspension, gearing, differentials) with a
   line from each setting to its part on the car
 - Two modes: **Time Attack** (timer, pace notes, best-lap ghost) and **Free Roam** (just drive)
