@@ -66,6 +66,7 @@ pub struct VehicleState {
     pub impact: f32,       // m/s of speed lost in body collisions since the previous frame (0 = none)
     pub impact_at: Vec3,   // where on the car the hardest of those hits landed (body space)
     pub abs: f32,          // 0..1 how hard ABS is working (releasing the brakes)
+    pub scrape: f32,       // body shell dragging on the ground: normal force (N) x sliding speed (m/s)
     pub wheels: [WheelState; 4],
 }
 

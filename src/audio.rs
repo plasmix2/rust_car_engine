@@ -383,6 +383,7 @@ impl Mixer {
                 speed: p.speed,
                 brake: p.brake,
                 abs: p.abs,
+                scrape: p.scrape,
                 rough: p.rough * (p.speed / 3.0).min(1.0),
                 grounded: p.grounded,
                 rain: p.rain,

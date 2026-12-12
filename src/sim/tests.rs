@@ -904,3 +904,31 @@ fn brake_pedal_is_progressive() {
     println!("brake 20%: {light:.2} g, 50%: {half:.2} g, 100%: {full:.2} g");
     assert!(light < 0.25 && half < 0.65 && full > 1.0);
 }
+
+/// Rolled over by a rock, the car lands on its roof and slides to a stop on it: it does not fall
+/// through the ground, and it is not flung back out when the wheels find the surface again.
+#[test]
+fn rolled_car_rests_on_its_roof() {
+    for (speed, f) in [(18.0f32, "rally"), (24.0, "rally"), (18.0, "truck"), (22.0, "hatch")] {
+        let def = CarDef::load(&format!("assets/cars/{f}.toml")).unwrap();
+        let mut v = Vehicle::new(&def, Vec3::new(0.0, def.body.cg_height, 0.0));
+        set_speed(&mut v, speed, 3);
+        v.vel = Vec3::new(speed, 0.0, 0.0);
+        for w in v.wheels.iter_mut() { w.omega = 0.0; }
+        let rock = [(6.0f32, 0.0f32, 0.45f32, 0.5f32)];
+        let (mut low, mut fast_late, mut scraped) = (f32::MAX, 0.0f32, 0.0f32);
+        for k in 0..8000 {
+            v.step(DT, &Input::default(), &FlatGround);
+            v.collide(rock.iter());
+            scraped = scraped.max(v.state().scrape);
+            v.clear_events();
+            assert!(finite(&v));
+            low = low.min(v.pos.y);
+            if k > 3000 { fast_late = fast_late.max(v.vel.length()); }
+        }
+        let up = (v.quat * Vec3::Y).y;
+        println!("{f} at {speed} m/s: lowest CG {low:.2} m, ends up {up:.2} at {:.2} m, speed after 3 s at most {fast_late:.1}, scrape {scraped:.0}", v.pos.y);
+        assert!(low > 0.3, "{f}: fell into the ground ({low})");
+        assert!(fast_late < 0.35 * speed, "{f}: flung about after the roll ({fast_late} m/s)");
+    }
+}

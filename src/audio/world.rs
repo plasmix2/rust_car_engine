@@ -103,6 +103,8 @@ pub struct WorldIn {
     pub brake: f32,
     /// 0..1 ABS activity
     pub abs: f32,
+    /// 0..1 body dragging on the ground
+    pub scrape: f32,
     pub rough: f32,
     pub grounded: f32,
     pub rain: f32,
@@ -152,6 +154,10 @@ pub struct World {
     br_on: f32,
     br_ph: [f32; 2],
     abs_ph: f32,
+    g_scr: f32,
+    scr_grit: f32,
+    scr_lo: Svf,
+    scr_hi: Svf,
     g_abs: f32,
     abs_bp: Svf,
     br_f: f32,
@@ -219,6 +225,10 @@ impl World {
             br_on: 0.0,
             br_ph: [0.0; 2],
             abs_ph: 0.0,
+            g_scr: 0.0,
+            scr_grit: 0.0,
+            scr_lo: Svf::new(900.0, 1.2, sr),
+            scr_hi: Svf::new(2900.0, 6.0, sr),
             g_abs: 0.0,
             abs_bp: Svf::new(190.0, 2.5, sr),
             br_f: 1900.0,
@@ -376,6 +386,18 @@ impl World {
 
     pub fn land(&mut self, a: f32) {
         self.thud(95.0, 36.0, 0.42, 1.3 * a, 0.0);
+        // big landings: the springs sing, the sump guard clangs, loose things jump in the boot
+        if a > 0.6 {
+            let r = self.rng.range(0.9, 1.1);
+            self.modal(0.02, &[(72.0 * r, 0.5, 0.4), (161.0 * r, 0.35, 0.2)], (300.0, 0.7, 0.02, 0.2, true), 0.8 * a, 0.0, Bus::Ext);
+            self.modal(0.006, &[(640.0 * r, 0.25, 0.4), (1010.0 * r, 0.2, 0.35), (1790.0 * r, 0.14, 0.25)], (2400.0, 0.8, 0.03, 0.8, false), 0.7 * a, 0.0, Bus::Ext);
+            for i in 0..3 {
+                let d = 0.03 + 0.05 * i as f32 + self.rng.range(0.0, 0.04);
+                let f = self.rng.range(220.0, 480.0);
+                let pa = 0.4 * self.rng.white();
+                self.modal(d, &[(f, 0.06, 0.4), (f * 2.3, 0.04, 0.2)], (900.0, 0.8, 0.02, 0.6, true), 0.4 * a, pa, Bus::Int);
+            }
+        }
         self.modal(0.0, &[(155.0, 0.18, 0.5), (290.0, 0.12, 0.3)], (420.0, 0.7, 0.11, 1.6, true), a, 0.0, Bus::Ext);
         self.modal(0.012, &[(460.0, 0.14, 0.4), (1130.0, 0.10, 0.25)], (2200.0, 0.6, 0.06, 0.6, false), a, 0.0, Bus::Int);
         self.rattle_env += 2.0 * a;
@@ -390,6 +412,14 @@ impl World {
         self.modal(0.003, &[(905.0 * k, 0.28, 0.35), (1490.0 * k, 0.22, 0.3), (2310.0 * k, 0.18, 0.25), (3770.0 * k, 0.12, 0.2)], (2600.0, 0.5, 0.09, 1.2, false), a, 0.2, Bus::Ext);
         self.crunch_t = 0.0;
         self.crunch_amp = self.crunch_amp.max(a);
+        // panels folding: a low, tearing crumple; the bumper's plastic cracks
+        if dv > 2.5 {
+            let pb = 0.15 * self.rng.white();
+            self.modal(0.004, &[(95.0, 0.3, 0.3), (143.0, 0.25, 0.25)], (380.0, 0.5, 0.3 + 0.15 * a, 1.6, true), a, pb, Bus::Ext);
+            let k = self.rng.range(0.9, 1.15);
+            let pc = 0.3 * self.rng.white();
+            self.modal(0.0, &[(1180.0 * k, 0.03, 0.4), (1920.0 * k, 0.02, 0.3)], (1500.0 * k, 1.4, 0.035, 1.2, false), 0.8 * a, pc, Bus::Ext);
+        }
         self.rattle_env += 2.5 * a;
         // a big hit breaks glass: a sharp crack, then shards tinkling down for a second
         if dv > 7.0 && self.glass_t > 2.5 {
@@ -513,6 +543,8 @@ impl World {
         let sc = on * smoothstep(0.3, 2.0, v) * (1.0 - 0.75 * smoothstep(8.0, 30.0, v));
         self.g_scrub += alpha(0.05, dt) * (sc - self.g_scrub);
         self.br_bp.set(420.0 + 22.0 * v, 0.9, sr);
+        self.g_scr += alpha(0.04, dt) * (p.scrape - self.g_scr);
+        self.scr_hi.set(self.rng.range(2300.0, 3600.0), 6.0, sr);
         self.g_abs += alpha(0.03, dt) * (p.abs * smoothstep(1.0, 4.0, v) * p.grounded - self.g_abs);
         self.wheel_inc = v / 2.05 / sr;
 
@@ -800,6 +832,14 @@ impl World {
             abs = (self.abs_bp.bp(n[0]) * 3.0 + 0.5 * (TAU * 55.0 * self.abs_ph).sin()) * pulse * pulse * self.g_abs;
         }
         o.brake = scrub + 0.45 * squeal + 2.5 * abs;
+        // metal dragging on the ground: a grinding roar, a screech on top, and grit catching
+        if self.g_scr > 1e-3 {
+            self.scr_grit += 0.004 * (m[0] - self.scr_grit);
+            let grit = (0.5 + 12.0 * self.scr_grit.abs()).min(2.0);
+            let y = (self.scr_lo.bp(n[1]) * 1.6 + self.scr_hi.bp(m[1]) * 0.7) * grit * self.g_scr * 1.4;
+            o.ext[0] += y;
+            o.ext[1] += y;
+        }
 
         for c in 0..2 {
             o.wind[c] = self.wind_f[c].lp(n[c]) * 2.2 * self.g_wind;

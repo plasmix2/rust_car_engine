@@ -309,6 +309,11 @@ fn tunnel_abs_and_bridge_are_heard() {
     assert!(smash > knock * 1.2);
     assert!(wipers > dry_cab + 3.0);
     assert!(mud < gravel * 0.8);
+    // on its roof, the shell grinds along the ground
+    let roof = |scrape: f32| { let mut s = rolling(0.0); s.scrape = scrape; lv(solo(layer::BODY), s, Env::default()) };
+    let (still, grinding) = (roof(0.0), roof(60000.0));
+    println!("roof still {still:.1} / grinding {grinding:.1} dBFS");
+    assert!(grinding > still + 10.0);
 }
 
 #[test]
@@ -624,6 +629,20 @@ fn render_scenarios() {
     save("glass_crash", run(&rally, 4.0, ALL, |t| { let mut s = driving(15.0, 0.5); if (t - 1.0).abs() < 0.005 { s.impact = 14.0; } (s, dry, none()) }));
     save("mud", run(&rally, 6.0, ALL, |t| { let mut s = driving(6.0 + t, 0.8); s.wheels.iter_mut().for_each(|w| { w.surface = 4; w.slip_speed = if t > 3.0 { 5.0 } else { 0.5 }; }); (s, dry, none()) }));
     save("wipers_rain", run(&rally, 6.0, ALL, |_| (driving(10.0, 0.3), Env { rain: 1.0, wet: 1.0, inside: 1.0, ..dry }, none())));
+    save("rollover", run(&rally, 6.0, ALL, |t| {
+        let mut s = driving((18.0 - 4.0 * t).max(0.0), 0.0);
+        if (t - 0.8).abs() < 0.005 { s.impact = 9.0; }
+        if (t - 1.6).abs() < 0.005 { s.impact = 6.0; }
+        s.scrape = if t > 1.6 && t < 4.5 { 80000.0 * (4.5 - t) / 2.9 } else { 0.0 };
+        if t > 0.8 { s.wheels.iter_mut().for_each(|w| w.on_ground = false); }
+        (s, dry, none())
+    }));
+    save("big_landing", run(&rally, 4.0, ALL, |t| {
+        let mut s = driving(20.0, 0.6);
+        if (0.5..1.5).contains(&t) { s.wheels.iter_mut().for_each(|w| { w.on_ground = false; w.load = 0.0; }); }
+        if (t - 1.5).abs() < 0.02 { s.wheels.iter_mut().for_each(|w| { w.susp_vel = 3.0; w.compression = 0.27; }); }
+        (s, dry, none())
+    }));
     save("snow", run(&rally, 8.0, ALL, |t| {
         let mut s = driving(4.0 + 2.5 * t, 0.6);
         s.wheels.iter_mut().for_each(|w| { w.surface = 5; w.slip_speed = if t > 5.0 { 6.0 } else { 0.3 }; });

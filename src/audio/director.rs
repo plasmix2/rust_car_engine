@@ -28,7 +28,7 @@ macro_rules! params {
         }
     };
 }
-params!(rpm, throttle, load, cut, boost, speed, gear, brake, abs, rough, grounded, rain, wet, night, inside, forest, tunnel, bridge, horn, master, paused);
+params!(rpm, throttle, load, cut, boost, speed, gear, brake, abs, scrape, rough, grounded, rain, wet, night, inside, forest, tunnel, bridge, horn, master, paused);
 
 impl Params {
     /// Replace anything non-finite or out of range.
@@ -41,7 +41,7 @@ impl Params {
         for x in [
             &mut self.throttle, &mut self.load, &mut self.cut, &mut self.boost, &mut self.brake, &mut self.grounded, &mut self.rain,
             &mut self.wet, &mut self.night, &mut self.inside, &mut self.forest, &mut self.horn, &mut self.master, &mut self.paused,
-            &mut self.abs, &mut self.tunnel, &mut self.bridge,
+            &mut self.abs, &mut self.scrape, &mut self.tunnel, &mut self.bridge,
         ] {
             c(x, 0.0, 1.0);
         }
@@ -227,6 +227,8 @@ impl Director {
             gear: s.gear as f32,
             brake: s.brake,
             abs: s.abs,
+            // ~1 = a car's weight dragging along at 3 m/s
+            scrape: (sane(s.scrape, 0.0) / 36000.0).sqrt().min(1.0),
             rough: self.rough,
             grounded: grounded as f32 / 4.0,
             rain: e.rain * (1.0 - e.tunnel), // a tunnel roof keeps the rain off

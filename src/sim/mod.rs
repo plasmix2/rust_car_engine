@@ -148,6 +148,10 @@ pub struct Vehicle {
     /// brake line pressure 0..1 (lags the pedal)
     brk_p: f32,
     abs_act: f32,
+    /// metal on the ground: sum of normal force x sliding speed (for audio)
+    scrape: f32,
+    /// points on the body shell that can touch the ground (body axes)
+    shell: [Vec3; 13],
     hand_out: f32,
     // engine / drivetrain
     omega_e: f32,
@@ -288,6 +292,20 @@ impl Vehicle {
             brake_out: 0.0,
             brk_p: 0.0,
             abs_act: 0.0,
+            scrape: 0.0,
+            shell: {
+                let [w, h, l] = b.size;
+                let zc = b.wheelbase * 0.5 - b.cg_to_front_axle;
+                let (sill, belt, roof) = (-b.cg_height + 0.22, -b.cg_height + 0.55 * h, -b.cg_height + h);
+                let (hx, hz) = (0.5 * w, 0.5 * l);
+                let (rx, rf, rr) = (0.36 * w, -0.22 * l, 0.28 * l);
+                [
+                    Vec3::new(-hx, sill, zc - hz), Vec3::new(hx, sill, zc - hz), Vec3::new(-hx, sill, zc + hz), Vec3::new(hx, sill, zc + hz),
+                    Vec3::new(-hx, belt, zc - hz), Vec3::new(hx, belt, zc - hz), Vec3::new(-hx, belt, zc + hz), Vec3::new(hx, belt, zc + hz),
+                    Vec3::new(-rx, roof, zc + rf), Vec3::new(rx, roof, zc + rf), Vec3::new(-rx, roof, zc + rr), Vec3::new(rx, roof, zc + rr),
+                    Vec3::new(0.0, roof, zc),
+                ]
+            },
             hand_out: 0.0,
             omega_e: c.idle,
             idle_i: 0.12,
@@ -330,6 +348,7 @@ impl Vehicle {
     pub fn clear_events(&mut self) {
         self.impact = 0.0;
         self.hit.0 = 0.0;
+        self.scrape = 0.0;
     }
 
     /// Crash response against solid posts: (x, z, radius, top) each. Trees are taller than the car
@@ -897,6 +916,39 @@ impl Vehicle {
         let busy = (abs_sum * 4.0f32).min(1.0);
         self.abs_act += (busy - self.abs_act) * (1.0 - (-h / 0.06).exp());
 
+        // ---------------------------------------------------------------- body shell on the ground
+        // Rolled onto its roof or side, the shell rests and slides on the ground instead of falling
+        // through it (and then being flung out when a strut finds the surface again).
+        let mut scrape = 0.0;
+        let k_sh = c.mass * G * 25.0;
+        let c_sh = 2.0 * 0.8 * (k_sh * c.mass / 6.0).sqrt() / 2.0;
+        for p_b in self.shell {
+            let p = self.pos + rot * p_b;
+            let gy = ground.height(p.x, p.z);
+            if p.y >= gy + 0.05 { continue; }
+            let n = ground.normal(p.x, p.z);
+            let depth = (gy - p.y) * n.y;
+            if depth <= 0.0 { continue; }
+            let r = p - self.pos;
+            let vp = self.vel + omega_w.cross(r);
+            let vn = vp.dot(n);
+            let fn_ = (k_sh * depth.min(0.25) - c_sh * vn).max(0.0);
+            if fn_ <= 0.0 { continue; }
+            let vt = vp - n * vn;
+            let st = vt.length();
+            // metal and glass on dirt: it slides, but it drags hard
+            let ft = if st > 1e-4 { -vt / st * (0.55 * fn_ * (st / 0.4).tanh()) } else { Vec3::ZERO };
+            let f = n * fn_ + ft;
+            f_tot += f;
+            tq_tot += r.cross(f);
+            scrape += fn_ * st;
+            if -vn > 1.5 && -vn > self.hit.0 {
+                self.hit = (-vn, p_b);
+            }
+            if -vn > 1.5 { self.impact = self.impact.max(-vn); }
+        }
+        self.scrape = self.scrape.max(scrape);
+
         // ---------------------------------------------------------------- aero
         let v2 = self.vel.length_squared();
         f_tot += -self.vel * (c.cda_half * speed);
@@ -936,6 +988,7 @@ impl Vehicle {
         s.impact = self.impact;
         s.impact_at = self.hit.1;
         s.abs = self.abs_act;
+        s.scrape = self.scrape;
         let _ = c;
         for i in 0..4 {
             let w = &self.wheels[i];
