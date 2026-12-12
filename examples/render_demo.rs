@@ -1,5 +1,5 @@
 //! Render demo: a fake car drifts in circles. Usage:
-//!   cargo run --example render_demo -- [--stage ID] [--tod 0-3] [--secs N] [--screenshot out.png] [--t SECONDS] [--debug] [--no-controls] [--view chase|side|front|top] [--size WxH] [--preset NAME]
+//!   cargo run --example render_demo -- [--stage ID] [--tod 0-3] [--secs N] [--screenshot out.png] [--t SECONDS] [--debug] [--no-controls] [--view chase|side|front|top|far] [--size WxH] [--preset NAME]
 #![allow(dead_code)]
 #[path = "../src/car_def.rs"]
 mod car_def;
@@ -108,6 +108,7 @@ fn camera(view: &str, s: &VehicleState, t: f32, def: &car_def::CarDef) -> Camera
             let e = c + s.rot * render::driver_eye(def);
             (e, e + fwd * 10.0)
         }
+        "far" => (c + right * 26.0 - fwd * 6.0 + Vec3::Y * 2.0, c + fwd * 4.0 - Vec3::Y * 2.0),
         "rear" => (c - fwd * 7.0 + right * 2.2 + Vec3::Y * 1.4, c),
         _ => (c - fwd * 7.5 + Vec3::Y * 2.4 - right * 1.0, c + fwd * 3.0),
     };
@@ -235,6 +236,11 @@ fn main() {
             let st = stages::STAGES.iter().find(|s| s.id == id).expect("no such stage");
             let w = world::World::generate_with(st.seed, st.layout());
             // --t for the car to be at each tunnel's entrance
+            for b in &w.bridges {
+                if let Some(i) = w.centerline.iter().position(|p| *p == b.deck[0]) {
+                    println!("bridge at --t {:.1}", (i as f32 - 12.0) * w.length / w.centerline.len() as f32 / 22.0);
+                }
+            }
             for t in &w.tunnels {
                 println!("tunnel at --t {:.1}", (t.start as f32 - 12.0) * w.length / w.centerline.len() as f32 / 22.0);
             }
