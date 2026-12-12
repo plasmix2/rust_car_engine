@@ -29,6 +29,21 @@ fn fs_post(in: PV) -> @location(0) vec4<f32> {
                 + textureSampleLevel(hdr, post_s, in.uv + vec2<f32>(0.0, t.y), 0.0).rgb + textureSampleLevel(hdr, post_s, in.uv - vec2<f32>(0.0, t.y), 0.0).rgb) * 0.25;
         c = max(c + clamp(c - bl, vec3<f32>(-0.4), vec3<f32>(0.4)) * g.screen.w, vec3<f32>(0.0));
     }
+    // frosted glass behind the menus: a wide disc blur, each pixel's taps turned by its own
+    // random angle so 40 taps read as a smooth blur instead of 40 ghost copies
+    let mb = g.sun_dir.w;
+    if (mb > 0.002) {
+        let rad = vec2<f32>(g.screen.y / g.screen.x, 1.0) * 0.022 * mb;
+        let rot = hash21(in.pos.xy) * 6.2831853;
+        var acc = c;
+        for (var i = 1; i < 40; i++) {
+            let fi = f32(i);
+            let a = fi * 2.39996323 + rot;
+            let r = sqrt(fi / 40.0);
+            acc += textureSampleLevel(hdr, post_s, in.uv + vec2<f32>(cos(a), sin(a)) * r * rad, 0.0).rgb;
+        }
+        c = mix(c, acc / 40.0, smoothstep(0.0, 0.35, mb));
+    }
     // speed blur: streaks outwards at the edges of the view, the car itself stays sharp
     if (g.mot.w > 0.001 && g.qual.w > 0.5) {
         let v = in.uv - vec2<f32>(0.5, 0.48);

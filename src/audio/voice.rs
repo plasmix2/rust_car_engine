@@ -12,7 +12,7 @@ pub fn word_id(w: &str) -> Option<u8> {
 }
 
 /// Search the working dir, the folders around the exe, then the source tree.
-fn find(rel: &str) -> Option<PathBuf> {
+pub fn find(rel: &str) -> Option<PathBuf> {
     let mut c = vec![PathBuf::from(rel)];
     if let Ok(exe) = std::env::current_exe() {
         c.extend(exe.ancestors().skip(1).take(5).map(|a| a.join(rel)));

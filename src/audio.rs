@@ -23,6 +23,8 @@ pub mod dsp;
 pub mod engine;
 #[path = "audio/tires.rs"]
 pub mod tires;
+#[path = "audio/samples.rs"]
+pub mod samples;
 #[path = "audio/voice.rs"]
 pub mod voice;
 #[path = "audio/world.rs"]
@@ -48,6 +50,7 @@ pub struct Mix {
     pub roar: f32,   // rolling noise bed
     pub slide: f32,  // ploughing and spray
     pub wet: f32,
+    pub gravel: f32, // recorded tyres-on-gravel loop (assets/audio/sfx/gravel_1.wav)
     // car body
     pub body: f32, // thumps, pings, crashes, gear clunks
     pub rattle: f32,
@@ -86,6 +89,7 @@ pub const MIX: Mix = Mix {
     roar: -21.0,
     slide: -21.5,
     wet: -18.0,
+    gravel: -12.0,
     body: -10.0,
     rattle: -24.0,
     brakes: -26.0,
@@ -203,6 +207,7 @@ struct G {
     roar: f32,
     slide: f32,
     wet: f32,
+    gravel: f32,
     body: f32,
     rattle: f32,
     brakes: f32,
@@ -226,6 +231,7 @@ pub struct Mixer {
     tires: tires::Tires,
     world: world::World,
     voice: voice::Voice,
+    rec: samples::Player,
     rev: Reverb,
     p: Params,
     g: G,
@@ -264,6 +270,7 @@ impl Mixer {
             tires: tires::Tires::new(sr),
             world: world::World::new(sr),
             voice: voice::Voice::new(clips, sr),
+            rec: samples::Player::new(samples::Bank::default(), sr),
             rev: Reverb::new(sr),
             p: Params { master: 1.0, rpm: car.engine.idle_rpm, ..Default::default() },
             g: G {
@@ -277,6 +284,7 @@ impl Mixer {
                 roar: db(m.roar),
                 slide: db(m.slide),
                 wet: db(m.wet),
+                gravel: db(m.gravel),
                 body: db(m.body),
                 rattle: db(m.rattle),
                 brakes: db(m.brakes),
@@ -316,6 +324,11 @@ impl Mixer {
         }
     }
 
+    /// Recorded sound effects to use in place of the synthesised ones they cover.
+    pub fn set_recordings(&mut self, b: samples::Bank) {
+        self.rec = samples::Player::new(b, self.sr);
+    }
+
     pub fn set_params(&mut self, p: &Params) {
         self.p = p.sanitized();
     }
@@ -332,9 +345,30 @@ impl Mixer {
             Event::VoiceFlush => self.voice.flush(),
             _ if paused => {}
             Event::Thump(w, a) => self.world.thump(a.min(2.0), if w & 1 == 0 { -1.0 } else { 1.0 }),
-            Event::Bottom(w, a) => self.world.bottom(a.min(2.0), if w & 1 == 0 { -1.0 } else { 1.0 }),
-            Event::Land(a) => self.world.land(a.min(2.0)),
-            Event::Crash(a) => self.world.crash(a),
+            Event::Bottom(w, a) => {
+                let pan = if w & 1 == 0 { -0.6 } else { 0.6 };
+                if !self.rec.play(samples::Kind::Bottom, 1.2 * a.min(2.0), pan, 0.0, self.sr) {
+                    self.world.bottom(a.min(2.0), 1.6 * pan);
+                }
+            }
+            Event::Land(a) => {
+                if !self.rec.play(samples::Kind::Land, 1.8 * a.min(2.0), 0.0, 0.0, self.sr) {
+                    self.world.land(a.min(2.0));
+                }
+            }
+            Event::Crash(a) => {
+                use samples::Kind;
+                let k = if a > 6.0 && self.rec.has(Kind::HitHeavy) { Kind::HitHeavy } else { Kind::HitLight };
+                // the synth crash is compressed (soft knocks still carry), so follow it
+                let g = (1.6 * (a / 5.0).max(0.0).powf(0.6)).clamp(0.3, 2.4);
+                if self.rec.play(k, g, 0.0, 0.0, self.sr) {
+                    if a > 7.0 {
+                        self.rec.play(Kind::Glass, g, 0.2, 0.01, self.sr);
+                    }
+                } else {
+                    self.world.crash(a);
+                }
+            }
             Event::Handbrake(on) => self.world.handbrake(on),
             Event::Clunk(a) => self.world.clunk(a.min(2.0)),
             Event::Shift => {
@@ -368,6 +402,11 @@ impl Mixer {
         self.rev.forest += a(0.3) * (p.forest - self.rev.forest);
         self.rev.tunnel += a(0.25) * (p.tunnel - self.rev.tunnel);
         self.tires.bridge = p.bridge;
+        self.rec.set_loop(samples::Kind::Scrape, 1.5 * p.scrape, 0.85 + 0.3 * (p.speed / 10.0).min(1.0));
+        // recorded tyres-on-gravel bed under the synthesised stones, for wheels down on gravel
+        let gravel = (0..4).map(|i| p.con4[i] * (p.surf4[i].round() <= 1.0) as u8 as f32).sum::<f32>() / 4.0;
+        let fast = (p.speed / 25.0).min(1.0);
+        self.rec.set_loop(samples::Kind::Gravel, gravel * smoothstep(0.3, 4.0, p.speed) * (0.3 + 0.7 * fast), 0.75 + 0.45 * fast);
 
         self.eng.control(
             &engine::EngIn { rpm: p.rpm, throttle: p.throttle, load: p.load, cut: p.cut, boost: p.boost, speed: p.speed, gear: p.gear },
@@ -383,7 +422,7 @@ impl Mixer {
                 speed: p.speed,
                 brake: p.brake,
                 abs: p.abs,
-                scrape: p.scrape,
+                scrape: if self.rec.has(samples::Kind::Scrape) { 0.0 } else { p.scrape },
                 rough: p.rough * (p.speed / 3.0).min(1.0),
                 grounded: p.grounded,
                 rain: p.rain,
@@ -400,6 +439,7 @@ impl Mixer {
         self.eng.reset();
         self.tires.reset();
         self.world.reset();
+        self.rec.clear();
         self.rev.clear();
         self.cab.iter_mut().for_each(|f| f.reset());
         self.boom.reset();
@@ -420,6 +460,7 @@ impl Mixer {
         let e = self.eng.tick();
         let t = self.tires.tick();
         let w = self.world.tick();
+        let (rc, rt) = self.rec.tick();
         let wi = self.inside;
         let [de, dr] = self.duck;
 
@@ -447,14 +488,14 @@ impl Mixer {
 
         let mut o = [0.0; 2];
         for c in 0..2 {
-            let tire = t.crunch[c] * g.stones + t.roar[c] * g.roar + t.slide[c] * g.slide + t.wet[c] * g.wet;
+            let tire = t.crunch[c] * g.stones + t.roar[c] * g.roar + t.slide[c] * g.slide + t.wet[c] * g.wet + rt[c] * g.gravel;
             let amb = w.wind[c] * g.wind
                 + w.rain_out[c] * g.rain_out
                 + w.thunder[c] * g.thunder
                 + w.birds[c] * g.birds
                 + w.crickets[c] * g.crickets
                 + w.breeze[c] * g.breeze;
-            let ext = mono_ext + (tire * l_tire + w.ext[c] * g.body * l_body + amb * l_world) * dr + rv[c] * g.reverb * (1.0 + 1.2 * self.rev.tunnel);
+            let ext = mono_ext + (tire * l_tire + (w.ext[c] + rc[c]) * g.body * l_body + amb * l_world) * dr + rv[c] * g.reverb * (1.0 + 1.2 * self.rev.tunnel);
             // cabin: outside sounds have to come through the bodywork
             let ext = if wi > 0.01 { self.cab[c].lp(ext) * self.c_out } else { ext };
             let int = mono_int + (w.int[c] * g.body * self.c_body * l_body + w.rain_roof[c] * g.rain_roof * wi * l_world) * dr;
@@ -649,7 +690,8 @@ impl AudioEngine {
         let fmt = supported.sample_format();
         let cfg: cpal::StreamConfig = supported.into();
         let sr = cfg.sample_rate as f32;
-        let mixer = Mixer::new(car, sr, voice::load_clips(&car.audio.sample_dir, sr));
+        let mut mixer = Mixer::new(car, sr, voice::load_clips(&car.audio.sample_dir, sr));
+        mixer.set_recordings(samples::Bank::load(&car.audio.sample_dir, sr));
         let shared = Arc::new(Shared::new());
         let params = Params { master: 1.0, rpm: car.engine.idle_rpm, ..Default::default() };
         shared.store(&params);

@@ -13,7 +13,7 @@ use crate::common::VehicleState;
 
 #[path = "hud/menus.rs"]
 mod menus;
-pub use menus::{CarCard, Hit, Paint, StageCard};
+pub use menus::{CarCard, Hit, MusicHud, Paint, StageCard};
 #[path = "hud/map.rs"]
 mod mapui;
 pub use mapui::MapFrame;
@@ -492,6 +492,60 @@ fn para(b: &mut HudBuilder, x: f32, y: f32, w: f32, h: f32, skew: f32, c0: Col, 
     b.quad([[x + skew, y], [x + w + skew, y], [x + w, y + h], [x, y + h]], [c0, c0, c1, c1]);
 }
 
+/// The Apex Rally emblem: a hexagon badge with a snow-capped peak shaped like an A and an orange
+/// racing line sweeping across it. Centred on (cx, cy); `s` is the half height in pixels, `a` the
+/// opacity. The same shapes make the app icon (packaging/icon/make_icon.py); keep them in step.
+pub fn logo_mark(b: &mut HudBuilder, cx: f32, cy: f32, s: f32, a: f32) {
+    const HEX: [[f32; 2]; 6] = [[0.0, -1.0], [0.87, -0.5], [0.87, 0.5], [0.0, 1.0], [-0.87, 0.5], [-0.87, -0.5]];
+    const BORDER: f32 = 0.10;
+    const PEAK: [[f32; 2]; 3] = [[-0.60, 0.56], [0.0, -0.66], [0.60, 0.56]];
+    const NOTCH: [[f32; 2]; 3] = [[-0.25, 0.56], [0.0, 0.05], [0.25, 0.56]];
+    const CAP_Y: f32 = -0.24;
+    const SWOOSH: [[f32; 2]; 3] = [[-0.74, 0.40], [-0.05, -0.08], [0.74, 0.0]];
+    const SWOOSH_W: [f32; 2] = [0.19, 0.0];
+    let p = |v: [f32; 2]| [cx + v[0] * s, cy + v[1] * s];
+    let lerp = |c0: Col, c1: Col, y: f32| alpha(mix(c0, c1, y * 0.5 + 0.5), a);
+    let (rim0, rim1) = ([1.0, 0.76, 0.10, 1.0], [1.0, 0.42, 0.05, 1.0]);
+    let (face0, face1) = ([0.137, 0.165, 0.24, 1.0], [0.035, 0.043, 0.07, 1.0]);
+    let inner = HEX.map(|v| [v[0] * (1.0 - BORDER), v[1] * (1.0 - BORDER)]);
+    for i in 0..6 {
+        let (o0, o1, i0, i1) = (HEX[i], HEX[(i + 1) % 6], inner[i], inner[(i + 1) % 6]);
+        b.quad([p(o0), p(o1), p(i1), p(i0)], [lerp(rim0, rim1, o0[1]), lerp(rim0, rim1, o1[1]), lerp(rim0, rim1, i1[1]), lerp(rim0, rim1, i0[1])]);
+        b.tri([p([0.0, 0.0]), p(i0), p(i1)], [lerp(face0, face1, 0.0), lerp(face0, face1, i0[1]), lerp(face0, face1, i1[1])]);
+    }
+    let (pk0, pk1) = ([1.0, 1.0, 1.0, 1.0], [0.79, 0.82, 0.88, 1.0]);
+    b.tri(PEAK.map(p), [alpha(pk1, a), alpha(pk0, a), alpha(pk1, a)]);
+    b.tri(NOTCH.map(p), [alpha([0.05, 0.063, 0.1, 1.0], a); 3]);
+    let f = (CAP_Y - PEAK[1][1]) / (PEAK[0][1] - PEAK[1][1]);
+    b.tri([p([PEAK[0][0] * f, CAP_Y]), p(PEAK[1]), p([PEAK[2][0] * f, CAP_Y])], [alpha([1.0, 0.70, 0.10, 1.0], a); 3]);
+    // the racing line: a tapering band along a curve, over a dark edge that lifts it off the peak
+    let bez = |t: f32| {
+        let m = 1.0 - t;
+        let [a0, a1, a2] = SWOOSH;
+        [m * m * a0[0] + 2.0 * m * t * a1[0] + t * t * a2[0], m * m * a0[1] + 2.0 * m * t * a1[1] + t * t * a2[1]]
+    };
+    const N: usize = 24;
+    for (extra, dark) in [(0.045f32, true), (0.0, false)] {
+        let edge = |t: f32| {
+            let (q0, q1) = (bez((t - 0.01).max(0.0)), bez((t + 0.01).min(1.0)));
+            let (dx, dy) = (q1[0] - q0[0], q1[1] - q0[1]);
+            let l = (dx * dx + dy * dy).sqrt();
+            let c = bez(t);
+            let w = (SWOOSH_W[0] + (SWOOSH_W[1] - SWOOSH_W[0]) * t) * 0.5 + extra * (1.0 - 0.7 * t);
+            (p([c[0] - dy / l * w, c[1] + dx / l * w]), p([c[0] + dy / l * w, c[1] - dx / l * w]))
+        };
+        let col = |t: f32| if dark { alpha([0.035, 0.043, 0.07, 1.0], a) } else { alpha(mix([1.0, 0.42, 0.05, 1.0], [1.0, 0.76, 0.10, 1.0], t), a) };
+        let mut prev = edge(0.0);
+        for k in 1..=N {
+            let t = k as f32 / N as f32;
+            let e = edge(t);
+            let t0 = (k - 1) as f32 / N as f32;
+            b.quad([prev.0, e.0, e.1, prev.1], [col(t0), col(t), col(t), col(t0)]);
+            prev = e;
+        }
+    }
+}
+
 pub fn fmt_time(t: f32) -> String {
     format!("{}:{:05.2}", (t / 60.0) as u32, t % 60.0)
 }
@@ -529,9 +583,14 @@ pub struct Hud {
     pub hits: Vec<([f32; 4], Hit)>,
     /// what the mouse is over
     pub hover: Option<Hit>,
+    /// now playing card (Spotify or another music app), if there is one to show
+    pub music: Option<menus::MusicHud>,
+    /// mouse wheel notches waiting for a list to scroll by (up is positive); used up each frame
+    pub wheel: f32,
     /// other players' names over their cars: (screen position, name, opacity)
     pub tags: Vec<([f32; 2], String, f32)>,
     anim: HashMap<Hit, f32>,
+    clocks: HashMap<Hit, f32>,
     tab_slide: [f32; 2],
     time: f32,
     disp_rpm: f32,
@@ -580,8 +639,11 @@ impl Hud {
             steer: 0.0,
             hits: Vec::new(),
             hover: None,
+            wheel: 0.0,
+            music: None,
             tags: Vec::new(),
             anim: HashMap::new(),
+            clocks: HashMap::new(),
             tab_slide: [0.0; 2],
             time: 0.0,
             disp_rpm: 0.0,
@@ -632,7 +694,7 @@ impl Hud {
         let u = (h / 1080.0).max(0.5);
         let m = 30.0 * u;
         let (disp_rpm, gear_flash, time, steer, throttle, brake, g_head, g_trail, g_s, debug, controls_visible) = (self.disp_rpm, self.gear_flash, self.time, self.steer, self.throttle, self.brake, self.g_head, self.g_trail, self.g_s, self.debug, self.controls_visible);
-        let Hud { b, car, scratch, controls, stage, mode, free_roam, track, car_xz, fwd, quality, hits, hover, anim, tab_slide, tags, map, route, waypoint, mini, .. } = &mut *self;
+        let Hud { b, car, scratch, controls, stage, mode, free_roam, track, car_xz, fwd, quality, hits, hover, wheel, music, anim, clocks, tab_slide, tags, map, route, waypoint, mini, .. } = &mut *self;
         b.clear();
         hits.clear();
 
@@ -1044,7 +1106,7 @@ impl Hud {
 
         // =============== Title, main menu tabs, pause menu, update card, controls ===============
         {
-            let mut ui = menus::Ui { b: &mut *b, hits: &mut *hits, anim: &mut *anim, tab_slide: &mut *tab_slide, hover: *hover, t: time, dt, u, w, h };
+            let mut ui = menus::Ui { b: &mut *b, hits: &mut *hits, anim: &mut *anim, clocks: &mut *clocks, tab_slide: &mut *tab_slide, hover: *hover, wheel: std::mem::take(wheel), t: time, dt, u, w, h };
             match &stage.front {
                 Some(Front::Title) => menus::title(&mut ui),
                 Some(Front::Home { tiles, sel, sub }) => menus::home(&mut ui, tiles, *sel, sub),
@@ -1060,6 +1122,9 @@ impl Hud {
             }
             if let Some(n) = &stage.update {
                 menus::update_card(&mut ui, n);
+            }
+            if let Some(m) = music.as_ref().filter(|_| !controls_visible) {
+                menus::music(&mut ui, m);
             }
             if controls_visible {
                 menus::controls(&mut ui, controls, &car.name);
@@ -1081,10 +1146,10 @@ pub fn draw_loading(b: &mut HudBuilder, w: f32, h: f32, step: &str, frac: f32, t
     }
     let lx = 110.0 * u;
     let ly = h * 0.42;
-    b.rect(lx, ly - 110.0 * u, 12.0 * u, 190.0 * u, ACC);
+    logo_mark(b, lx + 87.0 * u, ly - 12.0 * u, 100.0 * u, 1.0);
     b.slant = 0.21;
-    b.text(lx + 44.0 * u, ly - 32.0 * u, 140.0 * u, "APEX", white, Align::Left, false, 0.08);
-    b.text(lx + 44.0 * u, ly + 68.0 * u, 88.0 * u, "RALLY", ACC, Align::Left, false, 0.08);
+    b.text(lx + 214.0 * u, ly - 32.0 * u, 140.0 * u, "APEX", white, Align::Left, false, 0.08);
+    b.text(lx + 214.0 * u, ly + 68.0 * u, 88.0 * u, "RALLY", ACC, Align::Left, false, 0.08);
     // what is happening, with animated dots
     let dots = ".".repeat(1 + (time * 3.0) as usize % 3);
     let by = h - 150.0 * u;
