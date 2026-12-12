@@ -6,6 +6,7 @@ mod deform;
 mod map;
 mod tuning;
 mod net;
+mod ws;
 mod png;
 mod quality;
 mod stages;
@@ -130,7 +131,25 @@ enum Item {
 }
 
 const PAUSE_ITEMS: [Item; 13] = [Item::Resume, Item::Restart, Item::Mode, Item::Graphics, Item::Hud, Item::Camera, Item::TimeOfDay, Item::Weather, Item::Sound, Item::Fullscreen, Item::Controls, Item::MainMenu, Item::Quit];
-const SETTINGS_ITEMS: [Item; 8] = [Item::Graphics, Item::Hud, Item::Camera, Item::TimeOfDay, Item::Weather, Item::Sound, Item::Fullscreen, Item::Back];
+const SETTINGS_ITEMS: [Item; 9] = [Item::Graphics, Item::Hud, Item::Camera, Item::TimeOfDay, Item::Weather, Item::Sound, Item::Fullscreen, Item::Controls, Item::Back];
+
+/// Rows of the multiplayer screen.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum NetRow {
+    Name,
+    Create,
+    Join,
+    Code,
+    Drive,
+    Mode,
+    Leave,
+    Back,
+}
+
+/// Longest player name.
+const NAME_LEN: usize = 16;
+/// Room codes are this many letters and digits.
+const CODE_LEN: usize = 5;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum GameMode {
@@ -148,6 +167,8 @@ enum Screen {
     Garage,
     /// settings opened from the main menu
     Settings,
+    /// create or join a multiplayer room
+    Online,
     Playing,
 }
 
@@ -161,7 +182,7 @@ const HOME_TILES: [(&str, &str, [f32; 4], u8); 7] = [
     ("STAGES", "Pick where to drive", [0.05, 0.62, 0.58, 1.0], 6),
     ("GARAGE", "Cars and paint", [0.88, 0.20, 0.45, 1.0], 5),
     ("SETTINGS", "Graphics, HUD, sound", [0.55, 0.20, 0.85, 1.0], 2),
-    ("CONTROLS", "Keys and gamepad", [0.12, 0.70, 0.45, 1.0], 3),
+    ("MULTIPLAYER", "Create or join a room", [0.12, 0.70, 0.45, 1.0], 7),
     ("QUIT", "Back to the desktop", [0.42, 0.45, 0.52, 1.0], 4),
 ];
 
@@ -192,6 +213,10 @@ struct Settings {
     /// car setups: car file name -> one step per tuning knob
     #[serde(default)]
     tunes: std::collections::BTreeMap<String, Vec<i8>>,
+    /// name shown to other players
+    name: Option<String>,
+    /// multiplayer server address, if not the one the game was built with
+    server: Option<String>,
 }
 
 fn settings_path() -> Option<PathBuf> {
@@ -226,6 +251,9 @@ struct Demo {
     at: Option<f32>,
     /// crash damage to show: amount, angle of the hit
     damage: Option<Vec2>,
+    /// go online: Some(None) creates a room, Some(Some(code)) joins one
+    net: Option<Option<String>>,
+    server: Option<String>,
     /// open the stage map at this zoom (pixels per metre; 0 = whole stage)
     map: Option<f32>,
     /// put a waypoint this far round the lap (0..1)
@@ -262,8 +290,17 @@ struct Game {
     tuning: bool,
     tune_sel: usize,
     damage: Damage,
-    /// multiplayer room (offline until there is a server to talk to)
+    /// multiplayer room (offline until one is created or joined)
     net: net::Session,
+    /// when the network last ticked: it runs on real time, paused or not
+    net_last: Instant,
+    /// multiplayer screen: highlighted row, the name and code being typed, the last problem
+    net_sel: usize,
+    player_name: String,
+    code_input: String,
+    net_note: String,
+    /// server address from settings.toml
+    server: Option<String>,
     world: World,
     vehicle: sim::Vehicle,
     stage: Stage,
@@ -476,6 +513,12 @@ impl Game {
             tune_sel: 0,
             damage: Damage::default(),
             net: net::Session::offline(),
+            net_last: Instant::now(),
+            net_sel: 0,
+            player_name: default_name(),
+            code_input: String::new(),
+            net_note: String::new(),
+            server: None,
             def,
             world,
             vehicle,
@@ -544,6 +587,10 @@ impl Game {
             g.wet = 1.0;
         }
         if let Some(st) = saved {
+            if let Some(n) = st.name.as_deref().map(clean_name).filter(|n| !n.is_empty()) {
+                g.player_name = n;
+            }
+            g.server = st.server.clone();
             if let Some(p) = st.paint {
                 g.paint = p % PAINTS.len();
             }
@@ -576,6 +623,7 @@ impl Game {
                 g.paint = p % PAINTS.len();
             }
             g.mouse = d.mouse;
+            g.server = d.server.clone();
             g.camera = d.camera;
             if d.stage.is_none() {
                 g.tod = d.tod;
@@ -641,7 +689,7 @@ impl Game {
             return;
         }
         let car = std::path::Path::new(&self.cars[self.car_idx].0).file_stem().map(|s| s.to_string_lossy().into_owned());
-        let st = Settings { graphics: Some(self.preset.name().into()), hud: Some(self.hud_mode.name().into()), camera: Some(self.camera), car, paint: Some(self.paint), stage: Some(stages::STAGES[self.stage_idx].id.into()), tunes: self.tunes.clone() };
+        let st = Settings { graphics: Some(self.preset.name().into()), hud: Some(self.hud_mode.name().into()), camera: Some(self.camera), car, paint: Some(self.paint), stage: Some(stages::STAGES[self.stage_idx].id.into()), tunes: self.tunes.clone(), name: Some(self.player_name.clone()), server: self.server.clone() };
         if let (Some(p), Ok(t)) = (settings_path(), toml::to_string(&st)) {
             let _ = std::fs::write(p, t);
         }
@@ -915,6 +963,7 @@ impl Game {
             let moved = match hit {
                 Some(Hit::Tile(i)) if self.screen == Screen::Home => std::mem::replace(&mut self.home_sel, i as usize) != i as usize,
                 Some(Hit::Card(i)) if self.screen == Screen::Stages => std::mem::replace(&mut self.stage_sel, i as usize) != i as usize,
+                Some(Hit::Row(i) | Hit::Arrow(i, _)) if self.screen == Screen::Online => std::mem::replace(&mut self.net_sel, i as usize) != i as usize,
                 Some(Hit::Row(i) | Hit::Arrow(i, _)) if (i as usize) < self.items().len() => std::mem::replace(&mut self.menu_sel, i as usize) != i as usize,
                 Some(Hit::Tune(i) | Hit::TuneArrow(i, _)) => std::mem::replace(&mut self.tune_sel, i as usize) != i as usize,
                 Some(Hit::Tab(_) | Hit::Car(_) | Hit::Paint(_) | Hit::TuneOpen) => true,
@@ -943,6 +992,17 @@ impl Game {
             Hit::Card(i) => {
                 self.stage_sel = i as usize;
                 self.command(Cmd::Select);
+            }
+            Hit::Row(i) | Hit::Arrow(i, _) if self.screen == Screen::Online => {
+                if let Some(&row) = self.net_rows().get(i as usize) {
+                    self.net_sel = i as usize;
+                    if row == NetRow::Mode {
+                        self.toggle_mode();
+                    } else {
+                        self.net_activate(row);
+                    }
+                    self.sfx(Sfx::UiTick);
+                }
             }
             Hit::Row(i) => {
                 if let Some(&item) = self.items().get(i as usize) {
@@ -1195,9 +1255,8 @@ impl Game {
                         3 => self.go_tab(2),
                         4 => self.go_tab(3),
                         5 => {
-                            if let Some(r) = self.renderer.as_mut() {
-                                r.set_controls_visible(true);
-                            }
+                            self.screen = Screen::Online;
+                            self.net_sel = if self.net.in_room() { 1 } else { 0 };
                         }
                         _ => self.quit = true,
                     },
@@ -1214,6 +1273,8 @@ impl Game {
                     Cmd::Pause => self.screen = Screen::Home,
                     Cmd::Select | Cmd::Restart => {
                         self.load_stage(self.stage_sel);
+                        // everyone in the room follows
+                        self.net.pick_stage(stages::STAGES[self.stage_idx].id);
                         self.screen = Screen::Home;
                         self.home_sel = 0;
                     }
@@ -1268,6 +1329,21 @@ impl Game {
                     }
                     _ => {}
                 }
+                true
+            }
+            Screen::Online => {
+                let rows = self.net_rows();
+                let n = rows.len();
+                self.net_sel = self.net_sel.min(n - 1);
+                match c {
+                    Cmd::Up => self.net_sel = (self.net_sel + n - 1) % n,
+                    Cmd::Down => self.net_sel = (self.net_sel + 1) % n,
+                    Cmd::Left | Cmd::Right if rows[self.net_sel] == NetRow::Mode => self.toggle_mode(),
+                    Cmd::Select | Cmd::Restart => self.net_activate(rows[self.net_sel]),
+                    Cmd::Pause => self.screen = Screen::Home,
+                    _ => return true,
+                }
+                self.sfx(Sfx::UiTick);
                 true
             }
             Screen::Settings | Screen::Playing => {
@@ -1352,6 +1428,213 @@ impl Game {
             }
             Cmd::Up | Cmd::Down | Cmd::Left | Cmd::Right | Cmd::Select | Cmd::Update => {}
         }
+    }
+
+    // ------------------------------------------------------------------ multiplayer
+
+    fn net_rows(&self) -> &'static [NetRow] {
+        use NetRow::*;
+        if self.net.in_room() {
+            &[Code, Drive, Mode, Leave, Back]
+        } else if self.net.active() {
+            &[Leave, Back]
+        } else {
+            &[Name, Create, Join, Back]
+        }
+    }
+
+    /// The row being typed into, if any.
+    fn typing(&self) -> Option<NetRow> {
+        if self.screen != Screen::Online || self.controls_open() {
+            return None;
+        }
+        self.net_rows().get(self.net_sel).copied().filter(|r| matches!(r, NetRow::Name | NetRow::Join))
+    }
+
+    fn type_text(&mut self, text: &str) {
+        match self.typing() {
+            Some(NetRow::Name) => {
+                for ch in text.chars().filter(|c| !c.is_control()) {
+                    if self.player_name.chars().count() < NAME_LEN {
+                        self.player_name.push(ch);
+                    }
+                }
+            }
+            Some(NetRow::Join) => {
+                for ch in text.chars().filter(|c| c.is_ascii_alphanumeric()) {
+                    if self.code_input.len() < CODE_LEN {
+                        self.code_input.push(ch.to_ascii_uppercase());
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn type_backspace(&mut self) {
+        match self.typing() {
+            Some(NetRow::Name) => {
+                self.player_name.pop();
+            }
+            Some(NetRow::Join) => {
+                self.code_input.pop();
+            }
+            _ => {}
+        }
+    }
+
+    fn net_status(&self) -> String {
+        if self.net.in_room() {
+            let n = self.net.remotes.len() + 1;
+            format!("Room {}  \u{00b7}  {n} {}", self.net.room.as_deref().unwrap_or(""), if n == 1 { "driver" } else { "drivers" })
+        } else if self.net.active() {
+            "Connecting...".into()
+        } else if !self.net_note.is_empty() {
+            self.net_note.clone()
+        } else if ws::server_url(self.server.as_deref()).is_none() {
+            "No multiplayer server set up yet".into()
+        } else {
+            "Drive together online".into()
+        }
+    }
+
+    fn net_row_text(&self, row: NetRow) -> (&'static str, String, bool, String) {
+        let blink = (self.clock * 2.0).fract() < 0.5;
+        let typing = self.typing() == Some(row);
+        let cursor = if typing && blink { "_" } else { " " };
+        let stage = stages::STAGES[self.stage_idx].name.to_string();
+        match row {
+            NetRow::Name => ("Your name", format!("{}{cursor}", self.player_name), false, "Shown over your car to the\nother drivers. Type to change it.".into()),
+            NetRow::Create => {
+                if ws::server_url(self.server.as_deref()).is_none() {
+                    ("Create room", "No server".into(), false, "This game has no multiplayer\nserver set up yet.\nSee docs/multiplayer.md.".into())
+                } else {
+                    ("Create room", stage, false, "Opens a new room on this stage\nand gives you a code to share.\nPick the stage in Stages first.".into())
+                }
+            }
+            NetRow::Join => (
+                "Join room",
+                if self.code_input.is_empty() && !typing { "Type code".into() } else { format!("{}{cursor}", self.code_input) },
+                false,
+                "Type the 5-letter code a friend\ngave you, then press Enter.".into(),
+            ),
+            NetRow::Code => {
+                let mut desc = String::from("Give this code to your friends.\nThey pick Multiplayer, Join room.\n\nIN THE ROOM");
+                let mut names = vec![format!("{} (you)", self.player_name)];
+                for (_, r, _) in self.net.players() {
+                    names.push(match r.best_lap {
+                        Some(t) => format!("{}  {}", r.info.name, render::hud::fmt_time(t)),
+                        None => r.info.name.clone(),
+                    });
+                }
+                // two to a line so a full room still fits
+                for pair in names.chunks(2) {
+                    desc.push('\n');
+                    desc.push_str(&pair.join(",  "));
+                }
+                ("Room code", self.net.room.clone().unwrap_or_default(), false, desc)
+            }
+            NetRow::Drive => ("Drive", stage, false, "Start driving. Everyone in the\nroom is on this stage with you.\nChanging the stage in Stages\nchanges it for the whole room.".into()),
+            NetRow::Mode => ("Mode", if self.mode == GameMode::TimeAttack { "Time Attack" } else { "Free Roam" }.into(), true, "Free Roam: just drive together.\nTime Attack: timed laps, and\neveryone sees your lap times.".into()),
+            NetRow::Leave if !self.net.in_room() => ("Cancel", String::new(), false, "Stop connecting.".into()),
+            NetRow::Leave => ("Leave room", String::new(), false, "Leave the room and drive alone.".into()),
+            NetRow::Back => ("Back", String::new(), false, if self.net.in_room() { "Back to the main menu.\nYou stay in the room." } else { "Back to the main menu." }.into()),
+        }
+    }
+
+    fn toggle_mode(&mut self) {
+        self.mode = if self.mode == GameMode::TimeAttack { GameMode::FreeRoam } else { GameMode::TimeAttack };
+    }
+
+    fn net_activate(&mut self, row: NetRow) {
+        match row {
+            NetRow::Name => {
+                self.player_name = clean_name(&self.player_name);
+                if self.player_name.is_empty() {
+                    self.player_name = default_name();
+                }
+                self.save_settings();
+                self.net_sel += 1;
+            }
+            NetRow::Create => self.go_online(None),
+            NetRow::Join if self.code_input.len() == CODE_LEN => self.go_online(Some(self.code_input.clone())),
+            NetRow::Join => self.net_note = "Type the 5-letter room code first".into(),
+            NetRow::Code => {}
+            NetRow::Drive => self.start_stage(),
+            NetRow::Mode => self.toggle_mode(),
+            NetRow::Leave => {
+                // dropping the old session closes its socket
+                self.net = net::Session::offline();
+                self.net_note = "You left the room".into();
+                self.net_sel = 0;
+            }
+            NetRow::Back => self.screen = Screen::Home,
+        }
+    }
+
+    fn player_info(&self) -> net::PlayerInfo {
+        net::PlayerInfo { name: self.player_name.clone(), car: self.car_key(), paint: self.paint as u8 }
+    }
+
+    /// Create a room (`code` None) or join one.
+    fn go_online(&mut self, code: Option<String>) {
+        let Some(server) = ws::server_url(self.server.as_deref()) else {
+            self.net_note = "No multiplayer server set up yet (see docs/multiplayer.md)".into();
+            return;
+        };
+        let mut s = net::Session::new(Box::new(ws::WsTransport::connect(ws::room_url(&server, code.as_deref()))));
+        s.join(code.as_deref().unwrap_or(""), stages::STAGES[self.stage_idx].id, self.player_info());
+        self.net = s;
+        self.net_note.clear();
+        self.net_sel = 0;
+        self.save_settings();
+    }
+
+    /// Joins, leaves, lap times and stage changes from the room.
+    fn net_events(&mut self) {
+        let white = [0.95, 0.97, 1.0, 1.0];
+        let stage_of = |id: &str| stages::STAGES.iter().position(|s| s.id == id);
+        for e in self.net.take_events() {
+            match e {
+                net::NetEvent::Entered { room, stage } => {
+                    if self.demo.is_some() {
+                        println!("room {room}");
+                    }
+                    if let Some(i) = stage_of(&stage) {
+                        self.load_stage(i);
+                    }
+                    self.net_sel = 1;
+                    self.note(&format!("ROOM {room}"));
+                }
+                net::NetEvent::Joined(n) => self.note(&format!("{} JOINED", n.to_uppercase())),
+                net::NetEvent::Left(n) => self.note(&format!("{} LEFT", n.to_uppercase())),
+                net::NetEvent::Lap(n, t) => self.banner(&format!("{}  {}", n.to_uppercase(), render::hud::fmt_time(t)), 2.5, white),
+                net::NetEvent::Stage { by, stage } => {
+                    if let Some(i) = stage_of(&stage).filter(|&i| i != self.stage_idx) {
+                        let driving = self.screen == Screen::Playing;
+                        self.load_stage(i);
+                        if driving {
+                            self.start_stage();
+                        }
+                        self.note(&format!("{} PICKED {}", by.to_uppercase(), stages::STAGES[i].name));
+                    }
+                }
+                net::NetEvent::Closed(why) => {
+                    if self.demo.is_some() {
+                        println!("closed: {why}");
+                    }
+                    self.net_note = why;
+                    self.net_sel = 0;
+                    self.banner("OFFLINE", 2.0, [1.0, 0.55, 0.2, 1.0]);
+                }
+            }
+        }
+    }
+
+    /// The colour another player's car is painted.
+    fn paint_of(&self, p: &net::PlayerInfo) -> [f32; 3] {
+        let own = || self.cars.iter().find(|(path, _)| std::path::Path::new(path).file_stem().is_some_and(|s| s.to_string_lossy() == p.car)).map_or(self.def.body.color, |(_, d)| d.body.color);
+        PAINTS.get(p.paint as usize).and_then(|c| c.1).unwrap_or_else(own)
     }
 
     /// Small message in the middle of the screen.
@@ -1572,9 +1855,13 @@ impl Game {
             self.damage.stuck = 0.0;
         }
 
-        // ---- other players
+        // ---- other players (on real time: the room carries on while we are paused)
         let lights = self.lights_on();
-        self.net.tick(dt, &state, lights);
+        let now = Instant::now();
+        let net_dt = (now - self.net_last).as_secs_f32().min(0.25);
+        self.net_last = now;
+        self.net.tick(net_dt, &state, lights);
+        self.net_events();
 
         // ---- weather
         self.rain = approach(self.rain, self.rain_on as u8 as f32, 0.25, 0.25, dt);
@@ -1670,7 +1957,17 @@ impl Game {
                     MenuRow { label: label.into(), value, adjust, desc: desc.into() }
                 })
                 .collect();
-            Some(MenuHud { title: if self.screen == Screen::Settings { "SETTINGS".into() } else { "PAUSED".into() }, rows, sel: self.menu_sel })
+            Some(MenuHud { title: if self.screen == Screen::Settings { "SETTINGS".into() } else { "PAUSED".into() }, sub: String::new(), rows, sel: self.menu_sel })
+        } else if self.screen == Screen::Online && !self.controls_open() {
+            let rows = self
+                .net_rows()
+                .iter()
+                .map(|&row| {
+                    let (label, value, adjust, desc) = self.net_row_text(row);
+                    MenuRow { label: label.into(), value, adjust, desc }
+                })
+                .collect();
+            Some(MenuHud { title: "MULTIPLAYER".into(), sub: self.net_status(), rows, sel: self.net_sel.min(self.net_rows().len() - 1) })
         } else {
             None
         };
@@ -1679,7 +1976,10 @@ impl Game {
             Screen::Home => Some(Front::Home {
                 tiles: HOME_TILES.iter().map(|(t, s, c, i)| Tile { title: t.to_string(), sub: s.to_string(), color: *c, icon: *i }).collect(),
                 sel: self.home_sel,
-                sub: format!("{}  \u{00b7}  {}", split_car_name(&self.def.name).0.to_uppercase(), stages::STAGES[self.stage_idx].name),
+                sub: match self.net.room.as_deref().filter(|_| self.net.in_room()) {
+                    Some(code) => format!("{}  \u{00b7}  {}  \u{00b7}  ROOM {code}", split_car_name(&self.def.name).0.to_uppercase(), stages::STAGES[self.stage_idx].name),
+                    None => format!("{}  \u{00b7}  {}", split_car_name(&self.def.name).0.to_uppercase(), stages::STAGES[self.stage_idx].name),
+                },
             }),
             Screen::Stages => Some(Front::Stages {
                 cards: stages::STAGES
@@ -1729,7 +2029,7 @@ impl Game {
                     }
                 }),
             }),
-            Screen::Settings | Screen::Playing => None,
+            Screen::Settings | Screen::Online | Screen::Playing => None,
         };
         let tab = self.tab();
         // the update card stays out of the way while actually driving
@@ -1745,6 +2045,18 @@ impl Game {
             _ => None,
         };
         let free = self.mode == GameMode::FreeRoam;
+        // other players, solid in their own paint, with their names over them while driving
+        let mut players = Vec::new();
+        let mut names = Vec::new();
+        for (_, rc, snap) in self.net.players() {
+            let Some(c) = snap else { continue };
+            let (pos, rot) = c.pose();
+            players.push(render::PlayerCar { pos, rot, color: self.paint_of(&rc.info), steer: c.steer, spin: c.spin, brake: c.flags & 1 != 0, reverse: c.gear < 0, headlights: c.flags & 2 != 0 });
+            let d = pos.distance(cam.eye);
+            if self.screen == Screen::Playing && d < 300.0 {
+                names.push((pos + Vec3::Y * 1.6, rc.info.name.clone(), 1.0 - smoothstep(150.0, 300.0, d)));
+            }
+        }
         let fwd = {
             let f = state.rot * Vec3::NEG_Z;
             let l = (f.x * f.x + f.z * f.z).sqrt().max(1e-4);
@@ -1811,7 +2123,9 @@ impl Game {
             if let Some(g) = self.stage.ghost().filter(|_| !free) {
                 r.others.push(g);
             }
-            r.others.extend(self.net.cars().iter().map(|c| c.pose()));
+            let tags = names.into_iter().filter_map(|(p, n, a)| r.project(&cam, p).map(|sp| (sp, n, a))).collect();
+            r.hud_mut().tags = tags;
+            r.players = players;
             r.damage = [self.damage.amount, self.damage.angle];
             r.sync_ground(&mut self.world.deform, state.pos);
             r.set_hud_input(input.throttle, input.brake, input.steer);
@@ -1927,6 +2241,16 @@ impl Game {
             self.place(p, r);
             self.stage.idx = i;
         }
+        // online: get into the room and give the other cars a few seconds to show up
+        let online = d.net.is_some();
+        if let Some(code) = d.net.clone() {
+            self.go_online(code);
+            let t0 = Instant::now();
+            while t0.elapsed().as_secs_f32() < 4.0 && self.net.active() {
+                self.update(1.0 / 60.0);
+                std::thread::sleep(std::time::Duration::from_millis(16));
+            }
+        }
         if let Some(f) = d.waypoint {
             let data = self.map_data();
             self.map.waypoint = Some((f.clamp(0.0, 0.999) * data.road.len() as f32) as usize);
@@ -1936,6 +2260,10 @@ impl Game {
         let steps = (d.secs * 60.0) as i32;
         let mut view = None;
         for i in 0..steps {
+            if online {
+                // keep to real time so the other cars move at their real speed
+                std::thread::sleep(std::time::Duration::from_millis(16));
+            }
             let (s, cam) = self.update(1.0 / 60.0);
             if s.impact > 0.5 { hits += 1; }
             if s.wheels.iter().all(|w| !w.on_ground) { air += 1.0 / 60.0; }
@@ -2104,6 +2432,25 @@ impl ApplicationHandler for Game {
             WindowEvent::KeyboardInput { event, .. } => {
                 let down = event.state == ElementState::Pressed;
                 let PhysicalKey::Code(code) = event.physical_key else { return };
+                // typing a name or room code: letters are letters, not driving keys
+                if down && self.typing().is_some() {
+                    match code {
+                        KeyCode::Backspace => self.type_backspace(),
+                        KeyCode::Enter | KeyCode::NumpadEnter => self.command(Cmd::Select),
+                        KeyCode::Escape => self.command(Cmd::Pause),
+                        KeyCode::ArrowUp => self.command(Cmd::Up),
+                        KeyCode::ArrowDown | KeyCode::Tab => self.command(Cmd::Down),
+                        KeyCode::F1 | KeyCode::F11 => {}
+                        _ => {
+                            if let Some(t) = event.text.as_ref() {
+                                self.type_text(t);
+                            }
+                        }
+                    }
+                    if !matches!(code, KeyCode::F1 | KeyCode::F11) {
+                        return;
+                    }
+                }
                 if self.map.open && self.map_key(code, down, event.repeat) {
                     return;
                 }
@@ -2155,6 +2502,16 @@ impl ApplicationHandler for Game {
     }
 }
 
+/// A name to start with: the computer's user name.
+fn default_name() -> String {
+    let n = clean_name(&std::env::var("USERNAME").or_else(|_| std::env::var("USER")).unwrap_or_default());
+    if n.is_empty() { "Driver".into() } else { n }
+}
+
+fn clean_name(n: &str) -> String {
+    n.chars().filter(|c| !c.is_control()).take(NAME_LEN).collect::<String>().trim().to_string()
+}
+
 fn find_car_path(arg: Option<String>) -> String {
     if let Some(arg) = arg {
         return arg;
@@ -2191,7 +2548,7 @@ fn main() {
             car = Some(a);
             continue;
         }
-        let d = demo.get_or_insert(Demo { secs: 12.0, shot: "shot.png".into(), tod: 0, rain: false, camera: 0, speed: 24.0, weave: 0.0, look: Vec2::ZERO, menu: false, wander: 0.0, quality: None, hud: None, free: false, screen: None, at: None, stage: None, car: None, paint: None, mouse: None, damage: None, tune: None, map: None, waypoint: None });
+        let d = demo.get_or_insert(Demo { secs: 12.0, shot: "shot.png".into(), tod: 0, rain: false, camera: 0, speed: 24.0, weave: 0.0, look: Vec2::ZERO, menu: false, wander: 0.0, quality: None, hud: None, free: false, screen: None, at: None, stage: None, car: None, paint: None, mouse: None, damage: None, tune: None, map: None, waypoint: None, net: None, server: None });
         let mut num = || it.next().and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.0);
         match a.as_str() {
             "--secs" => d.secs = num(),
@@ -2213,6 +2570,10 @@ fn main() {
             "--settings" => d.screen = Some(Screen::Settings),
             "--stages" => d.screen = Some(Screen::Stages),
             "--garage" => d.screen = Some(Screen::Garage),
+            "--online" => d.screen = Some(Screen::Online),
+            "--create" => d.net = Some(None),
+            "--join" => d.net = Some(it.next()),
+            "--server" => d.server = it.next(),
             "--tune" => {
                 d.screen = Some(Screen::Garage);
                 d.tune = Some(num() as usize);

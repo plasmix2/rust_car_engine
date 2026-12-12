@@ -383,6 +383,8 @@ pub struct MenuRow {
 
 pub struct MenuHud {
     pub title: String,
+    /// line under the title; the car's name when empty
+    pub sub: String,
     pub rows: Vec<MenuRow>,
     pub sel: usize,
 }
@@ -392,7 +394,7 @@ pub struct Tile {
     pub title: String,
     pub sub: String,
     pub color: [f32; 4],
-    /// 0 stopwatch, 1 mountains, 2 cog, 3 keys, 4 exit, 5 car, 6 flag
+    /// 0 stopwatch, 1 mountains, 2 cog, 3 keys, 4 exit, 5 car, 6 flag, 7 players
     pub icon: u8,
 }
 
@@ -519,6 +521,8 @@ pub struct Hud {
     pub hits: Vec<([f32; 4], Hit)>,
     /// what the mouse is over
     pub hover: Option<Hit>,
+    /// other players' names over their cars: (screen position, name, opacity)
+    pub tags: Vec<([f32; 2], String, f32)>,
     anim: HashMap<Hit, f32>,
     tab_slide: [f32; 2],
     time: f32,
@@ -567,6 +571,7 @@ impl Hud {
             steer: 0.0,
             hits: Vec::new(),
             hover: None,
+            tags: Vec::new(),
             anim: HashMap::new(),
             tab_slide: [0.0; 2],
             time: 0.0,
@@ -618,7 +623,7 @@ impl Hud {
         let u = (h / 1080.0).max(0.5);
         let m = 30.0 * u;
         let (disp_rpm, gear_flash, time, steer, throttle, brake, g_head, g_trail, g_s, debug, controls_visible) = (self.disp_rpm, self.gear_flash, self.time, self.steer, self.throttle, self.brake, self.g_head, self.g_trail, self.g_s, self.debug, self.controls_visible);
-        let Hud { b, car, scratch, controls, stage, mode, free_roam, track, car_xz, fwd, quality, hits, hover, anim, tab_slide, map, route, waypoint, .. } = &mut *self;
+        let Hud { b, car, scratch, controls, stage, mode, free_roam, track, car_xz, fwd, quality, hits, hover, anim, tab_slide, tags, map, route, waypoint, .. } = &mut *self;
         b.clear();
         hits.clear();
 
@@ -946,6 +951,16 @@ impl Hud {
             }
         }
 
+        // =============== Other players' names ===============
+        if !menu_open {
+            for (p, name, a) in tags.iter() {
+                let px = 20.0 * u;
+                let tw = b.text_width_b(name, px, false, 0.08) + 22.0 * u;
+                b.rrect(p[0] - tw * 0.5, p[1] - 15.0 * u, tw, 30.0 * u, 6.0 * u, [0.02, 0.02, 0.04, 0.55 * a]);
+                b.text(p[0], p[1], px, name, [1.0, 1.0, 1.0, *a], Align::Center, false, 0.08);
+            }
+        }
+
         // =============== Centre banner (countdown, splits, finish) ===============
         stage.banner_t = (stage.banner_t - dt).max(0.0);
         if stage.banner_t > 0.0 && !menu_open {
@@ -973,7 +988,7 @@ impl Hud {
                 None => {}
             }
             if let Some(menu) = &stage.menu {
-                menus::menu_list(&mut ui, menu, &car.name, stage.tab);
+                menus::menu_list(&mut ui, menu, if menu.sub.is_empty() { &car.name } else { &menu.sub }, stage.tab);
             }
             if let Some(n) = &stage.update {
                 menus::update_card(&mut ui, n);

@@ -27,6 +27,8 @@ A rally driving game for Windows written in Rust with wgpu. The physics, graphic
   water drops that run down the doors. Rubber mud flaps swing with every bump, brake and slide
 - The full cabin (dials, switches, seats, cage) is only drawn from the cockpit view
 - Updates itself: the game checks for a new build, shows *Update needed*, and U downloads and installs it
+- **Multiplayer rooms**: create a room and share its 5-letter code, or join a friend's, then drive
+  the stage together and see each other's cars and lap times live (server setup: [docs/multiplayer.md](docs/multiplayer.md))
 
 - Car physics at 1000 steps per second: tyre slip, suspension, turbo, differentials, gearbox, driving assists
 - Tyres dig real ruts, which stay there and affect the car. Gravel only marks lightly, mud ruts

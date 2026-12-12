@@ -13,6 +13,9 @@ jobs:
     runs-on: windows-latest
     env:
       APEX_BUILD: ${{ github.run_number }}
+      # multiplayer server baked into the game: set it under Settings > Secrets and variables >
+      # Actions > Variables (see docs/multiplayer.md). Empty means no multiplayer.
+      APEX_SERVER: ${{ vars.APEX_SERVER }}
     steps:
       - uses: actions/checkout@v4
       - uses: Swatinem/rust-cache@v2
@@ -35,6 +38,9 @@ jobs:
     container: rust:1-bullseye
     env:
       APEX_BUILD: ${{ github.run_number }}
+      # multiplayer server baked into the game: set it under Settings > Secrets and variables >
+      # Actions > Variables (see docs/multiplayer.md). Empty means no multiplayer.
+      APEX_SERVER: ${{ vars.APEX_SERVER }}
       # very old PCs: start on the lightest graphics preset (can be changed in Settings)
       APEX_DEFAULT_PRESET: Potato
     steps:
