@@ -50,6 +50,7 @@ pub struct Mix {
     pub roar: f32,   // rolling noise bed
     pub slide: f32,  // ploughing and spray
     pub wet: f32,
+    pub gravel: f32, // recorded tyres-on-gravel loop (assets/audio/sfx/gravel_1.wav)
     // car body
     pub body: f32, // thumps, pings, crashes, gear clunks
     pub rattle: f32,
@@ -88,6 +89,7 @@ pub const MIX: Mix = Mix {
     roar: -21.0,
     slide: -21.5,
     wet: -18.0,
+    gravel: -12.0,
     body: -10.0,
     rattle: -24.0,
     brakes: -26.0,
@@ -205,6 +207,7 @@ struct G {
     roar: f32,
     slide: f32,
     wet: f32,
+    gravel: f32,
     body: f32,
     rattle: f32,
     brakes: f32,
@@ -281,6 +284,7 @@ impl Mixer {
                 roar: db(m.roar),
                 slide: db(m.slide),
                 wet: db(m.wet),
+                gravel: db(m.gravel),
                 body: db(m.body),
                 rattle: db(m.rattle),
                 brakes: db(m.brakes),
@@ -343,19 +347,20 @@ impl Mixer {
             Event::Thump(w, a) => self.world.thump(a.min(2.0), if w & 1 == 0 { -1.0 } else { 1.0 }),
             Event::Bottom(w, a) => {
                 let pan = if w & 1 == 0 { -0.6 } else { 0.6 };
-                if !self.rec.play(samples::Kind::Bottom, 0.5 * a.min(2.0), pan, 0.0, self.sr) {
+                if !self.rec.play(samples::Kind::Bottom, 1.2 * a.min(2.0), pan, 0.0, self.sr) {
                     self.world.bottom(a.min(2.0), 1.6 * pan);
                 }
             }
             Event::Land(a) => {
-                if !self.rec.play(samples::Kind::Land, 0.6 * a.min(2.0), 0.0, 0.0, self.sr) {
+                if !self.rec.play(samples::Kind::Land, 1.8 * a.min(2.0), 0.0, 0.0, self.sr) {
                     self.world.land(a.min(2.0));
                 }
             }
             Event::Crash(a) => {
                 use samples::Kind;
                 let k = if a > 6.0 && self.rec.has(Kind::HitHeavy) { Kind::HitHeavy } else { Kind::HitLight };
-                let g = (a / 8.0).clamp(0.15, 1.4);
+                // the synth crash is compressed (soft knocks still carry), so follow it
+                let g = (1.6 * (a / 5.0).max(0.0).powf(0.6)).clamp(0.3, 2.4);
                 if self.rec.play(k, g, 0.0, 0.0, self.sr) {
                     if a > 7.0 {
                         self.rec.play(Kind::Glass, g, 0.2, 0.01, self.sr);
@@ -397,7 +402,11 @@ impl Mixer {
         self.rev.forest += a(0.3) * (p.forest - self.rev.forest);
         self.rev.tunnel += a(0.25) * (p.tunnel - self.rev.tunnel);
         self.tires.bridge = p.bridge;
-        self.rec.set_loop(samples::Kind::Scrape, p.scrape, 0.85 + 0.3 * (p.speed / 10.0).min(1.0));
+        self.rec.set_loop(samples::Kind::Scrape, 1.5 * p.scrape, 0.85 + 0.3 * (p.speed / 10.0).min(1.0));
+        // recorded tyres-on-gravel bed under the synthesised stones, for wheels down on gravel
+        let gravel = (0..4).map(|i| p.con4[i] * (p.surf4[i].round() <= 1.0) as u8 as f32).sum::<f32>() / 4.0;
+        let fast = (p.speed / 25.0).min(1.0);
+        self.rec.set_loop(samples::Kind::Gravel, gravel * smoothstep(0.3, 4.0, p.speed) * (0.3 + 0.7 * fast), 0.75 + 0.45 * fast);
 
         self.eng.control(
             &engine::EngIn { rpm: p.rpm, throttle: p.throttle, load: p.load, cut: p.cut, boost: p.boost, speed: p.speed, gear: p.gear },
@@ -451,7 +460,7 @@ impl Mixer {
         let e = self.eng.tick();
         let t = self.tires.tick();
         let w = self.world.tick();
-        let rc = self.rec.tick();
+        let (rc, rt) = self.rec.tick();
         let wi = self.inside;
         let [de, dr] = self.duck;
 
@@ -479,7 +488,7 @@ impl Mixer {
 
         let mut o = [0.0; 2];
         for c in 0..2 {
-            let tire = t.crunch[c] * g.stones + t.roar[c] * g.roar + t.slide[c] * g.slide + t.wet[c] * g.wet;
+            let tire = t.crunch[c] * g.stones + t.roar[c] * g.roar + t.slide[c] * g.slide + t.wet[c] * g.wet + rt[c] * g.gravel;
             let amb = w.wind[c] * g.wind
                 + w.rain_out[c] * g.rain_out
                 + w.thunder[c] * g.thunder

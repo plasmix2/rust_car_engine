@@ -43,8 +43,10 @@ struct Opt {
     solo: u32,
     sr: f32,
     raw: bool,
+    /// load the recorded effects in assets/audio/sfx
+    rec: bool,
 }
-const ALL: Opt = Opt { solo: !0, sr: SR, raw: false };
+const ALL: Opt = Opt { solo: !0, sr: SR, raw: false, rec: false };
 fn solo(bits: u32) -> Opt {
     Opt { solo: bits, raw: true, ..ALL }
 }
@@ -54,6 +56,9 @@ fn run(car: &CarDef, secs: f32, o: Opt, mut f: impl FnMut(f32) -> (VehicleState,
     let mut m = Mixer::new(car, o.sr, clips(o.sr));
     m.solo = o.solo;
     m.raw = o.raw;
+    if o.rec {
+        m.set_recordings(super::samples::Bank::load(concat!(env!("CARGO_MANIFEST_DIR"), "/assets/audio"), o.sr));
+    }
     let mut d = Director::new(car);
     let block = (o.sr / 60.0) as usize;
     let n = (secs * 60.0) as usize;
@@ -744,4 +749,57 @@ fn recordings_replace_synth() {
     println!("recorded crash: {:.1} dBFS, {hz:.0} Hz", rms_db(&out));
     assert!(rms_db(&out) > -40.0 && (300.0..700.0).contains(&hz), "{hz}");
     std::fs::remove_dir_all(&dir).ok();
+}
+
+/// The recordings shipped in assets/audio/sfx all load, and play at about the level of the
+/// synthesised sounds they replace (so a crash is not suddenly far louder or quieter).
+#[test]
+fn shipped_recordings_sit_with_the_synth() {
+    let bank = super::samples::Bank::load(concat!(env!("CARGO_MANIFEST_DIR"), "/assets/audio"), SR);
+    for (k, name) in super::samples::KINDS {
+        assert!(bank.has(k), "no {name} recordings");
+    }
+    let car = car("rally");
+    let ev: Vec<(&str, Event, f32)> = vec![
+        ("bump stop", Event::Bottom(1, 0.8), 1.0),
+        ("landing soft", Event::Land(0.4), 1.5),
+        ("landing hard", Event::Land(1.5), 1.5),
+        ("light crash", Event::Crash(1.5), 1.5),
+        ("crash", Event::Crash(5.0), 2.0),
+        ("heavy crash", Event::Crash(12.0), 3.0),
+    ];
+    let mut lv = std::collections::HashMap::new();
+    for (name, e, secs) in ev {
+        let mut r = [0.0; 2];
+        for rec in [false, true] {
+            let o = Opt { rec, ..solo(layer::BODY) };
+            let x = run(&car, secs + 0.5, o, |t| (VehicleState::default(), Env::default(), if (t - 0.3).abs() < 0.005 { vec![e] } else { vec![] }));
+            let x = &x[(0.29 * SR) as usize * 2..];
+            let (p, rms) = stats(x);
+            r[rec as usize] = dbfs(rms);
+            println!("{name:13} {}: peak {:6.1} dBFS, rms {:6.1}", if rec { "recorded" } else { "synth   " }, dbfs(p), dbfs(rms));
+            if rec {
+                write_wav(&format!("rec_{}", name.replace(' ', "_")), x);
+            }
+        }
+        assert!((r[1] - r[0]).abs() < 6.0, "{name}: recorded {:.1} vs synth {:.1} dBFS rms", r[1], r[0]);
+        lv.insert(name, r[1]);
+    }
+    assert!(lv["heavy crash"] > lv["light crash"] + 6.0);
+    assert!(lv["landing hard"] > lv["landing soft"] + 6.0);
+    // roof / body dragging along the ground
+    let scrape = |rec: bool| {
+        let mut s = rolling(8.0);
+        s.scrape = 12000.0;
+        rms_db(&steady(&car, 3.0, Opt { rec, ..solo(layer::BODY) }, s, Env::default()))
+    };
+    let (synth, rec) = (scrape(false), scrape(true));
+    println!("scrape: synth {synth:.1} dBFS, recorded {rec:.1}");
+    assert!((rec - synth).abs() < 6.0);
+    // tyres on gravel: the recorded bed adds to the synthesised stones without burying them
+    let gravel = |rec: bool| rms_db(&steady(&car, 3.0, Opt { rec, ..solo(layer::TIRES) }, rolling(20.0), Env::default()));
+    let (synth, both) = (gravel(false), gravel(true));
+    println!("gravel at 20 m/s: synth {synth:.1} dBFS, with recording {both:.1}");
+    assert!(both > synth + 1.0 && both < synth + 8.0);
+    write_wav("rec_gravel", &steady(&car, 4.0, Opt { rec: true, ..ALL }, rolling(20.0), Env::default()));
 }

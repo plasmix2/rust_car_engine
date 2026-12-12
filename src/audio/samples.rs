@@ -18,14 +18,17 @@ pub enum Kind {
     Bottom,
     /// loop: metal dragging on the ground
     Scrape,
+    /// loop: tyres rolling over gravel
+    Gravel,
 }
-pub const KINDS: [(Kind, &str); 6] = [
+pub const KINDS: [(Kind, &str); 7] = [
     (Kind::HitLight, "hit_light"),
     (Kind::HitHeavy, "hit_heavy"),
     (Kind::Glass, "glass"),
     (Kind::Land, "land"),
     (Kind::Bottom, "bottom"),
     (Kind::Scrape, "scrape"),
+    (Kind::Gravel, "gravel"),
 ];
 
 #[derive(Default, Clone)]
@@ -82,16 +85,16 @@ struct Loop {
 pub struct Player {
     bank: Bank,
     shots: [Shot; 16],
-    loops: [Loop; 1],
+    loops: [Loop; 2],
     rng: Rng,
     a_loop: f32,
 }
 
-const LOOP_KINDS: [Kind; 1] = [Kind::Scrape];
+const LOOP_KINDS: [Kind; 2] = [Kind::Scrape, Kind::Gravel];
 
 impl Player {
     pub fn new(bank: Bank, sr: f32) -> Self {
-        Player { bank, shots: [Shot::default(); 16], loops: [Loop { rate: 1.0, ..Default::default() }; 1], rng: Rng::new(0x5a3c), a_loop: alpha(0.05, 1.0 / sr) }
+        Player { bank, shots: [Shot::default(); 16], loops: [Loop { rate: 1.0, ..Default::default() }; 2], rng: Rng::new(0x5a3c), a_loop: alpha(0.05, 1.0 / sr) }
     }
     pub fn has(&self, k: Kind) -> bool {
         self.bank.has(k)
@@ -123,9 +126,11 @@ impl Player {
         self.loops.iter_mut().for_each(|l| l.gain = 0.0);
     }
 
+    /// One frame: (body sounds, tyre sounds).
     #[inline]
-    pub fn tick(&mut self) -> [f32; 2] {
+    pub fn tick(&mut self) -> ([f32; 2], [f32; 2]) {
         let mut o = [0.0; 2];
+        let mut t = [0.0; 2];
         for s in self.shots.iter_mut() {
             if !s.on {
                 continue;
@@ -169,13 +174,14 @@ impl Player {
                 y = y * (1.0 - w) + x[j] * w;
             }
             let y = y * l.gain;
-            o[0] += y;
-            o[1] += y;
+            let out = if k == Kind::Gravel { &mut t } else { &mut o };
+            out[0] += y;
+            out[1] += y;
             l.pos += l.rate;
             if l.pos >= n - 1.0 {
                 l.pos -= n - fade;
             }
         }
-        o
+        (o, t)
     }
 }

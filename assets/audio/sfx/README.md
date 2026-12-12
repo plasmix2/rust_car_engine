@@ -12,6 +12,10 @@ synthesised version:
 | `land` | landing a jump |
 | `bottom` | suspension hitting the bump stop |
 | `scrape` | loop: the body dragging on the ground |
+| `gravel` | loop: tyres rolling on gravel, under the synthesised stones (only `gravel_1` is used) |
+
+Loops use only take 1. `cargo test shipped_recordings` checks every kind loads and plays at about
+the level of the synth it replaces, and writes what it heard to `target/audio/rec_*.wav`.
 
 Only use recordings you may redistribute (CC0 / public domain preferred) and list each one in
 `../CREDITS.md` with its source and licence.
