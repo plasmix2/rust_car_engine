@@ -15,6 +15,13 @@ fn vs_post(@builtin(vertex_index) i: u32) -> PV {
 @fragment
 fn fs_post(in: PV) -> @location(0) vec4<f32> {
     var c = textureSampleLevel(hdr, post_s, in.uv, 0.0).rgb;
+    // supersampled (Ultra): four bilinear taps spread over the output pixel make a tent filter
+    // across the extra source pixels, so nothing is skipped and edges come out smooth
+    if (g.qual2.z > 1.01) {
+        let o = 0.375 / g.screen.xy;
+        c = (textureSampleLevel(hdr, post_s, in.uv + vec2<f32>(-o.x, -o.y), 0.0).rgb + textureSampleLevel(hdr, post_s, in.uv + vec2<f32>(o.x, -o.y), 0.0).rgb
+           + textureSampleLevel(hdr, post_s, in.uv + vec2<f32>(-o.x, o.y), 0.0).rgb + textureSampleLevel(hdr, post_s, in.uv + vec2<f32>(o.x, o.y), 0.0).rgb) * 0.25;
+    }
     // rendering below window resolution: a little sharpening wins back crispness
     if (g.screen.w > 0.01) {
         let t = 1.0 / vec2<f32>(textureDimensions(hdr));
@@ -32,7 +39,7 @@ fn fs_post(in: PV) -> @location(0) vec4<f32> {
         }
         c /= 7.0;
     }
-    c += textureSampleLevel(bloom, post_s, in.uv, 0.0).rgb * 0.045;
+    c += textureSampleLevel(bloom, post_s, in.uv, 0.0).rgb * select(0.045, 0.055, g.qual2.w > 0.5);
 
     // light shafts: march towards the sun through the bright-pass image
     let sc = g.view_proj * vec4<f32>(g.sun_dir.xyz, 0.0);
@@ -41,16 +48,19 @@ fn fs_post(in: PV) -> @location(0) vec4<f32> {
         let off = length((sun_uv - 0.5) * 1.1);
         let vis = 1.0 - smoothstep(0.55, 1.1, off);
         if (vis > 0.0) {
-            let dv = (sun_uv - in.uv) / 28.0;
+            // Ultra marches twice as many, shorter steps: smoother shafts with no stepping
+            let steps = select(26, 52, g.qual2.w > 0.5);
+            let dv = (sun_uv - in.uv) / (f32(steps) + 2.0);
             var uv = in.uv + dv * hash21(in.pos.xy);
             var acc = vec3<f32>(0.0);
             var w = 1.0;
-            for (var k = 0; k < 26; k++) {
+            let decay = select(0.95, 0.975, g.qual2.w > 0.5);
+            for (var k = 0; k < steps; k++) {
                 acc += min(textureSampleLevel(hdr, post_s, uv, 0.0).rgb, vec3<f32>(6.0)) * smoothstep(1.6, 4.0, textureSampleLevel(hdr, post_s, uv, 0.0).r) * w;
-                w *= 0.95;
+                w *= decay;
                 uv += dv;
             }
-            c += acc / 26.0 * 0.10 * vis * vec3<f32>(1.0, 0.9, 0.75);
+            c += acc / f32(steps) * 0.10 * vis * vec3<f32>(1.0, 0.9, 0.75);
         }
     }
     let q = in.uv - 0.5;
