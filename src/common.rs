@@ -65,6 +65,7 @@ pub struct VehicleState {
     pub shift_count: u32,  // goes up by one on every gear change
     pub impact: f32,       // m/s of speed lost in body collisions since the previous frame (0 = none)
     pub impact_at: Vec3,   // where on the car the hardest of those hits landed (body space)
+    pub abs: f32,          // 0..1 how hard ABS is working (releasing the brakes)
     pub wheels: [WheelState; 4],
 }
 
@@ -76,6 +77,8 @@ pub struct Env {
     pub night: f32,   // 0 = day, 1 = night
     pub inside: f32,  // 1 = in-car camera (muffled, cabin sounds), 0 = outside
     pub forest: f32,  // 0..1 how dense the trees are around the car
+    pub tunnel: f32,  // 1 = in a tunnel (echo, no rain)
+    pub bridge: f32,  // 1 = on a bridge deck (plank rumble)
 }
 
 /// One-shot sounds.
