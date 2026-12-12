@@ -513,6 +513,34 @@ fn fs_mesh(in: MOut) -> @location(0) vec4<f32> {
             let deep = mix(vec3<f32>(0.018, 0.036, 0.034), vec3<f32>(0.05, 0.045, 0.03), g.wx.x);
             col = deep * (sun * max(dot(Nw, L), 0.0) * 0.4 + ambient(Nw)) + env(reflect(-V, Nw)) * fres * 0.85 + min(sun * ggx(Nw, V, L, 0.07, 0.02) * 0.9, vec3<f32>(6.0));
         }
+        case 15: {
+            // open sea: long swells rolling in under a fine chop, deep blue offshore and green over
+            // the sand, with surf breaking along the beach; col.r = depth of the water here
+            let q = in.wpos.xz;
+            let t = g.eye.w;
+            let depth = in.col.r;
+            let calm = smoothstep(80.0, 1200.0, length(q - g.eye.xz));
+            let sw = vec2<f32>(vnoise(q * 0.045 + vec2<f32>(t * 0.035, t * 0.02)) - vnoise(q * 0.045 + vec2<f32>(5.2, 1.3) - vec2<f32>(t * 0.03, -t * 0.04)), vnoise(q * 0.13 + vec2<f32>(-t * 0.09, t * 0.06)) - vnoise(q * 0.13 + vec2<f32>(2.7, 8.1) + vec2<f32>(t * 0.07, t * 0.05)));
+            let ch = vec2<f32>(vnoise(q * 0.9 + vec2<f32>(t * 0.5, t * 0.3)) - 0.5, vnoise(q * 0.8 + vec2<f32>(7.0 - t * 0.4, t * 0.35)) - 0.5);
+            let Nw = normalize(vec3<f32>(sw.x * 0.30 + ch.x * 0.16 * (1.0 - calm), 1.0, sw.y * 0.30 + ch.y * 0.16 * (1.0 - calm)));
+            let fres = 0.02 + 0.98 * pow(1.0 - max(dot(Nw, V), 0.0), 5.0);
+            let night = g.wx.z;
+            let deepc = vec3<f32>(0.008, 0.060, 0.120);
+            let shallow = vec3<f32>(0.040, 0.19, 0.18);
+            let sandy = vec3<f32>(0.20, 0.22, 0.15);
+            var body = mix(sandy, shallow, smoothstep(0.0, 1.5, depth));
+            body = mix(body, deepc, smoothstep(1.0, 9.0, depth));
+            body = mix(body, body * vec3<f32>(0.75, 0.8, 0.9), g.wx.x);
+            col = body * (sun * max(dot(Nw, L), 0.0) * 0.55 + ambient(Nw) * 1.2) + env(reflect(-V, Nw)) * fres * 0.6 + min(sun * ggx(Nw, V, L, 0.08, 0.02) * 1.4, vec3<f32>(8.0));
+            // surf: a churned band at the water's edge and lines of breakers rolling in over the shallows
+            let edge = (1.0 - smoothstep(0.0, 0.7 + 0.4 * vnoise(q * 0.2 + t * 0.1), depth)) * step(-0.05, depth);
+            let roll = fract(depth * 0.35 - t * 0.10 + vnoise(q * 0.035) * 1.6);
+            let breakers = smoothstep(0.80, 0.93, roll) * (1.0 - smoothstep(0.93, 1.0, roll)) * (1.0 - smoothstep(0.6, 4.0, depth)) * smoothstep(0.2, 0.55, vnoise(q * 0.12 + vec2<f32>(t * 0.05, 0.0)));
+            let lace = smoothstep(0.35, 0.75, vnoise(q * 1.6 + vec2<f32>(t * 0.4, -t * 0.25)) * 0.6 + vnoise(q * 4.0) * 0.4);
+            let foam = clamp(edge * (0.55 + 0.45 * lace) + breakers * (0.45 + 0.55 * lace), 0.0, 1.0) * (1.0 - calm);
+            let froth = vec3<f32>(0.80, 0.83, 0.84) * (sun * max(L.y, 0.0) * 0.5 + ambient(vec3<f32>(0.0, 1.0, 0.0)) * 1.4) * (1.0 - 0.6 * night);
+            col = mix(col, froth, foam * 0.85);
+        }
         case 12: {
             // tunnel lamp: glows, a touch brighter at night
             col = in.col.rgb * (5.0 + 4.0 * f32(g.lamp_p.w > 0.0));

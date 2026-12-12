@@ -47,6 +47,8 @@ pub struct StageCard {
     /// share of the lap with mud holes
     pub mud: f32,
     pub snow: bool,
+    /// runs along the sea
+    pub sea: bool,
     /// best lap, if any
     pub best: Option<String>,
     /// road from above, fitted into 0..1, with how much tarmac and mud each point has
@@ -539,18 +541,23 @@ pub(super) fn stages(ui: &mut Ui, cards: &[StageCard], sel: usize, current: usiz
     let n = cards.len().max(1);
     let x0 = 90.0 * u;
     let gap = 20.0 * u;
-    let cw = (w - 2.0 * x0 - gap * (n - 1) as f32) / n as f32;
-    let ch = (h * 0.42).min(cw * 1.45);
+    // more than six stages go in two rows
+    let rows = if n > 6 { 2 } else { 1 };
+    let cols = n.div_ceil(rows);
+    let cw = (w - 2.0 * x0 - gap * (cols - 1) as f32) / cols as f32;
     let top = 200.0 * u;
+    let ch = if rows == 1 { (h * 0.42).min(cw * 1.45) } else { ((h - top - 330.0 * u - gap) * 0.5).min(cw * 1.1) };
+    let grid_h = ch * rows as f32 + gap * (rows - 1) as f32;
     let mut order: Vec<usize> = (0..cards.len()).collect();
     order.sort_by_key(|&i| (i == sel) as u8);
     for i in order {
         let c = &cards[i];
         let id = Hit::Card(i as u8);
-        let rx = x0 + i as f32 * (cw + gap);
-        ui.hit(rx, top, cw, ch, id);
+        let rx = x0 + (i % cols) as f32 * (cw + gap);
+        let ry = top + (i / cols) as f32 * (ch + gap);
+        ui.hit(rx, ry, cw, ch, id);
         let on = ui.ease(id, i == sel, 12.0);
-        let (x, y, cwn, chn) = ui.card_frame(rx, top, cw, ch, on);
+        let (x, y, cwn, chn) = ui.card_frame(rx, ry, cw, ch, on);
         let b = &mut *ui.b;
         // sky
         let (s0, s1) = sky_cols(c.tod);
@@ -596,6 +603,18 @@ pub(super) fn stages(ui: &mut Ui, cards: &[StageCard], sel: usize, current: usiz
                 if sy > y && sy < y + chn && sx > x && sx < x + cwn {
                     b.disc(sx, sy, 2.0 * u, [1.0, 1.0, 1.0, 0.75]);
                 }
+            }
+        }
+        // the sea out to the horizon, glittering
+        if c.sea {
+            let hz = y + chn * 0.60;
+            b.quad([[x, hz], [x + cwn, hz], [x + cwn, y + chn], [x, y + chn]], [[0.10, 0.34, 0.52, 0.9], [0.10, 0.34, 0.52, 0.9], [0.02, 0.10, 0.20, 0.9], [0.02, 0.10, 0.20, 0.9]]);
+            for k in 0..14 {
+                let fx = (k as f32 * 0.6180339 + 0.2).fract();
+                let fy = (k as f32 * 0.3819 + 0.1).fract();
+                let gl = 0.5 + 0.5 * (t * 1.7 + k as f32 * 2.3).sin();
+                let (gx, gy) = (x + cwn * (0.08 + 0.84 * fx), hz + chn * 0.38 * fy * fy + 3.0 * u);
+                b.stroke([gx - 7.0 * u, gy], [gx + 7.0 * u, gy], 1.5 * u, 1.5 * u, [0.85, 0.93, 1.0, 0.45 * gl]);
             }
         }
         // ground
@@ -652,7 +671,7 @@ pub(super) fn stages(ui: &mut Ui, cards: &[StageCard], sel: usize, current: usiz
     // details of the highlighted stage
     if let Some(c) = cards.get(sel) {
         let b = &mut *ui.b;
-        let dy = top + ch + 44.0 * u;
+        let dy = top + grid_h + 44.0 * u;
         para(b, x0, dy, 6.0 * u, 120.0 * u, 0.0, ACC, ORANGE);
         it(b, x0 + 26.0 * u, dy + 24.0 * u, 40.0 * u, &c.name, TEXT, Align::Left, false, u);
         let mut ly = dy + 66.0 * u;

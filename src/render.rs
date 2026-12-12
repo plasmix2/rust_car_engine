@@ -69,6 +69,8 @@ struct Globals {
     qual: [f32; 4],
     /// plant view-distance multiplier, soft shadows, supersampling factor, bloom boost
     qual2: [f32; 4],
+    /// sea level, 1 on coastal stages
+    sea: [f32; 4],
     /// each window: crack origin (body space) and how cracked it is (>= 1 on a side or rear window = gone)
     glass: [[f32; 4]; car::GLASS_SLOTS],
 }
@@ -330,6 +332,8 @@ pub struct Renderer {
     pub car_mud: f32,
     /// 1 when the stage is under snow
     snow: f32,
+    /// 1 on a stage by the sea
+    sea: f32,
     rng: u32,
     car_inst: wgpu::Buffer,
     /// other players: MAX_OTHERS bodies, then 4 wheels each
@@ -879,6 +883,7 @@ impl Renderer {
             dust_acc: 0.0,
             car_mud: 0.0,
             snow: world.snow as u8 as f32,
+            sea: world.coast.is_some() as u8 as f32,
             stones: Vec::new(),
             stone,
             stone_inst,
@@ -1557,6 +1562,7 @@ impl Renderer {
             mot: [fx.cam_vel.x, fx.cam_vel.y, fx.cam_vel.z, ((fx.cam_vel.length() - 18.0) / 30.0).clamp(0.0, 1.0)],
             qual: [1.0 / self.quality.shadow_px as f32, if !self.quality.shadows { -1.0 } else { self.quality.wide_pcf as u8 as f32 }, self.quality.shafts as u8 as f32, self.quality.speed_blur as u8 as f32],
             qual2: [self.quality.view, self.quality.soft_shadows as u8 as f32, self.scale, self.quality.bloom_boost as u8 as f32],
+            sea: [crate::world::SEA_LEVEL, self.sea, 0.0, 0.0],
             glass: self.glass_state.map(|g| [g.origin.x, g.origin.y, g.origin.z, g.crack]),
         };
         self.queue.write_buffer(&self.globals_buf, 0, bytemuck::bytes_of(&globals));

@@ -42,6 +42,8 @@ pub struct MapData {
     pub lo: [f32; 2],
     pub hi: [f32; 2],
     pub snow: bool,
+    /// the stage is by the sea, which runs on past the edge of the map
+    pub sea: bool,
 }
 
 fn mix3(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
@@ -63,7 +65,9 @@ impl MapData {
                 hts[j * gn + i] = w.height(pos(i), pos(j));
             }
         }
-        let (hmin, hmax) = hts.iter().fold((f32::MAX, f32::MIN), |(a, b), &h| (a.min(h), b.max(h)));
+        // greens by height count from the shore up, on a stage by the sea
+        let sea = w.sea_level();
+        let (hmin, hmax) = hts.iter().filter(|&&h| h >= sea).fold((f32::MAX, f32::MIN), |(a, b), &h| (a.min(h), b.max(h)));
         let hspan = (hmax - hmin).max(1.0);
 
         // tree cover: count per cell, then blur
@@ -140,7 +144,16 @@ impl MapData {
                 c = mix3(c, if w.snow { [0.70, 0.72, 0.76] } else { [0.52, 0.48, 0.40] }, steep);
                 c = mix3(c, bog, sample_mud(pos(i), pos(j)) * 0.9);
                 c = mix3(c, forest, blurred[k] * 0.85);
-                let s = shade.clamp(0.45, 1.35);
+                let mut s = shade.clamp(0.45, 1.35);
+                if w.coast.is_some() {
+                    // sandy beaches, then the sea: pale in the shallows, deep blue offshore
+                    let ht = hts[k] - sea;
+                    c = mix3(c, [0.86, 0.78, 0.58], (1.0 - (ht - 1.8) / 1.2).clamp(0.0, 1.0) * (1.0 - steep));
+                    if ht < 0.0 {
+                        c = mix3([0.30, 0.62, 0.70], [0.10, 0.27, 0.48], -ht / 8.0);
+                        s = 1.0;
+                    }
+                }
                 colors[k] = [c[0] * s, c[1] * s, c[2] * s, 1.0];
             }
         }
@@ -191,6 +204,7 @@ impl MapData {
             lo,
             hi,
             snow: w.snow,
+            sea: w.coast.is_some(),
         }
     }
 

@@ -127,7 +127,12 @@ fn shade_ground(in: TOut) -> vec4<f32> {
     grass *= (0.70 + 0.35 * ns + 0.30 * nf * clamp(1.0 - dist / 120.0, 0.0, 1.0));
     let litter = vec3<f32>(0.070, 0.048, 0.027) * (0.6 + 0.9 * ns);
     grass = mix(grass, litter, clamp(canopy * 1.1 + (nm - 0.6), 0.0, 0.85));
-    let rockc = vec3<f32>(0.19, 0.18, 0.165) * (0.6 + 0.8 * fbm(vec2<f32>(p.x + p.y, in.wpos.y * 2.0) * 0.8));
+    var rockc = vec3<f32>(0.19, 0.18, 0.165) * (0.6 + 0.8 * fbm(vec2<f32>(p.x + p.y, in.wpos.y * 2.0) * 0.8));
+    // sea cliffs: layered rock in bands, stained darker towards the waterline
+    if (g.sea.y > 0.5) {
+        let hy = in.wpos.y - g.sea.x;
+        rockc *= (0.72 + 0.42 * vnoise(vec2<f32>(hy * 1.1 + nm * 2.0, (p.x - p.y) * 0.03))) * mix(0.55, 1.0, smoothstep(0.0, 6.0, hy));
+    }
     grass = mix(grass, rockc, smoothstep(0.80, 0.68, N0.y + (nm - 0.47) * 0.15));
     var alb = mix(grass, dirt, verge);
     alb = mix(alb, gravel, road);
@@ -147,6 +152,21 @@ fn shade_ground(in: TOut) -> vec4<f32> {
     let mudc = vec3<f32>(0.120, 0.074, 0.038) * (0.72 + 0.55 * nm) * (0.88 + 0.24 * nf);
     alb = mix(alb, mudc, mudk);
     let mud_pool = mudk * smoothstep(0.52, 0.60, nb * 0.5 + nm * 0.5 + (nf - 0.5) * 0.04);
+
+    // beaches: pale sand above the tide line, darker where the waves wash over it; cliffs stay rock
+    var sand_wet = 0.0;
+    if (g.sea.y > 0.5) {
+        let hy = in.wpos.y - g.sea.x + (nm - 0.47) * 0.9 + (ns - 0.5) * 0.3;
+        let sandk = (1.0 - smoothstep(2.0, 3.3, hy)) * (1.0 - road * 0.85) * (1.0 - asp) * smoothstep(0.66, 0.80, N0.y);
+        var sandc = mix(vec3<f32>(0.40, 0.35, 0.25), vec3<f32>(0.47, 0.42, 0.31), ns) * (0.88 + 0.18 * nf) * (0.92 + 0.16 * nb);
+        // ripples left by the tide, and shells and weed along the high-water line
+        sandc *= 0.94 + 0.08 * sin(dot(p, vec2<f32>(0.9, 1.7)) + nm * 6.0);
+        sand_wet = 1.0 - smoothstep(0.3, 0.9, hy);
+        sandc = mix(sandc, sandc * vec3<f32>(0.55, 0.53, 0.50), sand_wet);
+        sandc = mix(sandc, vec3<f32>(0.12, 0.11, 0.07), smoothstep(0.86, 0.95, vnoise(p * 0.8)) * (1.0 - smoothstep(0.08, 0.3, abs(hy - 1.1))));
+        alb = mix(alb, sandc, sandk);
+        sand_wet *= sandk;
+    }
 
     // grass that has been driven over: the blades lie down and catch the light, so the track
     // shows as a paler, yellower sheen like a mown stripe rather than a dug rut
@@ -179,7 +199,7 @@ fn shade_ground(in: TOut) -> vec4<f32> {
     let puddle = max(max(mud_pool, mudk * smoothstep(0.02, 0.05, -df.x)) * 0.85, wet * max(smoothstep(0.012, 0.030, -df.x), road * smoothstep(mix(0.56, 0.62, asp), mix(0.63, 0.66, asp), nb * 0.6 + nm * 0.4 + rut * 0.06)) * smoothstep(0.93, 0.985, Nb.y));
     alb *= 1.0 - wet * 0.42 * (1.0 - 0.6 * snow) - puddle * 0.25;
     // how damp the surface looks: rain, or mud that never dries
-    let damp = max(wet, mudk * 0.75);
+    let damp = max(max(wet, mudk * 0.75), sand_wet * 0.8);
 
     // ---- relief: stones tilt the normal away from their centres, dirt gets soft bumps
     var tilt = (v1.zw * s1 * 2.6 + v2.zw * s2 * 1.5 + v3.zw * s3 * 0.5) * stony;
