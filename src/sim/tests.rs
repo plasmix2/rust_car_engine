@@ -885,6 +885,77 @@ fn abs_steers_while_braking() {
     assert!(kmh < 50.0, "barely slowed: {kmh}");
 }
 
+/// Two cars as two multiplayer games see them: each sees the other 60 ms late and moves only
+/// itself. Whichever sees the crash first works out the bounce for both and sends the other its
+/// share, which arrives 60 ms later; for a moment after a crash neither bounces off the other again.
+/// A rear-ends B at 15 m/s: B is shoved forward, A slows, they don't sink into each other.
+#[test]
+fn cars_bump_each_other() {
+    let def = rally();
+    let g = FlatGround;
+    let y = def.body.cg_height;
+    let mut a = Vehicle::new(&def, Vec3::new(0.0, y, 0.0));
+    let mut b = Vehicle::new(&def, Vec3::new(0.0, y, -9.0));
+    run(&mut a, &Input::default(), &g, 0.5);
+    run(&mut b, &Input::default(), &g, 0.5);
+    set_speed(&mut a, 15.0, 2);
+    let half = (def.body.size[0] * 0.5, def.body.size[2] * 0.5);
+    let zc = -a.c.a + a.c.wb * 0.5;
+    let body = |v: &Vehicle| (v.pos + v.quat * Vec3::new(0.0, 0.0, zc), v.quat, v.vel);
+    const LAG: usize = 60;
+    let (mut seen_a, mut seen_b) = (std::collections::VecDeque::new(), std::collections::VecDeque::new());
+    // bumps on their way: (arrives at step, velocity change)
+    let (mut to_a, mut to_b): (Vec<(usize, Vec3)>, Vec<(usize, Vec3)>) = (Vec::new(), Vec::new());
+    let (mut cool_a, mut cool_b) = (0.0f32, 0.0f32);
+    let mut closest = f32::MAX;
+    let mut first: Option<usize> = None;
+    let mut after = (0.0, 0.0);
+    for i in 0..2000 {
+        seen_a.push_back(body(&a));
+        seen_b.push_back(body(&b));
+        let (la, lb) = (seen_a[seen_a.len().saturating_sub(LAG + 1)], seen_b[seen_b.len().saturating_sub(LAG + 1)]);
+        a.step(DT, &Input::default(), &g);
+        b.step(DT, &Input::default(), &g);
+        cool_a -= DT;
+        cool_b -= DT;
+        for (v, inbox, cool) in [(&mut a, &mut to_a, &mut cool_a), (&mut b, &mut to_b, &mut cool_b)] {
+            inbox.retain(|&(t, dv)| {
+                if t == i {
+                    v.vel += dv;
+                    *cool = 0.3;
+                }
+                t > i
+            });
+        }
+        if let Some(dv) = a.collide_car(lb.0, lb.1, lb.2, half, def.body.mass, cool_a <= 0.0) {
+            cool_a = 0.3;
+            to_b.push((i + LAG, dv));
+        }
+        if let Some(dv) = b.collide_car(la.0, la.1, la.2, half, def.body.mass, cool_b <= 0.0) {
+            cool_b = 0.3;
+            to_a.push((i + LAG, dv));
+        }
+        if first.is_none() && (a.impact > 0.0 || b.impact > 0.0) {
+            first = Some(i);
+        }
+        a.clear_events();
+        b.clear_events();
+        closest = closest.min(body(&a).0.distance(body(&b).0));
+        if first.is_some_and(|t| i == t + 300) {
+            after = (-a.vel.z, -b.vel.z);
+        }
+    }
+    let (va, vb) = after;
+    println!("0.3 s after the bump: A {va:.1} m/s, B {vb:.1} m/s, closest centres {closest:.2} m (car {:.2} m long)", def.body.size[2]);
+    assert!(finite(&a) && finite(&b));
+    assert!(first.is_some(), "never touched");
+    assert!(vb > 6.0, "B was not pushed: {vb}");
+    assert!(va < 8.0, "A did not slow: {va}");
+    assert!(vb > va, "B should be ahead and pulling away: {va} {vb}");
+    assert!(closest > def.body.size[2] * 0.85, "drove into each other: {closest}");
+    assert!((a.quat * Vec3::Y).y > 0.9 && (b.quat * Vec3::Y).y > 0.9, "a gentle shunt rolled a car");
+}
+
 /// The brake pedal is progressive: a light touch trails the brakes, the last part of the travel
 /// does the real stopping.
 #[test]
