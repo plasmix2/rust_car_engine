@@ -41,6 +41,10 @@ struct Args {
     size: (u32, u32),
     preset: Option<String>,
     car: String,
+    /// draw the driving HUD
+    hud: bool,
+    /// the stage's own rain
+    rain: bool,
     /// wet paint (0..1) and caked mud (0..1) for the screenshot
     wet: f32,
     mud: f32,
@@ -145,6 +149,13 @@ impl ApplicationHandler for App {
             r.set_tod(t);
         }
         r.set_controls_visible(self.args.controls);
+        if !self.args.hud {
+            r.hud_mut().mode = render::hud::HudMode::Off;
+        }
+        if self.args.rain {
+            r.fx.rain = 1.0;
+            r.fx.wet = 1.0;
+        }
         r.set_hud_input(0.8, 0.0, -0.4);
         if let Some(path) = self.args.shot.clone() {
             r.resize(self.args.size.0, self.args.size.1);
@@ -229,7 +240,7 @@ impl ApplicationHandler for App {
 
 fn main() {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
-    let mut a = Args { secs: None, shot: None, t: 6.0, debug: false, controls: true, view: "chase".into(), size: (1600, 900), preset: None, car: "assets/cars/rally.toml".into(), stage: None, tod: None, wet: 0.0, mud: 0.0, crash: Vec::new() };
+    let mut a = Args { secs: None, shot: None, t: 6.0, debug: false, controls: true, view: "chase".into(), size: (1600, 900), preset: None, car: "assets/cars/rally.toml".into(), stage: None, tod: None, wet: 0.0, mud: 0.0, crash: Vec::new(), hud: true, rain: false };
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
         match arg.as_str() {
@@ -238,6 +249,7 @@ fn main() {
             "--t" => a.t = it.next().and_then(|v| v.parse().ok()).unwrap_or(6.0),
             "--debug" => a.debug = true,
             "--no-controls" => a.controls = false,
+            "--no-hud" => a.hud = false,
             "--car" => a.car = it.next().unwrap_or_default(),
             "--wet" => a.wet = it.next().and_then(|v| v.parse().ok()).unwrap_or(1.0),
             "--crash" => {
@@ -261,10 +273,14 @@ fn main() {
         }
     }
     let def = car_def::CarDef::load(&a.car).expect("load car");
-    let world = match &a.stage {
+    let world = match a.stage.clone() {
         Some(id) => {
             let st = stages::STAGES.iter().find(|s| s.id == id).expect("no such stage");
             let w = world::World::generate_with(st.seed, st.layout());
+            // the stage's own time of day and weather, unless --tod says otherwise
+            a.tod = a.tod.or(Some(st.tod));
+            a.rain = st.rain;
+            println!("lap is --t {:.1}", w.length / 22.0);
             // --t for the car to be at each tunnel's entrance
             for b in &w.bridges {
                 if let Some(i) = w.centerline.iter().position(|p| *p == b.deck[0]) {
