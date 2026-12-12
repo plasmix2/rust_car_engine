@@ -163,6 +163,7 @@ dependencies = [
  "fontdue",
  "gilrs",
  "glam",
+ "libc",
  "pollster",
  "rustls",
  "serde",
@@ -171,6 +172,9 @@ dependencies = [
  "tungstenite",
  "webpki-roots 1.0.12",
  "wgpu",
+ "windows 0.62.2",
+ "windows-core 0.62.2",
+ "windows-numerics",
  "winit",
 ]
 
