@@ -766,7 +766,7 @@ fn drives_through_the_tunnels() {
                 furthest = furthest.max(off);
             }
             println!("  into the wall: got {furthest:.1} m from the centre");
-            assert!(furthest < crate::world::TUNNEL_HALF + 0.5, "{}: drove through the tunnel wall", st.name);
+            assert!(furthest < crate::world::TUNNEL_HALF, "{}: drove through the tunnel wall", st.name);
         }
     }
 }

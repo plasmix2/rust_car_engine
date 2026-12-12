@@ -1,5 +1,5 @@
 //! Render demo: a fake car drifts in circles. Usage:
-//!   cargo run --example render_demo -- [--stage ID] [--secs N] [--screenshot out.png] [--t SECONDS] [--debug] [--no-controls] [--view chase|side|front|top] [--size WxH]
+//!   cargo run --example render_demo -- [--stage ID] [--tod 0-3] [--secs N] [--screenshot out.png] [--t SECONDS] [--debug] [--no-controls] [--view chase|side|front|top] [--size WxH]
 #![allow(dead_code)]
 #[path = "../src/car_def.rs"]
 mod car_def;
@@ -38,6 +38,7 @@ struct Args {
     size: (u32, u32),
     car: String,
     stage: Option<String>,
+    tod: Option<usize>,
 }
 
 fn fake_state(def: &car_def::CarDef, world: &world::World, t: f32) -> VehicleState {
@@ -121,6 +122,9 @@ impl ApplicationHandler for App {
         let window = Arc::new(el.create_window(attrs).unwrap());
         let mut r = Renderer::new(window.clone(), &self.def, &self.world);
         r.set_debug(self.args.debug);
+        if let Some(t) = self.args.tod {
+            r.set_tod(t);
+        }
         r.set_controls_visible(self.args.controls);
         r.set_hud_input(0.8, 0.0, -0.4);
         if let Some(path) = self.args.shot.clone() {
@@ -181,7 +185,7 @@ impl ApplicationHandler for App {
 
 fn main() {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
-    let mut a = Args { secs: None, shot: None, t: 6.0, debug: false, controls: true, view: "chase".into(), size: (1600, 900), car: "assets/cars/rally.toml".into(), stage: None };
+    let mut a = Args { secs: None, shot: None, t: 6.0, debug: false, controls: true, view: "chase".into(), size: (1600, 900), car: "assets/cars/rally.toml".into(), stage: None, tod: None };
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
         match arg.as_str() {
@@ -192,6 +196,7 @@ fn main() {
             "--no-controls" => a.controls = false,
             "--car" => a.car = it.next().unwrap_or_default(),
             "--stage" => a.stage = it.next(),
+            "--tod" => a.tod = it.next().and_then(|v| v.parse().ok()),
             "--view" => a.view = it.next().unwrap_or_default(),
             "--size" => {
                 if let Some(v) = it.next() {

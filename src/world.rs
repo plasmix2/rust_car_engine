@@ -717,19 +717,25 @@ impl World {
         }
         // tunnel walls, and the rock face either side of each portal
         for t in &w.tunnels {
-            for pair in t.path.windows(2) {
+            // the bore and its walkways run on 1.2 m into each portal's headwall
+            let (f0, f1) = ((t.path[1] - t.path[0]).normalize_or_zero(), (t.path[t.len] - t.path[t.len - 1]).normalize_or_zero());
+            let mut bore = vec![t.path[0] - f0 * 1.2];
+            bore.extend(t.path.iter().copied());
+            bore.push(t.path[t.len] + f1 * 1.2);
+            for pair in bore.windows(2) {
                 let d = (pair[1] - pair[0]).normalize_or_zero();
                 for f in [0.0, 0.5] {
                     let p = pair[0].lerp(pair[1], f);
                     for s in [-1.0, 1.0] {
-                        let o = s * (TUNNEL_HALF + 0.35);
+                        // the walkway kerb
+                        let o = s * (TUNNEL_HALF - 0.6);
                         solids.push((p.x - d.z * o, p.z + d.x * o, 0.4, f32::INFINITY));
                     }
                 }
             }
-            for (p, q) in [(t.path[0], t.path[1]), (t.path[t.len], t.path[t.len - 1])] {
+            for (p, q) in [(bore[0], bore[1]), (bore[t.len + 2], bore[t.len + 1])] {
                 let d = (q - p).normalize_or_zero();
-                let mut o = TUNNEL_HALF + 0.35;
+                let mut o = TUNNEL_HALF - 0.6;
                 while o < TUNNEL_SLOT + 2.0 {
                     for s in [-1.0, 1.0] {
                         solids.push((p.x - d.z * o * s, p.z + d.x * o * s, 0.4, f32::INFINITY));
