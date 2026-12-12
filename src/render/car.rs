@@ -821,18 +821,90 @@ pub fn build_glass(def: &CarDef) -> MeshBuilder {
     let s = shape();
     let mut k = Kit::new(true);
     let nf = s.screen.p.len() - 1;
-    let mut shift = |g: &Grid, cs: std::ops::Range<usize>, d: f32| {
+    let mut shift = |g: &Grid, cs: std::ops::Range<usize>, d: f32, kind: f32| {
         for c in cs {
             let q = g.cell(c, 1);
             let n = g.out(&q);
-            k.quad(q.map(|p| p - n * d), n, GLASS);
+            glass_pane(&mut k, q.map(|p| p - n * d), n, kind);
         }
     };
-    shift(&s.screen, 0..nf - 1, 0.006);
-    shift(&s.cabin, 1..3, 0.012);
-    shift(&s.cabin, 4..6, 0.012);
-    shift(&s.rear, 0..2, 0.010);
+    shift(&s.screen, 0..nf - 1, 0.006, PANE_SCREEN);
+    shift(&s.cabin, 1..3, 0.012, PANE_FRONT_SIDE);
+    shift(&s.cabin, 4..6, 0.012, PANE_REAR_SIDE);
+    shift(&s.rear, 0..2, 0.010, PANE_REAR);
     k.finish(&warp(def), 40.0)
+}
+
+/// Kinds of window, carried in the glass's `col.r` (car.wgsl turns them into the slots of `GLASS_SLOTS`).
+pub(super) const PANE_SCREEN: f32 = 0.0;
+pub(super) const PANE_FRONT_SIDE: f32 = 1.0;
+pub(super) const PANE_REAR_SIDE: f32 = 2.0;
+pub(super) const PANE_REAR: f32 = 3.0;
+/// Flying broken glass: no cracks of its own.
+pub const PANE_SHARD: f32 = 9.0;
+
+/// One window: its outside face, and an inside face (`col.g` = 1) that only shows the cracks, so they
+/// can be seen from the driver's seat without the glass misting the view.
+pub(super) fn glass_pane(k: &mut Kit, q: [Vec3; 4], n: Vec3, kind: f32) {
+    k.quad(q, n, (M_GLASS, [kind, 0.0, 0.0]));
+    k.quad(q.map(|p| p - n * 0.003), -n, (M_GLASS, [kind, 1.0, 0.0]));
+}
+
+/// Window slots, as car.wgsl and the renderer number them: windscreen, front left, front right,
+/// rear left, rear right, rear window. Left is -x, the driver's side.
+pub const GLASS_SLOTS: usize = 6;
+
+/// Which slot a glass vertex belongs to, from its kind and side; None for shards and inside faces.
+pub fn glass_slot(col: [f32; 4], pos: [f32; 3]) -> Option<usize> {
+    if col[3] != M_GLASS || col[1] > 0.5 {
+        return None;
+    }
+    let right = (pos[0] > 0.0) as usize;
+    match col[0] as i32 {
+        0 => Some(0),
+        1 => Some(1 + right),
+        2 => Some(3 + right),
+        3 => Some(5),
+        _ => None,
+    }
+}
+
+/// A window's middle, outward normal and rough radius (body space), per slot.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Pane {
+    pub centre: Vec3,
+    pub normal: Vec3,
+    pub radius: f32,
+}
+
+pub fn glass_panes(def: &CarDef) -> [Option<Pane>; GLASS_SLOTS] {
+    let mb = build_glass(def);
+    let mut sums = [(Vec3::ZERO, Vec3::ZERO, 0usize); GLASS_SLOTS];
+    for v in &mb.verts {
+        if let Some(i) = glass_slot(v.col, v.pos) {
+            sums[i].0 += Vec3::from(v.pos);
+            sums[i].1 += Vec3::from(v.nrm);
+            sums[i].2 += 1;
+        }
+    }
+    std::array::from_fn(|i| {
+        let (p, n, c) = sums[i];
+        if c == 0 {
+            return None;
+        }
+        let centre = p / c as f32;
+        let radius = mb.verts.iter().filter(|v| glass_slot(v.col, v.pos) == Some(i)).map(|v| Vec3::from(v.pos).distance(centre)).fold(0.0, f32::max);
+        Some(Pane { centre, normal: n.normalize_or_zero(), radius })
+    })
+}
+
+/// A sliver of broken glass, about 2-3 cm across, for the shards that fly when a window goes.
+pub fn build_shard() -> MeshBuilder {
+    let mut k = Kit::new(false);
+    let m = (M_GLASS, [PANE_SHARD, 0.0, 0.0]);
+    let o = [vec3(0.0, 0.0, 0.012), vec3(0.011, 0.0, -0.008), vec3(-0.013, 0.0, -0.006), vec3(0.003, 0.0, 0.0)];
+    k.prism(&o[..3], Vec3::Y * 0.003, m);
+    k.finish(&|p| p, 10.0)
 }
 
 /// Everything inside, except the steering wheel. Only drawn from the driver's seat: see `build_interior_lite`.

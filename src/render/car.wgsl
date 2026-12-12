@@ -284,6 +284,62 @@ fn clearcoat(base: vec3<f32>, dirt: f32, N: vec3<f32>, V: vec3<f32>, sun: vec3<f
     return albedo * (sun * nl + amb) * (1.0 - fres) + env(reflect(-V, N)) * fres * mix(0.4, 1.0, ao) + min(sun * spec, vec3<f32>(9.0));
 }
 
+/// How much of a cracked window's surface is crack here (0..1). p, n: point and normal (body space),
+/// o: where the blow landed, amount: 0 whole .. 1 badly cracked .. 1.6 crazed all over, px: metres per pixel.
+/// A star of wandering radial cracks from a crushed spot, joined by broken rings, reaching further as
+/// the glass takes more; past 1 a fine web spreads over the whole pane.
+fn crack_lines(p: vec3<f32>, n: vec3<f32>, o: vec3<f32>, amount: f32, px: f32) -> f32 {
+    if (amount <= 0.001) { return 0.0; }
+    let t = normalize(cross(n, vec3<f32>(0.0, 1.0, 0.0)) + vec3<f32>(0.0, 0.0, 1e-4));
+    let b = cross(n, t);
+    let q = vec2<f32>(dot(p - o, t), dot(p - o, b));
+    let r = length(q);
+    let ang = atan2(q.y, q.x);
+    let reach = 0.10 + 0.75 * min(amount, 1.2);
+    let w = max(px * 0.75, 0.0005);
+    let NS = 13.0;
+    let sec = floor((ang / 6.2831853 + 0.5) * NS);
+    var line = 0.0;
+    for (var k = -1; k <= 1; k++) {
+        let si = (sec + f32(k) + NS) % NS;
+        let h = hash21(vec2<f32>(si, 3.7));
+        let h2 = hash21(vec2<f32>(si, 9.1));
+        // the ray kinks and wanders as it runs out
+        let ra = ((si + 0.15 + 0.7 * h) / NS - 0.5) * 6.2831853 + 0.035 * sin(r * 9.0 + h * 40.0) + 0.015 * sin(r * 33.0 + h2 * 13.0);
+        let len = reach * (0.35 + 0.65 * h2);
+        let da = ang - ra;
+        let d = select(r * abs(sin(da)), r, cos(da) < 0.0);
+        let fade = 1.0 - smoothstep(len * 0.7, len, r);
+        line = max(line, (1.0 - smoothstep(w * 0.5, w * 1.6, d)) * fade);
+        // a fork part-way along some rays
+        if (h > 0.45) {
+            let fa = ra + (h2 - 0.5) * 0.9;
+            let r0 = len * 0.35 * (0.6 + h);
+            let fq = q - vec2<f32>(cos(ra), sin(ra)) * r0;
+            let fd = abs(-sin(fa) * fq.x + cos(fa) * fq.y);
+            let along = dot(fq, vec2<f32>(cos(fa), sin(fa)));
+            line = max(line, (1.0 - smoothstep(w * 0.4, w * 1.4, fd)) * step(0.0, along) * (1.0 - smoothstep(len * 0.25, len * 0.45, along)));
+        }
+    }
+    // broken rings between the rays, closer together near the centre
+    for (var k = 0; k < 5; k++) {
+        let rr = 0.022 * pow(1.85, f32(k)) * (1.0 + 0.25 * (hash21(vec2<f32>(sec, f32(k) + 0.5)) - 0.5));
+        let there = step(hash21(vec2<f32>(sec * 1.3, f32(k) * 7.0)), 0.35 + 0.4 * min(amount, 1.0));
+        let wob = rr * (1.0 + 0.10 * sin(ang * 9.0 + f32(k) * 2.0));
+        let d = abs(r - wob);
+        line = max(line, (1.0 - smoothstep(w * 0.4, w * 1.5, d)) * there * step(rr, reach * 0.75));
+    }
+    // the crushed spot where it was struck
+    line = max(line, (1.0 - smoothstep(0.012, 0.03 + 0.04 * min(amount, 1.0), r)) * 0.9);
+    // crazed all over
+    if (amount > 1.0) {
+        let c = (p.xy + p.zx * 0.7) * 26.0;
+        let web = min(abs(vnoise(c) - 0.5), abs(vnoise(c * 1.9 + 11.0) - 0.5));
+        line = max(line, (1.0 - smoothstep(0.0, 0.03 + px * 20.0, web)) * smoothstep(1.0, 1.5, amount) * 0.8);
+    }
+    return clamp(line, 0.0, 1.0);
+}
+
 /// Planar mapping for water drops: the axis the panel faces most decides the plane.
 fn drop_uv(p: vec3<f32>, n: vec3<f32>) -> vec2<f32> {
     let a = abs(n);
@@ -346,6 +402,15 @@ fn fs_mesh(in: MOut) -> @location(0) vec4<f32> {
     let lamp = lamps(in.tint.w);
     var col = vec3<f32>(0.0);
     var alpha = 1.0;
+    // lamps on the side that took the worst hit are smashed: dark, with a crazed lens
+    var smashed = 0.0;
+    if ((mid == 2 || mid == 3) && in.tint.w > -0.5 && g.shadow_b.x > 0.3) {
+        let hit = vec2<f32>(sin(g.shadow_b.y), -cos(g.shadow_b.y));
+        let near = smoothstep(0.55, 0.9, dot(normalize(in.opos.xz + vec2<f32>(1e-4, 0.0)), hit));
+        let c = (in.opos.xy + in.opos.zx) * 60.0;
+        let web = 1.0 - smoothstep(0.0, 0.06, min(abs(vnoise(c) - 0.5), abs(vnoise(c * 1.7 + 5.0) - 0.5)));
+        smashed = step(0.35, g.shadow_b.x * near) * (0.85 + 0.15 * web);
+    }
     // drops bend the normal: a cotangent frame from the derivatives taken above
     var Nw = N;
     let wet_mat = mid == 0 || mid == 1 || mid == 8;
@@ -364,35 +429,49 @@ fn fs_mesh(in: MOut) -> @location(0) vec4<f32> {
             col = clearcoat(k.base, k.dirt, Nw, V, sun, amb, ao) * (1.0 - 0.85 * k.seam);
         }
         case 1: {
-            let nvw = max(dot(Nw, V), 0.0);
-            let fr = clamp(0.05 + 0.75 * pow(1.0 - nvw, 4.0), 0.0, 1.0);
-            alpha = 0.58 + 0.42 * fr;
-            col = (vec3<f32>(0.006, 0.008, 0.010) * (sun * nl + amb) + env(reflect(-V, Nw)) * fr + min(sun * ggx(Nw, V, L, 0.07, 0.04), vec3<f32>(10.0))) / alpha;
-            // cracked glass after a big hit: wandering lines that catch the light
-            let dmg = g.shadow_b.x;
-            if (dmg > 0.25 && in.tint.w > -0.5) {
-                let q = in.opos.xy * 7.0 + in.opos.z * 3.0;
-                let c1 = abs(vnoise(q) - 0.5);
-                let c2 = abs(vnoise(q * 2.3 + 17.0) - 0.5);
-                let w = 0.012 * smoothstep(0.25, 1.0, dmg);
-                let crack = max(1.0 - smoothstep(0.0, w, c1), (1.0 - smoothstep(0.0, w * 0.7, c2)) * smoothstep(0.5, 1.0, dmg));
-                col = mix(col, vec3<f32>(0.55, 0.58, 0.6) * (sun * 0.3 + amb + 0.15), crack * 0.85);
-                alpha = mix(alpha, 1.0, crack * 0.8);
+            let kind = i32(in.col.r + 0.5);
+            let inside = in.col.g > 0.5;
+            // which window this is, and how broken (own car only: shards and ghosts carry tint.w < 0)
+            var slot = 0;
+            if (kind == 1) { slot = 1 + i32(in.opos.x > 0.0); }
+            if (kind == 2) { slot = 3 + i32(in.opos.x > 0.0); }
+            if (kind == 3) { slot = 5; }
+            var pane = vec4<f32>(0.0);
+            if (kind < 4 && in.tint.w > -0.5) { pane = g.glass[slot]; }
+            // a toughened side or rear window that has burst is simply gone
+            if (slot != 0 && pane.w >= 1.0) { discard; }
+            // a flying shard is all broken edges: it catches the light like a crack does
+            let crack = select(crack_lines(in.opos, on, pane.xyz, pane.w, wpx), 0.75, kind >= 9);
+            let lit = vec3<f32>(0.62, 0.65, 0.68) * (sun * (0.25 + 0.5 * nl) + amb + 0.12) + min(sun * ggx(N, V, L, 0.35, 0.3) * 0.6, vec3<f32>(4.0));
+            if (inside) {
+                // from within: only the cracks, so the view stays clear until the screen is crazed
+                let haze = 0.22 * smoothstep(1.0, 1.6, pane.w) * select(0.0, 1.0, slot == 0);
+                if (crack < 0.02 && haze < 0.01) { discard; }
+                alpha = max(crack * 0.85, haze);
+                col = mix(vec3<f32>(0.55, 0.58, 0.6) * (amb + 0.1), lit, crack / max(alpha, 1e-3) * 0.85);
+            } else {
+                let nvw = max(dot(Nw, V), 0.0);
+                let fr = clamp(0.05 + 0.75 * pow(1.0 - nvw, 4.0), 0.0, 1.0);
+                alpha = 0.58 + 0.42 * fr;
+                col = (vec3<f32>(0.006, 0.008, 0.010) * (sun * nl + amb) + env(reflect(-V, Nw)) * fr + min(sun * ggx(Nw, V, L, 0.07, 0.04), vec3<f32>(10.0))) / alpha;
+                // cracks scatter light: pale, almost opaque lines that glint in the sun
+                col = mix(col, lit, crack * 0.9);
+                alpha = mix(alpha, 0.97, crack * 0.85);
             }
         }
         case 2: {
-            let face = 0.45 + 0.55 * nv;
+            let face = 0.45 + 0.55 * nv * (1.0 - smashed) + 0.3 * smashed;
             if (in.col.r > 0.5) {
                 // lamp: a silvery reflector by day, a lit lens at night
                 let pod = in.col.g;
                 let day = env(R) * mix(0.25, 0.55, pod) + sun * ggx(N, V, L, 0.25, 0.3) * 0.5 + 0.06;
-                col = day * face + vec3<f32>(17.0, 15.0, 11.5) * lamp.z * face;
+                col = day * face + vec3<f32>(17.0, 15.0, 11.5) * lamp.z * face * (1.0 - smashed);
             } else {
-                col = vec3<f32>(2.5, 2.7, 3.0) * (0.75 + 1.6 * lamp.z) * face;
+                col = vec3<f32>(2.5, 2.7, 3.0) * (0.75 + 1.6 * lamp.z) * face * (1.0 - 0.97 * smashed);
             }
         }
         case 3: {
-            let face = 0.5 + 0.5 * nv;
+            let face = (0.5 + 0.5 * nv) * (1.0 - 0.9 * smashed);
             let shine = env(R) * (0.04 + 0.5 * pow(1.0 - nv, 5.0)) + sun * ggx(N, V, L, 0.12, 0.04) * 0.4;
             if (in.col.r > 1.5) {
                 col = vec3<f32>(0.10) * (sun * nl + amb) + vec3<f32>(5.0, 5.0, 4.8) * lamp.y * face;

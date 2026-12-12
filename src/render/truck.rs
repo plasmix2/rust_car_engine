@@ -1,7 +1,7 @@
 //! The off-road truck: a lifted crew-cab pickup ("pickup") or the same truck with a hardtop over the
 //! bed ("raid"). Built like the hatch in car.rs: authored once in reference space, warped to the
 //! `CarDef` (x = metres from the centreline, y = metres above the road, z = metres behind the front axle).
-use super::car::{ACCENT, BLACK, CARBON, DARK, GLASS, Grid, Kit, LIVERY_TRUCK, M_CABIN, M_COAT, Mat, PAINT, Ref, STEEL, warp_ref};
+use super::car::{ACCENT, BLACK, CARBON, DARK, Grid, PANE_FRONT_SIDE, PANE_REAR, PANE_REAR_SIDE, PANE_SCREEN, glass_pane, Kit, LIVERY_TRUCK, M_CABIN, M_COAT, Mat, PAINT, Ref, STEEL, warp_ref};
 use super::geom::{M_HEAD, M_RIM, M_TAIL, M_TRIM, MeshBuilder};
 use crate::car_def::{BodyStyle, CarDef};
 use glam::{Quat, Vec3, vec3};
@@ -410,17 +410,17 @@ pub fn build_glass(def: &CarDef) -> MeshBuilder {
     let c = cab(def);
     let mut k = Kit::new(true);
     let cols = c.side.p.len() - 1;
-    let mut shift = |g: &Grid, cs: &[usize], d: f32| {
+    let mut shift = |g: &Grid, cs: &[usize], d: f32, kind: &dyn Fn(usize) -> f32| {
         for &col in cs {
             let q = g.cell(col, 1);
             let n = g.out(&q);
-            k.quad(q.map(|p| p - n * d), n, GLASS);
+            glass_pane(&mut k, q.map(|p| p - n * d), n, kind(col));
         }
     };
     let side: Vec<usize> = (1..cols).step_by(2).collect();
-    shift(&c.side, &side, 0.014);
-    shift(&c.screen, &[0, 1], 0.008);
-    shift(&c.back, &[0, 1], 0.010);
+    shift(&c.side, &side, 0.014, &|col| if col == 1 { PANE_FRONT_SIDE } else { PANE_REAR_SIDE });
+    shift(&c.screen, &[0, 1], 0.008, &|_| PANE_SCREEN);
+    shift(&c.back, &[0, 1], 0.010, &|_| PANE_REAR);
     k.finish(&warp(def), 40.0)
 }
 

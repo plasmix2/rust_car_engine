@@ -20,6 +20,7 @@ struct Globals {
     mot: vec4<f32>,     // camera velocity, speed-blur amount
     qual: vec4<f32>,    // shadow texel, wide shadow filter, light shafts, speed blur
     qual2: vec4<f32>,   // plant view distance, soft shadows, render scale, bloom boost
+    glass: array<vec4<f32>, 6>, // each window: crack origin (body space), crack amount
 };
 @group(0) @binding(0) var<uniform> g: Globals;
 @group(0) @binding(1) var sky_tex: texture_2d<f32>;
