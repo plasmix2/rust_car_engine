@@ -123,8 +123,73 @@ fn rich(c: vec3<f32>) -> vec3<f32> {
 
 struct Skin { base: vec3<f32>, dirt: f32, seam: f32 };
 
-/// Colour of the painted shell. rp: reference position, n: body-space normal, px: metres per pixel.
-fn livery(rp: vec3<f32>, n: vec3<f32>, px: f32, paint: vec3<f32>) -> Skin {
+/// Gravel dust and caked mud on the hatch's shell (reference position).
+fn grime(rp: vec3<f32>) -> f32 {
+    // gravel dust: low down, behind each wheel, all over the tail
+    let q = vec2<f32>(rp.z * 1.0 + rp.x * 0.83, rp.y + rp.x * 0.21);
+    let grain = vnoise(q * vec2<f32>(6.0, 9.0)) * 0.35 + vnoise(q * 24.0) * 0.35 + vnoise(q * 75.0) * 0.30;
+    let plume = max(exp(-pow((rp.z - 0.62) * 2.2, 2.0)), exp(-pow((rp.z - 3.15) * 2.0, 2.0)));
+    let amount = smoothstep(0.78, 0.18, rp.y) * (0.55 + 0.40 * plume);
+    var dirt = smoothstep(0.50, 0.80, amount + (grain - 0.5) * 0.9) * 0.96 + smoothstep(0.70, 0.05, rp.y) * 0.12;
+    // caked mud: climbs up from the sills and out of the wheel arches as more builds up, in splats
+    let mud = g.car_color.w;
+    if (mud > 0.001) {
+        let splat = vnoise(q * vec2<f32>(3.1, 4.3) + 7.0) * 0.55 + vnoise(q * 11.0 + 3.0) * 0.30 + vnoise(q * 37.0) * 0.15;
+        let reach = mix(0.15, 1.15, mud) + 0.35 * plume * mud;
+        let m = smoothstep(reach, reach - 0.45, rp.y + (splat - 0.5) * 0.7);
+        dirt = max(dirt, m * min(mud * 3.0, 1.0));
+    }
+    return clamp(dirt, 0.0, 0.96);
+}
+
+/// The truck's paint: two-tone with a dark lower body, a side stripe, bonnet stripes, door numbers.
+fn livery_truck(rp: vec3<f32>, n: vec3<f32>, px: f32, paint: vec3<f32>) -> Skin {
+    let white = vec3<f32>(0.60, 0.60, 0.58);
+    let hot = vec3<f32>(0.80, 0.16, 0.012);
+    let deep = paint * 0.22;
+    let ax = abs(rp.x);
+    var c = paint;
+    // dark lower body, a white stripe with a hot pin line along the waist
+    c = mix(c, deep, cov(rp.y - 1.075, px));
+    let s = rp.y - 1.17 + 0.012 * rp.z;
+    c = mix(c, white, cov(abs(s) - 0.032, px) * step(0.5, abs(n.x)));
+    c = mix(c, hot, cov(abs(s + 0.05) - 0.009, px) * step(0.5, abs(n.x)));
+    // twin stripes over bonnet and roof
+    if (n.y > 0.6) {
+        c = mix(c, white, cov(abs(ax - 0.17) - 0.07, px));
+        c = mix(c, hot, cov(abs(ax - 0.17) - 0.014, px));
+    }
+    // numbers on the rear doors
+    if (abs(n.x) > 0.5 && rp.y > 1.0 && rp.y < 1.32) {
+        let u = (rp.z - 2.05) * -sign(rp.x);
+        let d = num07(vec2<f32>(u, rp.y - 1.16), 0.20);
+        c = mix(c, deep, cov(d - 0.04, px));
+        c = mix(c, white, cov(d - 0.026, px));
+    }
+    // panel gaps: door shuts, bonnet edges
+    var gap = 10.0;
+    if (abs(n.x) > 0.35 && rp.y > 0.98 && rp.y < 1.37) {
+        gap = min(abs(rp.z - 1.0), min(abs(rp.z - 1.80), abs(rp.z - 2.55)));
+    }
+    if (n.y > 0.6 && rp.z < 0.95) { gap = abs(ax - 0.80); }
+    let seam = cov(gap - 0.0045, px) * clamp(0.02 / px, 0.0, 1.0);
+    var o: Skin;
+    o.base = c;
+    // the hatch's dirt map, squeezed to the truck's taller body and longer wheelbase
+    o.dirt = grime(vec3<f32>(rp.x * 0.9, (rp.y - 0.45) * 0.95, rp.z * 0.79));
+    o.seam = seam;
+    return o;
+}
+
+/// Colour of the painted shell. rp0: reference position (+100 z: street car, +200 z: truck),
+/// n: body-space normal, px: metres per pixel.
+fn livery(rp0: vec3<f32>, n: vec3<f32>, px: f32, paint: vec3<f32>) -> Skin {
+    let kind = floor((rp0.z + 50.0) / 100.0);
+    let rp = rp0 - vec3<f32>(0.0, 0.0, kind * 100.0);
+    if (kind > 1.5) {
+        return livery_truck(rp, n, px, paint);
+    }
+    let street = kind > 0.5;
     let white = vec3<f32>(0.60, 0.60, 0.58);
     let hot = vec3<f32>(0.80, 0.16, 0.012);
     let deep = paint * 0.25;
@@ -134,42 +199,42 @@ fn livery(rp: vec3<f32>, n: vec3<f32>, px: f32, paint: vec3<f32>) -> Skin {
 
     // bands that lean back through the whole body, so they meet across every edge
     let s = rp.z + 0.85 * (rp.y - 0.2);
-    let ahead = rp.z < 2.9;
+    let ahead = rp.z < 2.9 && !street;
     if (ahead) {
         c = mix(c, deep, cov(max(s - 2.30, 1.78 - s), px));
         c = mix(c, white, cov(max(s - 2.66, 2.24 - s), px));
         c = mix(c, hot, cov(max(s - 2.80, 2.69 - s), px));
     }
-    if (rp.z > 2.7 && rp.y > 1.2 && ax > 0.70) {
+    if (rp.z > 2.7 && rp.y > 1.2 && ax > 0.70 && !street) {
         // wing end plates
         c = mix(c, white, cov(max(s - 4.12, 3.96 - s), px));
         c = mix(c, hot, cov(max(s - 4.24, 4.14 - s), px));
     }
     // lower edge: dark sill sweep rising to the front wheel
     let sweep = rp.y - (0.30 + 0.05 * rp.z);
-    if (!top) { c = mix(c, deep, cov(max(sweep, rp.y - 0.46), px) * step(-0.3, rp.z) * step(rp.z, 2.2)); }
+    if (!top && !street) { c = mix(c, deep, cov(max(sweep, rp.y - 0.46), px) * step(-0.3, rp.z) * step(rp.z, 2.2)); }
 
     // bonnet and nose: a white blade that narrows towards the screen
-    if (rp.z < 0.55 && rp.y < 1.02) {
+    if (rp.z < 0.55 && rp.y < 1.02 && !street) {
         let half = 0.06 + 0.20 * clamp((0.40 - rp.z) / 1.15, 0.0, 1.0);
         let e = ax - half;
         c = mix(c, white, cov(e, px));
         c = mix(c, hot, cov(abs(e - 0.045) - 0.022, px));
     }
     // tailgate chevron
-    if (n.z > 0.4 && rp.z > 2.95 && rp.y > 0.632 && rp.y < 0.86) {
+    if (n.z > 0.4 && rp.z > 2.95 && rp.y > 0.632 && rp.y < 0.86 && !street) {
         let t = rp.y + 0.50 * ax;
         c = mix(c, white, cov(max(t - 1.035, 0.965 - t), px));
         c = mix(c, hot, cov(max(t - 0.950, 0.915 - t), px));
     }
     // numbers: doors, roof
-    if (abs(n.x) > 0.5 && rp.y < 0.98) {
+    if (abs(n.x) > 0.5 && rp.y < 0.98 && !street) {
         let u = (rp.z - 1.06) * -sign(rp.x);
         let d = num07(vec2<f32>(u, rp.y - 0.655), 0.30);
         c = mix(c, deep, cov(d - 0.052, px));
         c = mix(c, white, cov(d - 0.034, px));
     }
-    if (top && rp.y > 1.3 && rp.z > 1.85) {
+    if (top && rp.y > 1.3 && rp.z > 1.85 && !street) {
         let d = num07(vec2<f32>(rp.x, 2.31 - rp.z), 0.44);
         c = mix(c, white, cov(d - 0.046, px));
     }
@@ -190,23 +255,9 @@ fn livery(rp: vec3<f32>, n: vec3<f32>, px: f32, paint: vec3<f32>) -> Skin {
     }
     let seam = cov(gap - 0.0045, px) * clamp(0.02 / px, 0.0, 1.0);
 
-    // gravel dust: low down, behind each wheel, all over the tail
-    let q = vec2<f32>(rp.z * 1.0 + rp.x * 0.83, rp.y + rp.x * 0.21);
-    let grain = vnoise(q * vec2<f32>(6.0, 9.0)) * 0.35 + vnoise(q * 24.0) * 0.35 + vnoise(q * 75.0) * 0.30;
-    let plume = max(exp(-pow((rp.z - 0.62) * 2.2, 2.0)), exp(-pow((rp.z - 3.15) * 2.0, 2.0)));
-    let amount = smoothstep(0.78, 0.18, rp.y) * (0.55 + 0.40 * plume);
-    var dirt = smoothstep(0.50, 0.80, amount + (grain - 0.5) * 0.9) * 0.96 + smoothstep(0.70, 0.05, rp.y) * 0.12;
-    // caked mud: climbs up from the sills and out of the wheel arches as more builds up, in splats
-    let mud = g.car_color.w;
-    if (mud > 0.001) {
-        let splat = vnoise(q * vec2<f32>(3.1, 4.3) + 7.0) * 0.55 + vnoise(q * 11.0 + 3.0) * 0.30 + vnoise(q * 37.0) * 0.15;
-        let reach = mix(0.15, 1.15, mud) + 0.35 * plume * mud;
-        let m = smoothstep(reach, reach - 0.45, rp.y + (splat - 0.5) * 0.7);
-        dirt = max(dirt, m * min(mud * 3.0, 1.0));
-    }
     var o: Skin;
     o.base = c;
-    o.dirt = clamp(dirt, 0.0, 0.96);
+    o.dirt = grime(rp);
     o.seam = seam;
     return o;
 }
@@ -221,17 +272,63 @@ fn clearcoat(base: vec3<f32>, dirt: f32, N: vec3<f32>, V: vec3<f32>, sun: vec3<f
     let L = g.sun_dir.xyz;
     let nl = max(dot(N, L), 0.0);
     let nv = max(dot(N, V), 0.0);
-    // fresh mud is darker than dust and still has a damp sheen
+    // fresh mud is darker than dust and still has a damp sheen; water darkens the dirt and glazes
+    // everything over
     let mud = clamp(g.car_color.w * 1.5, 0.0, 1.0);
-    let gloss = 1.0 - dirt * (1.0 - 0.35 * mud);
-    let fres = (0.035 + 0.80 * pow(1.0 - nv, 5.0)) * gloss * gloss;
-    let albedo = mix(base, mix(vec3<f32>(0.112, 0.087, 0.044), vec3<f32>(0.062, 0.043, 0.024), mud), dirt);
+    let wet = g.lamp_d.w;
+    let gloss = mix(1.0 - dirt * (1.0 - 0.35 * mud), 1.0 - 0.25 * dirt, wet);
+    let fres = (0.035 + 0.03 * wet + 0.80 * pow(1.0 - nv, 5.0)) * gloss * gloss;
+    let grit = mix(vec3<f32>(0.112, 0.087, 0.044), vec3<f32>(0.062, 0.043, 0.024), mud) * (1.0 - 0.45 * wet);
+    let albedo = mix(base * (1.0 - 0.10 * wet), grit, dirt);
     let spec = ggx(N, V, L, 0.10, 0.04) * 0.55 * gloss + ggx(N, V, L, 0.38, 0.04) * 0.20 * gloss * gloss;
     return albedo * (sun * nl + amb) * (1.0 - fres) + env(reflect(-V, N)) * fres * mix(0.4, 1.0, ao) + min(sun * spec, vec3<f32>(9.0));
 }
 
+/// Planar mapping for water drops: the axis the panel faces most decides the plane.
+fn drop_uv(p: vec3<f32>, n: vec3<f32>) -> vec2<f32> {
+    let a = abs(n);
+    if (a.y > a.x && a.y > a.z) { return p.xz; }
+    if (a.x > a.z) { return p.zy; }
+    return p.xy;
+}
+
+/// Water drops on a panel: xy = slope of the drop's surface in drop_uv space, z = 1 on a drop.
+/// More drops the wetter it is; on upright panels they are stretched and some run down.
+fn droplets(uv: vec2<f32>, upright: f32, wet: f32, t: f32) -> vec3<f32> {
+    var o = vec3<f32>(0.0);
+    for (var layer = 0; layer < 2; layer++) {
+        let sc = select(17.0, 29.0, layer == 1);
+        var q = uv * sc;
+        q.y *= mix(1.0, 0.55, upright);
+        let cell = floor(q);
+        let h = hash21(cell + f32(layer) * 17.0);
+        if (h > wet * 0.6) { continue; }
+        let h2 = hash21(cell * 1.7 + vec2<f32>(3.1, 8.3));
+        let run = upright * step(0.72, h2) * fract(t * 0.3 * (0.5 + h) + h * 7.0);
+        let c = vec2<f32>(0.25 + 0.5 * h2, mix(0.25 + 0.5 * fract(h * 13.1), 0.12, run));
+        let r = 0.13 + 0.20 * fract(h * 71.0);
+        var d = (fract(q) - c) / r;
+        d.y *= mix(1.0, 0.7, run);
+        let l2 = dot(d, d);
+        if (l2 < 1.0) {
+            o = vec3<f32>(o.xy + d / max(sqrt(1.0 - l2), 0.2) * 0.45, 1.0);
+        }
+    }
+    return o;
+}
+
 @fragment
 fn fs_mesh(in: MOut) -> @location(0) vec4<f32> {
+    // water on our own car (not ghosts: tint.w < 0); worked out before any branching so the
+    // screen-space derivatives stay valid
+    let wet = select(0.0, g.lamp_d.w, in.tint.w > -0.5);
+    let on = normalize(in.onrm);
+    let duv = drop_uv(in.opos, on);
+    let dp1 = dpdx(in.wpos);
+    let dp2 = dpdy(in.wpos);
+    let du1 = dpdx(duv);
+    let du2 = dpdy(duv);
+    let wpx = length(fwidth(in.wpos));
     // paint carries its position in col.rgb, so this is metres per pixel on the panel
     let px = max(length(fwidth(in.col.rgb)) * 0.75, 1e-4);
     let N = normalize(in.nrm);
@@ -249,15 +346,28 @@ fn fs_mesh(in: MOut) -> @location(0) vec4<f32> {
     let lamp = lamps(in.tint.w);
     var col = vec3<f32>(0.0);
     var alpha = 1.0;
+    // drops bend the normal: a cotangent frame from the derivatives taken above
+    var Nw = N;
+    let wet_mat = mid == 0 || mid == 1 || mid == 8;
+    if (wet > 0.02 && wet_mat) {
+        let dr = droplets(duv, 1.0 - abs(on.y), wet, g.eye.w) * (1.0 - smoothstep(0.006, 0.02, wpx));
+        let p2 = cross(dp2, N);
+        let p1 = cross(N, dp1);
+        let T = p2 * du1.x + p1 * du2.x;
+        let B = p2 * du1.y + p1 * du2.y;
+        let inv = inverseSqrt(max(max(dot(T, T), dot(B, B)), 1e-12));
+        Nw = normalize(N + (T * dr.x + B * dr.y) * inv * 0.9);
+    }
     switch mid {
         case 0: {
-            let k = livery(in.col.rgb, normalize(in.onrm), px, rich(in.tint.rgb));
-            col = clearcoat(k.base, k.dirt, N, V, sun, amb, ao) * (1.0 - 0.85 * k.seam);
+            let k = livery(in.col.rgb, on, px, rich(in.tint.rgb));
+            col = clearcoat(k.base, k.dirt, Nw, V, sun, amb, ao) * (1.0 - 0.85 * k.seam);
         }
         case 1: {
-            let fr = clamp(0.05 + 0.75 * pow(1.0 - nv, 4.0), 0.0, 1.0);
+            let nvw = max(dot(Nw, V), 0.0);
+            let fr = clamp(0.05 + 0.75 * pow(1.0 - nvw, 4.0), 0.0, 1.0);
             alpha = 0.58 + 0.42 * fr;
-            col = (vec3<f32>(0.006, 0.008, 0.010) * (sun * nl + amb) + env(R) * fr + min(sun * ggx(N, V, L, 0.07, 0.04), vec3<f32>(10.0))) / alpha;
+            col = (vec3<f32>(0.006, 0.008, 0.010) * (sun * nl + amb) + env(reflect(-V, Nw)) * fr + min(sun * ggx(Nw, V, L, 0.07, 0.04), vec3<f32>(10.0))) / alpha;
             // cracked glass after a big hit: wandering lines that catch the light
             let dmg = g.shadow_b.x;
             if (dmg > 0.25 && in.tint.w > -0.5) {
@@ -294,7 +404,8 @@ fn fs_mesh(in: MOut) -> @location(0) vec4<f32> {
             col += shine;
         }
         case 4: {
-            col = in.col.rgb * (sun * nl + amb) + sun * ggx(N, V, L, 0.75, 0.04) * 0.25;
+            let tw = select(0.0, g.lamp_d.w, in.tint.w > -0.5);
+            col = in.col.rgb * (1.0 - 0.3 * tw) * (sun * nl + amb) + sun * ggx(N, V, L, mix(0.75, 0.32, tw), 0.04) * mix(0.25, 0.6, tw) + env(R) * tw * 0.06 * pow(1.0 - nv, 3.0);
         }
         case 5: {
             let alb = in.col.rgb;
@@ -310,7 +421,7 @@ fn fs_mesh(in: MOut) -> @location(0) vec4<f32> {
             let fres = 0.04 + 0.96 * pow(1.0 - nv, 5.0);
             col = base * (sun * nl + amb + hl) + sun * ggx(N, V, L, 0.6, 0.04) * 0.25 + env(R) * fres * 0.1;
         }
-        case 8: { col = clearcoat(in.col.rgb, smoothstep(0.5, 0.1, up) * 0.4, N, V, sun, amb, ao); }
+        case 8: { col = clearcoat(in.col.rgb, smoothstep(0.5, 0.1, up) * 0.4, Nw, V, sun, amb, ao); }
         case 9: { col = in.col.rgb * (sun * nl + amb * 1.1) + sun * ggx(N, V, L, 0.6, 0.04) * 0.1; }
         case 10: { col = clearcoat(in.col.rgb, 0.35, N, V, sun, amb * 0.6, ao); }
         case 11: {
