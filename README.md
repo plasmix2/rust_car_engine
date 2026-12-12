@@ -9,7 +9,11 @@ A rally driving game for Windows written in Rust with wgpu. The physics, graphic
 - Title screen, main menu, pause and settings menus in a Forza Horizon style, with animated icons,
   gradients and full mouse support
 - Six stages to pick from (pine forest, ridge, sunset tarmac, midnight woods, storm, frozen pass)
-- Garage: choose the car and its paint
+- Stages that look and drive differently: rolling hills, sharp mountain ridges with big drops,
+  runs of hairpins, rivers crossed on bridges, and tunnels through the hills on Ridge Sprint,
+  Midnight Woods and Frozen Pass
+- Garage: choose the car and its paint, and tune it (suspension, gearing, differentials) with a
+  line from each setting to its part on the car
 - Two modes: **Time Attack** (timer, pace notes, best-lap ghost) and **Free Roam** (just drive)
 - Graphics presets: Potato, Performance, Balanced (default), Quality, Ultra. All but Ultra lower the 3D
   resolution automatically when the frame rate drops below about 40, and the HUD always stays sharp
@@ -28,10 +32,6 @@ A rally driving game for Windows written in Rust with wgpu. The physics, graphic
 
 ## Planned
 
-- Stages that look and drive differently from each other: real hills and valleys, bridges, river
-  crossings, hairpins and tunnels, not just a new seed
-- Car tuning screen (suspension, gearing, differentials) with a line to each part on the car
-- Paint swatches drawn as 3D spheres
 - Better car physics and more tarmac sounds
 
 ## Install

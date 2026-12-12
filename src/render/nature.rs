@@ -1,6 +1,6 @@
 //! Outdoor scene data: physically based sky table, terrain mesh, low-poly trees, rocks, grass.
 use bytemuck::{Pod, Zeroable};
-use glam::{Mat4, Quat, Vec3, Vec4};
+use glam::{Mat4, Quat, Vec2, Vec3, Vec4};
 
 use super::geom::{Instance, MeshBuilder, Vertex, M_PROP, M_WATER};
 use crate::world::{World, CELL, HALF_EXTENT, N, ROAD_HALF_WIDTH};
@@ -471,6 +471,8 @@ pub fn build_plants(w: &World) -> Vec<Species> {
         let (a, b) = (w.centerline[i], w.centerline[(i + 1) % n]);
         let dir = (b - a).normalize();
         let side = Vec3::new(-dir.z, 0.0, dir.x).normalize();
+        // nothing grows inside a tunnel, nor on the rock round its bore
+        let bored = w.tunnels.iter().any(|t| (i + n + 1 - t.start) % n < t.len + 2);
         let place = |off: f32, along: f32| {
             let p = a + side * off + dir * along;
             let gi = ((p.x + HALF_EXTENT) / CELL).round().clamp(0.0, (N - 1) as f32) as usize;
@@ -482,7 +484,7 @@ pub fn build_plants(w: &World) -> Vec<Species> {
                 let off = ROAD_HALF_WIDTH + 0.6 + 20.0 * rng.f().powf(1.6);
                 let (p, d) = place(s * off, rng.r(0.0, 2.0));
                 let patch = crate::world::fbm(p.x * 0.3, p.z * 0.3, 77, 2);
-                if d < ROAD_HALF_WIDTH + 0.5 + patch * 1.3 {
+                if d < ROAD_HALF_WIDTH + 0.5 + patch * 1.3 || (bored && off < crate::world::TUNNEL_SLOT + 1.5) {
                     continue;
                 }
                 let dry = crate::world::fbm(p.x * 0.05, p.z * 0.05, 5, 2);
@@ -544,8 +546,8 @@ pub fn stage_instances(w: &World) -> (Vec<Instance>, Vec<Instance>) {
         let s = if turn > 0.06 { -1.0 } else if turn < -0.06 { 1.0 } else if i % 24 == 0 { 1.0 } else { continue };
         let q = p + side * (s * (ROAD_HALF_WIDTH + 1.0));
         let yaw = (-d.x).atan2(-d.z);
-        // bridges have railings instead
-        if w.deck_height(p.x, p.z).is_some() || w.river_dist(q.x, q.z) < 24.0 {
+        // bridges have railings instead, and tunnels walls
+        if w.deck_height(p.x, p.z).is_some() || w.river_dist(q.x, q.z) < 24.0 || w.tunnels.iter().any(|t| (i + n + 6 - t.start) % n < t.len + 12) {
             continue;
         }
         posts.push(Instance::new(Mat4::from_rotation_translation(Quat::from_rotation_y(yaw), Vec3::new(q.x, w.height(q.x, q.z) - 0.1, q.z)), white));
@@ -553,6 +555,114 @@ pub fn stage_instances(w: &World) -> (Vec<Instance>, Vec<Instance>) {
     let (p, d) = frame(crate::world::GATE_INDEX);
     let gate = Instance::new(Mat4::from_rotation_translation(Quat::from_rotation_y((-d.x).atan2(-d.z)), p), white);
     (posts, vec![gate])
+}
+
+/// Cross-section of a tunnel: (across, up) from the road centre, left wall foot, round the arched
+/// roof, to the right wall foot.
+fn tunnel_profile() -> Vec<Vec2> {
+    use crate::world::{TUNNEL_CROWN, TUNNEL_HALF, TUNNEL_WALL};
+    let mut v = vec![Vec2::new(-TUNNEL_HALF, -0.5)];
+    for k in 0..=12 {
+        let a = std::f32::consts::PI * (1.0 - k as f32 / 12.0);
+        v.push(Vec2::new(TUNNEL_HALF * a.cos(), TUNNEL_WALL + (TUNNEL_CROWN - TUNNEL_WALL) * a.sin()));
+    }
+    v.push(Vec2::new(TUNNEL_HALF, -0.5));
+    v
+}
+
+/// Height of a tunnel's opening above the road, `u` metres across from its centre.
+fn tunnel_arch(u: f32) -> f32 {
+    use crate::world::{TUNNEL_CROWN, TUNNEL_HALF, TUNNEL_WALL};
+    TUNNEL_WALL + (TUNNEL_CROWN - TUNNEL_WALL) * (1.0 - (u / TUNNEL_HALF).powi(2)).max(0.0).sqrt()
+}
+
+/// A tunnel: the lined bore, a stone portal at each end, and the hillside that roofs it over.
+fn build_tunnel(mb: &mut MeshBuilder, t: &crate::world::Tunnel, snow: bool) {
+    use crate::world::{TUNNEL_HALF, TUNNEL_SLOT};
+    let p = &t.path;
+    let side = |i: usize| {
+        let f = (p[(i + 1).min(p.len() - 1)] - p[i.saturating_sub(1)]) * Vec3::new(1.0, 0.0, 1.0);
+        Vec3::new(-f.z, 0.0, f.x).normalize_or_zero()
+    };
+    let up = Vec3::Y;
+    let prof = tunnel_profile();
+    let (soot, lining, kerb) = ([0.05, 0.048, 0.045], [0.15, 0.145, 0.135], [0.26, 0.25, 0.23]);
+    for i in 0..p.len() - 1 {
+        let (sa, sc) = (side(i), side(i + 1));
+        let at = |c: Vec3, s: Vec3, q: Vec2| c + s * q.x + up * q.y;
+        for k in 0..prof.len() - 1 {
+            let (q0, q1) = (prof[k], prof[k + 1]);
+            // normals point in, towards the road
+            let inward = |q: Vec2, s: Vec3| {
+                let d = if q.y < crate::world::TUNNEL_WALL + 0.01 { Vec2::new(-q.x.signum(), 0.0) } else { -Vec2::new(q.x / TUNNEL_HALF.powi(2), (q.y - crate::world::TUNNEL_WALL) / (crate::world::TUNNEL_CROWN - crate::world::TUNNEL_WALL).powi(2)).normalize() };
+                (s * d.x + up * d.y).normalize_or_zero()
+            };
+            let c = if q0.y.min(q1.y) < 0.9 { kerb } else if q0.y.max(q1.y) > crate::world::TUNNEL_WALL + 0.6 { soot } else { lining };
+            let (n0, n1) = (inward(q0, sa), inward(q1, sa));
+            mb.quad([at(p[i], sa, q0), at(p[i + 1], sc, q0), at(p[i + 1], sc, q1), at(p[i], sa, q1)], [n0, inward(q0, sc), inward(q1, sc), n1], c, M_PROP);
+        }
+        // a lamp every 12 m along the roof
+        if i % 6 == 3 {
+            let top = p[i] + up * (crate::world::TUNNEL_CROWN - 0.12);
+            let f = (p[i + 1] - p[i]).normalize_or_zero();
+            mb.add_box(top, Vec3::new(0.18, 0.06, 0.5), Quat::from_rotation_arc(Vec3::Z, f), [0.9, 0.85, 0.7], M_PROP);
+        }
+    }
+    // the hillside over the bore
+    let ground = if snow { [0.82, 0.84, 0.88] } else { [0.085, 0.095, 0.032] };
+    let rows = &t.cover;
+    let cols = rows[0].len();
+    let nrm = |r: usize, c: usize| {
+        let a = rows[r.saturating_sub(1)][c] - rows[(r + 1).min(rows.len() - 1)][c];
+        let b = rows[r][c.saturating_sub(1)] - rows[r][(c + 1).min(cols - 1)];
+        let n = a.cross(b).normalize_or_zero();
+        if n.y < 0.0 { -n } else { n }
+    };
+    for r in 0..rows.len() - 1 {
+        for c in 0..cols - 1 {
+            let q = [rows[r][c], rows[r + 1][c], rows[r + 1][c + 1], rows[r][c + 1]];
+            mb.quad(q, [nrm(r, c), nrm(r + 1, c), nrm(r + 1, c + 1), nrm(r, c + 1)], ground, M_PROP);
+            // and its underside, so it shades the road whichever faces the shadow pass draws
+            mb.quad(q.map(|v| v - Vec3::Y * 0.3), [-Vec3::Y; 4], soot, M_PROP);
+        }
+    }
+    // portals: a stone headwall up to the hillside, with the arch cut out of it
+    let stone = [0.13, 0.12, 0.105];
+    for (end, row, out) in [(0, &rows[0], -1.0f32), (p.len() - 1, &rows[rows.len() - 1], 1.0)] {
+        let s = side(end);
+        // (s.z, -s.x) is the way the road runs; the wall faces out of the tunnel
+        let face = (Vec3::new(s.z, 0.0, -s.x) * out).normalize_or_zero();
+        let base = p[end];
+        let reach = TUNNEL_SLOT + 1.5;
+        // top of the wall: the hillside along the row, a little proud of it
+        let top = |u: f32| {
+            let f = ((u / reach + 1.0) * 0.5 * (cols - 1) as f32).clamp(0.0, (cols - 1) as f32 - 1e-3);
+            let k = f as usize;
+            row[k].y + (row[k + 1].y - row[k].y) * f.fract() + 0.4
+        };
+        let mut us: Vec<f32> = (0..=8).map(|k| -reach + (reach - TUNNEL_HALF) * k as f32 / 8.0).collect();
+        us.extend((1..24).map(|k| -TUNNEL_HALF + 2.0 * TUNNEL_HALF * k as f32 / 24.0));
+        us.extend((0..=8).map(|k| TUNNEL_HALF + (reach - TUNNEL_HALF) * k as f32 / 8.0));
+        let fr = base + face * 0.05;
+        for pair in us.windows(2) {
+            let (u0, u1) = (pair[0], pair[1]);
+            let inside = (u0 + u1).abs() * 0.5 < TUNNEL_HALF;
+            let lo = |u: f32| if inside { tunnel_arch(u) } else { -0.6 };
+            let pt = |u: f32, y: f32| fr + s * u + up * y;
+            mb.quad([pt(u0, lo(u0)), pt(u1, lo(u1)), pt(u1, top(u1)), pt(u0, top(u0))], [face; 4], stone, M_PROP);
+        }
+        // a lighter ring of dressed stone round the arch, and a cap along the top
+        let prof_arch = &prof[1..prof.len() - 1];
+        for q in prof_arch.windows(2) {
+            let a = fr + face * 0.12 + s * q[0].x + up * q[0].y;
+            let b = fr + face * 0.12 + s * q[1].x + up * q[1].y;
+            mb.beam(a, b, 0.22, [0.30, 0.28, 0.25], M_PROP);
+        }
+        for pair in us.windows(2).step_by(2) {
+            let (a, b) = (fr + s * pair[0] + up * top(pair[0]), fr + s * pair[1] + up * top(pair[1]));
+            mb.beam(a, b, 0.25, [0.22, 0.21, 0.19], M_PROP);
+        }
+    }
 }
 
 /// Bridges and rivers, in world space.
@@ -603,6 +713,9 @@ pub fn build_structures(w: &World) -> MeshBuilder {
                 }
             }
         }
+    }
+    for t in &w.tunnels {
+        build_tunnel(&mut mb, t, w.snow);
     }
     for run in &w.water {
         for pair in run.windows(2) {

@@ -710,3 +710,63 @@ fn can_drive_out_of_its_own_holes() {
         assert!(v.pos.distance(start) > 4.0, "stuck");
     }
 }
+
+/// The automatic driver goes through every tunnel at speed without touching its walls, and a car
+/// steered into a wall is stopped by it.
+#[test]
+fn drives_through_the_tunnels() {
+    let def = rally();
+    for st in crate::stages::STAGES.iter().filter(|s| s.tunnels > 0) {
+        let w = crate::world::World::generate_with(st.seed, st.layout());
+        let n = w.centerline.len();
+        for tn in &w.tunnels {
+            let (p, r) = w.pose_at(tn.start + n - 40);
+            let mut v = Vehicle::new(&def, p);
+            v.place(p, r);
+            let (mut idx, mut t, mut hit, mut max_off) = ((tn.start + n - 40) % n, 0.0f32, 0.0f32, 0.0f32);
+            while (idx + n - tn.start) % n < tn.len + 20 || (idx + n - tn.start) % n > n / 2 {
+                let s = v.state();
+                let dist = |i: usize| { let c = w.centerline[i % n]; Vec3::new(c.x - s.pos.x, 0.0, c.z - s.pos.z).length() };
+                while dist(idx + 1) < dist(idx) { idx = (idx + 1) % n; }
+                let c = w.centerline[(idx + 4 + (s.speed_kmh / 3.6 * 0.4) as usize) % n];
+                let local = s.rot.inverse() * (c - s.pos);
+                let err = 75.0 - s.speed_kmh;
+                let inp = Input { throttle: (err * 0.1).clamp(0.0, 1.0), brake: (-err * 0.05).clamp(0.0, 1.0), steer: (local.x.atan2(-local.z) * 3.0).clamp(-1.0, 1.0), ..Default::default() };
+                for _ in 0..10 {
+                    v.step(DT, &inp, &w);
+                    let near: Vec<_> = w.solids_near(v.pos.x, v.pos.z).copied().collect();
+                    v.collide(near.iter());
+                    hit = hit.max(v.impact);
+                    t += DT;
+                }
+                if tn.contains(idx, n) { max_off = max_off.max(dist(idx)); }
+                assert!(finite(&v) && t < 60.0, "{}: stuck before the tunnel exit", st.name);
+            }
+            println!("{}: through the tunnel in {t:.1} s, {:.0} km/h, {max_off:.1} m off centre, hardest knock {hit:.1} m/s", st.name, v.state().speed_kmh);
+            assert!(hit < 1.0, "{}: hit the tunnel", st.name);
+            assert!((v.quat * Vec3::Y).y > 0.9);
+
+            // straight into the wall halfway along
+            let mid = tn.start + tn.len / 2;
+            let (p, r) = w.pose_at(mid);
+            let mut v = Vehicle::new(&def, p);
+            v.place(p, r * Quat::from_rotation_y(1.2));
+            set_speed(&mut v, 12.0, 2);
+            let mut furthest = 0.0f32;
+            for _ in 0..3000 {
+                v.step(DT, &Input::default(), &w);
+                let near: Vec<_> = w.solids_near(v.pos.x, v.pos.z).copied().collect();
+                v.collide(near.iter());
+                // sideways from the road, wherever along the tunnel the car has slid to
+                let off = tn.path.windows(2).map(|q| {
+                    let (a, d) = (glam::Vec2::new(q[0].x, q[0].z), glam::Vec2::new(q[1].x - q[0].x, q[1].z - q[0].z));
+                    let p = glam::Vec2::new(v.pos.x, v.pos.z);
+                    (p - (a + d * ((p - a).dot(d) / d.length_squared()).clamp(0.0, 1.0))).length()
+                }).fold(f32::MAX, f32::min);
+                furthest = furthest.max(off);
+            }
+            println!("  into the wall: got {furthest:.1} m from the centre");
+            assert!(furthest < crate::world::TUNNEL_HALF + 0.5, "{}: drove through the tunnel wall", st.name);
+        }
+    }
+}
