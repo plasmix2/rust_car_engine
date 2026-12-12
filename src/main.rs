@@ -1772,7 +1772,7 @@ impl Game {
         self.throttle = approach(self.throttle, k.throttle as u8 as f32, 5.0, 8.0, dt);
         self.brake = approach(self.brake, k.brake as u8 as f32, 6.0, 10.0, dt);
         let steer_target = k.right as i32 as f32 - k.left as i32 as f32;
-        self.steer = approach(self.steer, steer_target, 3.5, 6.0, dt);
+        self.steer = approach(self.steer, steer_target, 4.5, 7.0, dt);
         let mut input = Input {
             throttle: self.throttle.max(self.pad.throttle),
             brake: self.brake.max(self.pad.brake),
