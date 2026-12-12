@@ -30,6 +30,8 @@ pub enum Hit {
     TuneArrow(u8, bool),
     /// a button on the stage map
     Map(u8),
+    /// music card: 0 previous, 1 play / pause, 2 next
+    Media(u8),
 }
 
 pub const TABS: [&str; 4] = ["HOME", "STAGES", "GARAGE", "SETTINGS"];
@@ -73,9 +75,13 @@ pub(super) struct Ui<'a> {
     pub b: &'a mut HudBuilder,
     pub hits: &'a mut Vec<([f32; 4], Hit)>,
     pub anim: &'a mut HashMap<Hit, f32>,
+    /// per-widget animation clocks that can speed up and slow down smoothly
+    pub clocks: &'a mut HashMap<Hit, f32>,
     /// sliding underline under the tabs: (x, width)
     pub tab_slide: &'a mut [f32; 2],
     pub hover: Option<Hit>,
+    /// mouse wheel notches since the last frame (up is positive), for lists that scroll
+    pub wheel: f32,
     pub t: f32,
     pub dt: f32,
     pub u: f32,
@@ -101,6 +107,14 @@ impl Ui<'_> {
         *v += (on as u8 as f32 - *v) * k;
         *v
     }
+    /// A clock that runs at `rate` seconds per second. Animations whose speed changes (an icon
+    /// that livens up on hover) must use this: `time * rate` would jump by `time * Δrate`, and
+    /// minutes into a session that throws the icon through hundreds of cycles in one hover.
+    fn clock(&mut self, id: Hit, rate: f32) -> f32 {
+        let v = self.clocks.entry(id).or_insert(self.t);
+        *v += self.dt * rate;
+        *v
+    }
 
     /// Darkens the scene behind a menu: heavier on the left and at the bottom, with a slow sweep of light.
     fn backdrop(&mut self, s: f32) {
@@ -122,8 +136,14 @@ impl Ui<'_> {
     /// Logo block on the left, tabs on the right with a sliding underline.
     fn header(&mut self, title: &str, sub: &str, tab: Option<usize>) {
         let u = self.u;
-        let lx = 90.0 * u;
-        para(self.b, lx, 64.0 * u, 8.0 * u, 92.0 * u, 0.0, ACC, ORANGE);
+        let mut lx = 90.0 * u;
+        if title == "APEX RALLY" {
+            // the main menu wears the emblem where other pages have the orange bar
+            logo_mark(self.b, lx + 40.0 * u, 108.0 * u, 46.0 * u, 1.0);
+            lx += 70.0 * u;
+        } else {
+            para(self.b, lx, 64.0 * u, 8.0 * u, 92.0 * u, 0.0, ACC, ORANGE);
+        }
         it(self.b, lx + 30.0 * u, 92.0 * u, 56.0 * u, title, TEXT, Align::Left, false, u);
         st(self.b, lx + 32.0 * u, 138.0 * u, 22.0 * u, sub, ACC, Align::Left, false, 0.08, u);
         let Some(active) = tab else { return };
@@ -262,13 +282,18 @@ pub(super) fn title(ui: &mut Ui) {
     *intro = (*intro + ui.dt * 1.6).min(1.0);
     let e = 1.0 - (1.0 - *intro).powi(3);
     let off = (1.0 - e) * -80.0 * u;
-    para(b, lx + off, ly - 120.0 * u, 12.0 * u, 200.0 * u, 0.0, ACC, ORANGE);
-    it(b, lx + 44.0 * u + off, ly - 40.0 * u, 150.0 * u, "APEX", alpha(TEXT, e), Align::Left, false, u);
-    it(b, lx + 44.0 * u + off * 1.4, ly + 70.0 * u, 96.0 * u, "RALLY", alpha(ACC, e), Align::Left, false, u);
+    // the emblem pops in (a little overshoot), the words slide in behind it
+    let ib = (*intro * 1.25).min(1.0);
+    let pop = 1.0 + 2.70158 * (ib - 1.0).powi(3) + 1.70158 * (ib - 1.0).powi(2);
+    let mark_s = 118.0 * u;
+    logo_mark(b, lx + mark_s * 0.87, ly - 20.0 * u, mark_s * pop.max(0.0), ib);
+    let tx = lx + mark_s * 1.74 + 36.0 * u;
+    it(b, tx + off, ly - 40.0 * u, 150.0 * u, "APEX", alpha(TEXT, e), Align::Left, false, u);
+    it(b, tx + off * 1.4, ly + 70.0 * u, 96.0 * u, "RALLY", alpha(ACC, e), Align::Left, false, u);
     // shine sliding over the logo every few seconds
     let sp = (t * 0.33).fract();
     if sp < 0.35 {
-        let sx = lx + (sp / 0.35) * 760.0 * u - 120.0 * u;
+        let sx = lx + (sp / 0.35) * 980.0 * u - 120.0 * u;
         let c0 = [1.0, 1.0, 1.0, 0.0];
         let c1 = [1.0, 1.0, 1.0, 0.16];
         b.quad([[sx, ly - 130.0 * u], [sx + 40.0 * u, ly - 130.0 * u], [sx - 40.0 * u, ly + 110.0 * u], [sx - 80.0 * u, ly + 110.0 * u]], [c0, c1, c1, c0]);
@@ -317,8 +342,10 @@ pub(super) fn home(ui: &mut Ui, tiles: &[Tile], sel: usize, sub: &str) {
         let (rx, ry, rw, rh) = rects[i];
         ui.hit(rx, ry, rw, rh, id);
         let on = ui.ease(id, i == sel, 12.0);
+        let phase = ui.clock(id, 1.0 + 2.5 * on);
+        let stripes = ui.clock(Hit::Tile(100 + i as u8), 12.0 + 50.0 * on);
         let (x, y, cw, chh) = ui.card_frame(rx, ry, rw, rh, on);
-        tile_art(ui.b, x, y, cw, chh, tile.color, tile.icon, ui.t, u, on);
+        tile_art(ui.b, x, y, cw, chh, tile.color, tile.icon, ui.t, [phase, stripes], u, on);
         ui.sheen(x, y, cw, chh, on);
         // caption band
         let band = 92.0 * u;
@@ -338,7 +365,8 @@ pub(super) fn home(ui: &mut Ui, tiles: &[Tile], sel: usize, sub: &str) {
 
 /// Placeholder picture for a menu card: a shifting gradient, speed stripes, hills and an animated icon.
 /// `on` (0..1) is how highlighted the card is; icons move faster and further when it is.
-fn tile_art(b: &mut HudBuilder, x: f32, y: f32, w: f32, h: f32, c: Col, icon: u8, time: f32, u: f32, on: f32) {
+/// `clocks` are the card's own icon and stripe clocks, which run faster while it is highlighted.
+fn tile_art(b: &mut HudBuilder, x: f32, y: f32, w: f32, h: f32, c: Col, icon: u8, time: f32, clocks: [f32; 2], u: f32, on: f32) {
     let dark = [c[0] * 0.22, c[1] * 0.22, c[2] * 0.30, 1.0];
     let light = mix(c, WHITE, 0.30 + 0.10 * on);
     let mid = mix(c, dark, 0.35);
@@ -348,7 +376,7 @@ fn tile_art(b: &mut HudBuilder, x: f32, y: f32, w: f32, h: f32, c: Col, icon: u8
     // diagonal stripes drifting, faster when highlighted
     let n = 7;
     let sw = w / n as f32;
-    let drift = (time * (12.0 + 50.0 * on) * u) % (sw * 2.0);
+    let drift = (clocks[1] * u) % (sw * 2.0);
     for k in -1..n + 1 {
         let sx = x + k as f32 * sw * 2.0 + drift;
         let (a, bb) = (sx.clamp(x, x + w), (sx + sw * 0.6).clamp(x, x + w));
@@ -369,14 +397,14 @@ fn tile_art(b: &mut HudBuilder, x: f32, y: f32, w: f32, h: f32, c: Col, icon: u8
     }
     let (cx, cy) = (x + w * 0.5, y + h * 0.40);
     let r = (h.min(w) * 0.20).max(18.0 * u) * (1.0 + 0.08 * on);
-    icon_draw(b, icon, cx, cy, r, time, on);
+    icon_draw(b, icon, cx, cy, r, clocks[0], on);
 }
 
-/// The animated icons. 0 stopwatch, 1 free roam, 2 settings, 3 controls, 4 quit, 5 garage, 6 stages, 7 multiplayer.
+/// The animated icons, driven by `t` (the card's clock, already sped up when highlighted).
+/// 0 stopwatch, 1 free roam, 2 settings, 3 controls, 4 quit, 5 garage, 6 stages, 7 multiplayer.
 fn icon_draw(b: &mut HudBuilder, icon: u8, cx: f32, cy: f32, r: f32, t: f32, on: f32) {
     let ic = [1.0, 1.0, 1.0, 0.94];
     let ic2 = [1.0, 1.0, 1.0, 0.6];
-    let speed = 1.0 + 2.5 * on;
     // a soft glow behind the icon when highlighted
     if on > 0.01 {
         b.disc_g(cx, cy, r * 1.9, [1.0, 1.0, 1.0, 0.16 * on], [1.0, 1.0, 1.0, 0.0]);
@@ -384,7 +412,7 @@ fn icon_draw(b: &mut HudBuilder, icon: u8, cx: f32, cy: f32, r: f32, t: f32, on:
     match icon {
         // stopwatch: hand sweeps, a progress arc fills, the button clicks down each lap
         0 => {
-            let lap = (t * 0.25 * speed).fract();
+            let lap = (t * 0.25).fract();
             b.ring(cx, cy, r * 0.82, r, ic);
             let press = if lap < 0.08 { r * 0.08 } else { 0.0 };
             b.rect(cx - r * 0.14, cy - r * 1.32 + press, r * 0.28, r * 0.26, ic);
@@ -396,13 +424,13 @@ fn icon_draw(b: &mut HudBuilder, icon: u8, cx: f32, cy: f32, r: f32, t: f32, on:
         }
         // free roam: hills, a sun that bobs, clouds drifting, a road winding off
         1 => {
-            let sy = cy - r * 0.55 + (t * 1.2 * speed).sin() * r * 0.08;
+            let sy = cy - r * 0.55 + (t * 1.2).sin() * r * 0.08;
             b.disc_g(cx + r * 0.7, sy, r * 0.32, [1.0, 0.92, 0.55, 1.0], [1.0, 0.75, 0.2, 0.9]);
             b.tri([[cx - r * 1.3, cy + r * 0.7], [cx - r * 0.3, cy - r * 0.8], [cx + r * 0.6, cy + r * 0.7]], [ic; 3]);
             b.tri([[cx - r * 0.1, cy + r * 0.7], [cx + r * 0.7, cy - r * 0.3], [cx + r * 1.4, cy + r * 0.7]], [ic2; 3]);
             b.tri([[cx - r * 0.55, cy - r * 0.45], [cx - r * 0.3, cy - r * 0.8], [cx - r * 0.05, cy - r * 0.45]], [ACC; 3]);
             for k in 0..2 {
-                let cxk = cx - r * 1.4 + ((t * 0.12 * speed + k as f32 * 0.5).fract()) * r * 2.8;
+                let cxk = cx - r * 1.4 + ((t * 0.12 + k as f32 * 0.5).fract()) * r * 2.8;
                 let cyk = cy - r * (1.0 - k as f32 * 0.25);
                 b.disc(cxk, cyk, r * 0.16, [1.0, 1.0, 1.0, 0.75]);
                 b.disc(cxk + r * 0.18, cyk + r * 0.03, r * 0.13, [1.0, 1.0, 1.0, 0.75]);
@@ -411,13 +439,13 @@ fn icon_draw(b: &mut HudBuilder, icon: u8, cx: f32, cy: f32, r: f32, t: f32, on:
         }
         // settings: two cogs turning against each other
         2 => {
-            let a = t * 0.5 * speed;
+            let a = t * 0.5;
             cog(b, cx - r * 0.25, cy + r * 0.05, r * 0.85, 8, a, ic);
             cog(b, cx + r * 0.85, cy - r * 0.6, r * 0.45, 6, -a * 1.75 + 0.3, alpha(ACC, 0.95));
         }
         // controls: keys pressing down one after another
         3 => {
-            let k_on = ((t * 3.0 * speed) as i32).rem_euclid(6);
+            let k_on = ((t * 3.0) as i32).rem_euclid(6);
             let mut k = 0;
             for row in 0..3 {
                 for col in 0..4 - (row == 2) as i32 * 2 {
@@ -435,18 +463,18 @@ fn icon_draw(b: &mut HudBuilder, icon: u8, cx: f32, cy: f32, r: f32, t: f32, on:
         4 => {
             b.rrect_ring(cx - r * 0.9, cy - r * 0.9, r * 1.0, r * 1.8, r * 0.06, r * 0.14, ic);
             b.quad([[cx - r * 0.76, cy - r * 0.76], [cx - r * 0.2, cy - r * 0.6], [cx - r * 0.2, cy + r * 0.95], [cx - r * 0.76, cy + r * 0.76]], [ic2; 4]);
-            let s = ((t * 1.4 * speed).sin() * 0.5 + 0.5) * r * 0.5;
+            let s = ((t * 1.4).sin() * 0.5 + 0.5) * r * 0.5;
             let ax = cx + r * 0.05 + s;
             b.stroke([ax - r * 0.6, cy], [ax + r * 0.35, cy], r * 0.2, r * 0.2, ACC);
             b.tri([[ax + r * 0.25, cy - r * 0.38], [ax + r * 0.75, cy], [ax + r * 0.25, cy + r * 0.38]], [ACC; 3]);
         }
         // garage: a car bouncing on its springs, wheels spinning, speed lines behind
         5 => {
-            let bounce = (t * 5.0 * speed).sin() * r * 0.03 * (0.4 + on);
+            let bounce = (t * 5.0).sin() * r * 0.03 * (0.4 + on);
             let by = cy + r * 0.05 + bounce;
             for k in 0..3 {
                 let ly = by - r * 0.3 + k as f32 * r * 0.22;
-                let off = ((t * 1.5 * speed + k as f32 * 0.37).fract()) * r * 0.8;
+                let off = ((t * 1.5 + k as f32 * 0.37).fract()) * r * 0.8;
                 b.stroke([cx - r * 1.9 + off, ly], [cx - r * 1.35 + off, ly], r * 0.05, r * 0.05, [1.0, 1.0, 1.0, 0.5 * (0.3 + on)]);
             }
             b.rrect(cx - r * 1.25, by - r * 0.3, r * 2.5, r * 0.5, r * 0.18, ic);
@@ -458,7 +486,7 @@ fn icon_draw(b: &mut HudBuilder, icon: u8, cx: f32, cy: f32, r: f32, t: f32, on:
                 let wy = by + r * 0.22 - bounce;
                 b.disc(wx, wy, r * 0.3, [0.1, 0.1, 0.12, 1.0]);
                 b.disc(wx, wy, r * 0.17, [0.8, 0.82, 0.86, 1.0]);
-                let a = -t * 9.0 * speed;
+                let a = -t * 9.0;
                 for s in 0..3 {
                     let aa = a + s as f32 * TAU / 3.0;
                     b.stroke([wx, wy], pt(wx, wy, r * 0.16, aa), r * 0.05, r * 0.03, [0.3, 0.3, 0.33, 1.0]);
@@ -472,7 +500,7 @@ fn icon_draw(b: &mut HudBuilder, icon: u8, cx: f32, cy: f32, r: f32, t: f32, on:
             let fh = r * 1.2;
             let x0 = cx - r * 0.85;
             let y0 = cy - r * 0.95;
-            let wave = |i: f32| (t * 4.0 * speed - i * 1.1).sin() * r * 0.12 * (i / cols as f32);
+            let wave = |i: f32| (t * 4.0 - i * 1.1).sin() * r * 0.12 * (i / cols as f32);
             b.stroke([x0, y0 - r * 0.15], [x0, cy + r * 1.1], r * 0.1, r * 0.1, ic);
             for i in 0..cols {
                 for j in 0..rows {
@@ -482,7 +510,7 @@ fn icon_draw(b: &mut HudBuilder, icon: u8, cx: f32, cy: f32, r: f32, t: f32, on:
                     let ya = y0 + fj * fh / rows as f32;
                     let yb = y0 + (fj + 1.0) * fh / rows as f32;
                     let (wa, wb) = (wave(fi), wave(fi + 1.0));
-                    let shade = 0.85 + 0.15 * (t * 4.0 * speed - fi * 1.1).cos();
+                    let shade = 0.85 + 0.15 * (t * 4.0 - fi * 1.1).cos();
                     let c = if (i + j) % 2 == 0 { [shade, shade, shade, 0.96] } else { [0.08, 0.08, 0.1, 0.96] };
                     b.quad([[xa, ya + wa], [xb, ya + wb], [xb, yb + wb], [xa, yb + wa]], [c; 4]);
                 }
@@ -491,12 +519,12 @@ fn icon_draw(b: &mut HudBuilder, icon: u8, cx: f32, cy: f32, r: f32, t: f32, on:
         // multiplayer: two drivers side by side, signal rings pulsing out between them
         7 => {
             for k in 0..3 {
-                let f = (t * 0.6 * speed + k as f32 / 3.0).fract();
+                let f = (t * 0.6 + k as f32 / 3.0).fract();
                 b.ring(cx, cy - r * 0.55, r * (0.2 + f * 1.1), r * (0.28 + f * 1.1), alpha(ACC, 0.7 * (1.0 - f)));
             }
             for (dx, c) in [(-0.55f32, ic), (0.55, ic2)] {
                 let x = cx + dx * r;
-                let bob = (t * 2.0 * speed + dx * 3.0).sin() * r * 0.04;
+                let bob = (t * 2.0 + dx * 3.0).sin() * r * 0.04;
                 b.disc(x, cy - r * 0.05 + bob, r * 0.3, c);
                 b.arc(x, cy + r * 0.95, 0.0, r * 0.62, 0.0, PI, c);
             }
@@ -729,85 +757,139 @@ pub(super) fn garage(ui: &mut Ui, cars: &[CarCard], sel: usize, paints: &[Paint]
     ui.b.quad([[w * 0.40, 0.0], [w * 0.62, 0.0], [w * 0.62, h], [w * 0.40, h]], [[0.0, 0.0, 0.03, 0.80], [0.0, 0.0, 0.03, 0.0], [0.0, 0.0, 0.03, 0.0], [0.0, 0.0, 0.03, 0.85]]);
     ui.header("GARAGE", "Choose your car and paint", Some(2));
     let x0 = 90.0 * u;
-    let pw = 600.0 * u;
-    let mut y = 200.0 * u;
-    section(ui.b, x0, y, "CAR", row == 0, u);
-    y += 30.0 * u;
-    let rh = 84.0 * u;
+    let pw = (600.0 * u).min(w * 0.40 - x0 - 20.0 * u);
+
+    // Lay out from the bottom up so nothing runs into the key hints, then give the car list
+    // whatever height is left and let it scroll.
+    let bottom = h - 128.0 * u;
+    let (bw, bh) = (300.0 * u, 54.0 * u);
+    let setup_y = bottom - bh;
+    let r0 = 22.0 * u;
+    let paint_y = setup_y - 64.0 * u - r0;
+    let stat_rows = cars.get(sel).map_or(0, |c| c.stats.len().div_ceil(2));
+    let stats_y = paint_y - r0 - 52.0 * u - stat_rows as f32 * 50.0 * u;
+    let list_top = 230.0 * u;
+    let list_bot = stats_y - 28.0 * u;
+    let rh = 66.0 * u;
+    let row_h = rh - 8.0 * u;
+
+    // ---- car list
+    section(ui.b, x0, 200.0 * u, "CAR", row == 0, u);
+    let n = cars.len();
+    let view = (list_bot - list_top).max(rh);
+    let max_scroll = (n as f32 * rh - view + 10.0 * u).max(0.0);
+    // scroll target and position live in the anim map (in pixels at u = 1)
+    let (k_pos, k_tgt, k_sel) = (Hit::Car(250), Hit::Car(251), Hit::Car(252));
+    let mut tgt = *ui.anim.get(&k_tgt).unwrap_or(&0.0) * u;
+    tgt -= ui.wheel * rh * 0.75;
+    // the keyboard or a pad moved the selection: bring it into view
+    let last_sel = ui.anim.insert(k_sel, sel as f32);
+    if last_sel != Some(sel as f32) {
+        let sy = sel as f32 * rh;
+        if sy < tgt {
+            tgt = sy;
+        } else if sy + row_h > tgt + view {
+            tgt = sy + row_h - view;
+        }
+    }
+    let tgt = tgt.clamp(0.0, max_scroll);
+    ui.anim.insert(k_tgt, tgt / u);
+    let k = 1.0 - (-ui.dt * 16.0).exp();
+    let pos = {
+        let p = ui.anim.entry(k_pos).or_insert(tgt / u);
+        *p += (tgt / u - *p) * k;
+        *p * u
+    };
     for (i, c) in cars.iter().enumerate() {
+        let y = list_top + i as f32 * rh - pos;
+        // rows fade out as they slide past the top or bottom of the list
+        let a = ((y - list_top) / (row_h * 0.5) + 1.0).min((list_bot - (y + row_h)) / (row_h * 0.5) + 1.0).clamp(0.0, 1.0);
         let id = Hit::Car(i as u8);
-        ui.hit(x0, y, pw, rh - 10.0 * u, id);
-        let hv = ui.ease(id, ui.hovered(id), 14.0);
+        if a > 0.6 {
+            ui.hit(x0, y, pw, row_h, id);
+        }
+        let hv = ui.ease(id, ui.hovered(id) && i != sel, 14.0);
         let on = ui.ease(Hit::Car(100 + i as u8), i == sel, 12.0);
+        if a <= 0.0 {
+            continue;
+        }
         let b = &mut *ui.b;
-        b.rrect_g(x0, y, pw, rh - 10.0 * u, 6.0 * u, [1.0, 1.0, 1.0, 0.07 + 0.06 * hv], [1.0, 1.0, 1.0, 0.03 + 0.04 * hv]);
+        let lift = 6.0 * u * hv;
+        b.rrect_g(x0 + lift, y, pw - lift, row_h, 6.0 * u, [1.0, 1.0, 1.0, (0.07 + 0.07 * hv) * a], [1.0, 1.0, 1.0, (0.03 + 0.05 * hv) * a]);
         if on > 0.01 {
             let ww = pw * (0.3 + 0.7 * on);
-            b.quad([[x0, y], [x0 + ww, y], [x0 + ww, y + rh - 10.0 * u], [x0, y + rh - 10.0 * u]], [alpha(ACC, on), alpha(ORANGE, on), alpha(ORANGE, on), alpha(ACC, on)]);
+            b.rrect_g(x0, y, ww, row_h, 6.0 * u, alpha(ACC, on * a), alpha(ORANGE, on * a));
         }
-        let tc = mix(TEXT, DARK, on);
+        let tc = alpha(mix(TEXT, DARK, on), a);
         b.slant = 0.21;
-        b.text(x0 + 24.0 * u, y + 26.0 * u, 28.0 * u, &c.name, tc, Align::Left, false, 0.08);
+        b.text(x0 + 24.0 * u + lift, y + 22.0 * u, 25.0 * u, &c.name, tc, Align::Left, false, 0.08);
         b.slant = 0.0;
-        b.text(x0 + 26.0 * u, y + 54.0 * u, 17.0 * u, &c.sub, mix(DIM, [0.15, 0.12, 0.05, 1.0], on), Align::Left, false, 0.0);
+        b.text(x0 + 26.0 * u + lift, y + 44.0 * u, 15.0 * u, &c.sub, alpha(mix(DIM, [0.15, 0.12, 0.05, 1.0], on), a), Align::Left, false, 0.0);
         if on > 0.5 && row == 0 {
             let ax = x0 + pw - 30.0 * u;
-            let ay = y + (rh - 10.0 * u) * 0.5;
+            let ay = y + row_h * 0.5;
             for (dx, dir) in [(-34.0f32, -1.0f32), (0.0, 1.0)] {
                 let cx = ax + dx * u;
                 let sz = 8.0 * u;
-                b.tri([[cx - sz * 0.6 * dir, ay - sz], [cx + sz * 0.8 * dir, ay], [cx - sz * 0.6 * dir, ay + sz]], [DARK; 3]);
+                b.tri([[cx - sz * 0.6 * dir, ay - sz], [cx + sz * 0.8 * dir, ay], [cx - sz * 0.6 * dir, ay + sz]], [alpha(DARK, a); 3]);
             }
         }
-        y += rh;
     }
-    // stats of the chosen car, bars growing in when it changes
+    // scroll bar, only when the list does not fit
+    if max_scroll > 0.5 {
+        let b = &mut *ui.b;
+        let tx = x0 + pw + 12.0 * u;
+        b.rrect(tx, list_top, 4.0 * u, view, 2.0 * u, [1.0, 1.0, 1.0, 0.10]);
+        let th = (view * view / (n as f32 * rh)).max(30.0 * u);
+        let ty = list_top + (view - th) * (pos / max_scroll).clamp(0.0, 1.0);
+        b.rrect_g(tx, ty, 4.0 * u, th, 2.0 * u, ACC, ORANGE);
+    }
+
+    // ---- stats of the chosen car, two to a row, bars growing in when it changes
     if let Some(c) = cars.get(sel) {
-        y += 10.0 * u;
         let grow = *ui.anim.get(&Hit::Car(100 + sel as u8)).unwrap_or(&1.0);
         let b = &mut *ui.b;
+        let cw = (pw - 30.0 * u) * 0.5;
+        b.rect(x0, stats_y - 22.0 * u, pw, 1.0 * u, [1.0, 1.0, 1.0, 0.12]);
         for (k, (label, v, txt)) in c.stats.iter().enumerate() {
-            let yy = y + k as f32 * 46.0 * u;
-            st(b, x0, yy, 17.0 * u, label, DIM, Align::Left, false, 0.08, u);
-            st(b, x0 + pw, yy, 17.0 * u, txt, TEXT, Align::Right, false, 0.08, u);
-            let by = yy + 16.0 * u;
-            b.rect(x0, by, pw, 8.0 * u, [1.0, 1.0, 1.0, 0.10]);
+            let sx = x0 + (k % 2) as f32 * (cw + 30.0 * u);
+            let yy = stats_y + (k / 2) as f32 * 50.0 * u;
+            st(b, sx, yy, 15.0 * u, label, DIM, Align::Left, false, 0.08, u);
+            st(b, sx + cw, yy, 15.0 * u, txt, TEXT, Align::Right, false, 0.08, u);
+            let by = yy + 15.0 * u;
+            b.rrect(sx, by, cw, 7.0 * u, 3.5 * u, [1.0, 1.0, 1.0, 0.10]);
             let f = (v.clamp(0.0, 1.0) * grow).max(0.0);
-            b.quad([[x0, by], [x0 + pw * f, by], [x0 + pw * f, by + 8.0 * u], [x0, by + 8.0 * u]], [ACC, ORANGE, ORANGE, ACC]);
-            // tick marks
-            for q in 1..10 {
-                b.rect(x0 + pw * q as f32 / 10.0 - 1.0 * u, by, 2.0 * u, 8.0 * u, [0.0, 0.0, 0.0, 0.35]);
+            if f > 0.005 {
+                b.rrect_g(sx, by, (cw * f).max(7.0 * u), 7.0 * u, 3.5 * u, ACC, ORANGE);
             }
         }
-        y += c.stats.len() as f32 * 46.0 * u + 20.0 * u;
     }
-    // paint swatches
-    section(ui.b, x0, y, "PAINT", row == 1, u);
-    y += 46.0 * u;
-    let r0 = 22.0 * u;
+
+    // ---- paint swatches, the name of the chosen one beside the heading
+    section(ui.b, x0, paint_y - r0 - 30.0 * u, "PAINT", row == 1, u);
+    if let Some(p) = paints.get(paint) {
+        let lw = ui.b.text_width_b("PAINT", 18.0 * u, false, 0.08);
+        st(ui.b, x0 + 30.0 * u + lw, paint_y - r0 - 30.0 * u, 18.0 * u, &p.name, TEXT, Align::Left, false, 0.08, u);
+    }
+    let step = (66.0 * u).min((pw - 2.0 * r0) / (paints.len().max(2) - 1) as f32);
     for (i, p) in paints.iter().enumerate() {
         let id = Hit::Paint(i as u8);
-        let cx = x0 + r0 + i as f32 * 66.0 * u;
-        ui.hit(cx - r0 - 6.0 * u, y - r0 - 6.0 * u, 2.0 * r0 + 12.0 * u, 2.0 * r0 + 12.0 * u, id);
+        let cx = x0 + r0 + i as f32 * step;
+        ui.hit(cx - r0 - 6.0 * u, paint_y - r0 - 6.0 * u, 2.0 * r0 + 12.0 * u, 2.0 * r0 + 12.0 * u, id);
         let hv = ui.ease(id, ui.hovered(id), 16.0);
         let on = ui.ease(Hit::Paint(100 + i as u8), i == paint, 12.0);
         let b = &mut *ui.b;
         let r = r0 * (1.0 + 0.12 * hv + 0.08 * on);
         if on > 0.01 {
             let pulse = 0.5 + 0.5 * (t * 4.0).sin();
-            b.ring(cx, y, r + 5.0 * u, r + 9.0 * u + 2.0 * u * pulse * (row == 1) as u8 as f32, alpha(ACC, on));
+            b.ring(cx, paint_y, r + 5.0 * u, r + 9.0 * u + 2.0 * u * pulse * (row == 1) as u8 as f32, alpha(ACC, on));
         }
-        sphere(b, cx, y, r, p.color, t * 0.6 + i as f32);
+        sphere(b, cx, paint_y, r, p.color, t * 0.6 + i as f32);
     }
-    if let Some(p) = paints.get(paint) {
-        y += r0 + 30.0 * u;
-        st(ui.b, x0, y, 20.0 * u, &p.name, TEXT, Align::Left, false, 0.08, u);
-    }
-    // the way into the setup screen
-    y += 34.0 * u;
-    section(ui.b, x0, y, "SETUP", row == 2, u);
-    y += 26.0 * u;
-    let (bw, bh) = (300.0 * u, 54.0 * u);
+
+    // ---- the way into the setup screen
+    let y = setup_y;
+    section(ui.b, x0, y - 26.0 * u, "SETUP", row == 2, u);
     ui.hit(x0, y, bw, bh, Hit::TuneOpen);
     let hv = ui.ease(Hit::TuneOpen, ui.hovered(Hit::TuneOpen), 14.0);
     let on = ui.ease(Hit::Tune(200), row == 2, 12.0).max(hv);
@@ -815,7 +897,7 @@ pub(super) fn garage(ui: &mut Ui, cars: &[CarCard], sel: usize, paints: &[Paint]
     b.rrect_g(x0, y, bw, bh, 6.0 * u, [1.0, 1.0, 1.0, 0.07 + 0.06 * hv], [1.0, 1.0, 1.0, 0.03 + 0.04 * hv]);
     if on > 0.01 {
         let ww = bw * (0.3 + 0.7 * on);
-        b.quad([[x0, y], [x0 + ww, y], [x0 + ww, y + bh], [x0, y + bh]], [alpha(ACC, on), alpha(ORANGE, on), alpha(ORANGE, on), alpha(ACC, on)]);
+        b.rrect_g(x0, y, ww, bh, 6.0 * u, alpha(ACC, on), alpha(ORANGE, on));
     }
     // a little spanner: handle and open jaw
     let (ix, iy) = (x0 + 34.0 * u, y + bh * 0.5);
@@ -825,7 +907,11 @@ pub(super) fn garage(ui: &mut Ui, cars: &[CarCard], sel: usize, paints: &[Paint]
     b.slant = 0.21;
     b.text(x0 + 60.0 * u, iy, 24.0 * u, "TUNE CAR", ic, Align::Left, false, 0.08);
     b.slant = 0.0;
-    ui.hints(h - 60.0 * u, &[("W S", "Car / paint / setup", None), ("A D", "Change", None), ("Q E", "Tabs", None), ("Esc", "Back", Some(Hit::Back))]);
+    if max_scroll > 0.5 {
+        ui.hints(h - 60.0 * u, &[("W S", "Car / paint / setup", None), ("A D", "Change", None), ("Wheel", "Scroll cars", None), ("Q E", "Tabs", None), ("Esc", "Back", Some(Hit::Back))]);
+    } else {
+        ui.hints(h - 60.0 * u, &[("W S", "Car / paint / setup", None), ("A D", "Change", None), ("Q E", "Tabs", None), ("Esc", "Back", Some(Hit::Back))]);
+    }
 }
 
 /// A paint swatch as a glossy ball: lit from the upper left, darker towards the rim, with a
@@ -1174,4 +1260,130 @@ pub(super) fn controls(ui: &mut Ui, list: &[(String, String)], car: &str) {
         y += row_h;
     }
     st(b, lx, h - 70.0 * u, 22.0 * u, "Press F1, Esc or click to close", ACC, Align::Left, false, 0.08, u);
+}
+
+// =====================================================================================
+// Now playing (Spotify or any music app)
+// =====================================================================================
+
+/// What the music card shows.
+pub struct MusicHud {
+    pub title: String,
+    pub artist: String,
+    pub playing: bool,
+    pub spotify: bool,
+    /// seconds in, and the track length (0 if unknown)
+    pub pos: f32,
+    pub len: f32,
+    /// how far the card is shown, 0..1 (a toast while driving fades in and out)
+    pub show: f32,
+    /// the menu version, with play / pause / skip buttons; otherwise a small toast
+    pub full: bool,
+}
+
+const SPOTIFY_GREEN: Col = [0.12, 0.84, 0.38, 1.0];
+
+/// Cuts `s` down with an ellipsis until it fits in `max` pixels.
+fn fit(b: &HudBuilder, s: &str, px: f32, bold: f32, max: f32) -> String {
+    if b.text_width_b(s, px, false, bold) <= max {
+        return s.to_string();
+    }
+    let mut cs: Vec<char> = s.chars().collect();
+    while !cs.is_empty() {
+        cs.pop();
+        let t = format!("{}…", cs.iter().collect::<String>().trim_end());
+        if b.text_width_b(&t, px, false, bold) <= max {
+            return t;
+        }
+    }
+    String::new()
+}
+
+pub(super) fn music(ui: &mut Ui, m: &MusicHud) {
+    let (w, h, u) = (ui.w, ui.h, ui.u);
+    let a = m.show.clamp(0.0, 1.0);
+    if a < 0.01 {
+        return;
+    }
+    let e = 1.0 - (1.0 - a).powi(3);
+    // menus: a strip on the key-hint line, bottom right; driving: a toast top right
+    let (cw, chh) = if m.full { (540.0 * u, 70.0 * u) } else { (380.0 * u, 70.0 * u) };
+    let (x, y) = if m.full { (w - 90.0 * u - cw, h - 60.0 * u - chh * 0.5) } else { (w - 28.0 * u - cw, 74.0 * u) };
+    let x = x + (1.0 - e) * 60.0 * u;
+    // equaliser bars bounce while it plays and settle when paused
+    let lively = ui.ease(Hit::Media(100), m.playing, 5.0);
+    let ph = ui.clock(Hit::Media(101), 1.0);
+    let b = &mut *ui.b;
+    b.rrect(x + 6.0 * u, y + 10.0 * u, cw, chh, 8.0 * u, [0.0, 0.0, 0.0, 0.25 * e]);
+    b.rrect_g(x, y, cw, chh, 8.0 * u, [0.07, 0.08, 0.11, 0.92 * e], [0.02, 0.025, 0.04, 0.92 * e]);
+    b.rrect_ring(x, y, cw, chh, 8.0 * u, 1.2 * u, [1.0, 1.0, 1.0, 0.10 * e]);
+    let accent = if m.spotify { SPOTIFY_GREEN } else { ACC };
+    // progress along the bottom edge
+    if m.len > 0.0 {
+        let f = (m.pos / m.len).clamp(0.0, 1.0);
+        let (px, py, pw) = (x + 10.0 * u, y + chh - 5.0 * u, cw - 20.0 * u);
+        b.rect(px, py, pw, 2.0 * u, [1.0, 1.0, 1.0, 0.12 * e]);
+        b.rect(px, py, pw * f, 2.0 * u, alpha(accent, e));
+    }
+    // badge: a disc with three bars
+    let r = 21.0 * u;
+    let (bx, by) = (x + 16.0 * u + r, y + chh * 0.5 - 2.0 * u);
+    b.disc(bx, by, r, alpha(accent, e));
+    for k in 0..3 {
+        let fk = k as f32;
+        let bounce = 0.5 + 0.5 * (ph * (7.0 + fk * 2.3) + fk * 1.9).sin();
+        let bh = r * (0.35 + 0.65 * (0.4 + 0.6 * bounce * lively) * (1.0 - 0.25 * (fk - 1.0).abs()));
+        let bw = r * 0.22;
+        let bxk = bx + (fk - 1.0) * r * 0.38 - bw * 0.5;
+        b.rrect(bxk, by + r * 0.42 - bh, bw, bh, bw * 0.4, alpha(DARK, e));
+    }
+    let br = 18.0 * u;
+    let buttons_w = if m.full { 3.0 * br * 2.0 + 2.0 * 6.0 * u + 16.0 * u } else { 0.0 };
+    let tx = bx + r + 14.0 * u;
+    let tmax = x + cw - 16.0 * u - buttons_w - tx;
+    let label = if !m.playing { "PAUSED" } else if m.spotify { "SPOTIFY" } else { "NOW PLAYING" };
+    let ty = by - 16.0 * u;
+    st(b, tx, ty, 12.0 * u, label, alpha(accent, e), Align::Left, false, 0.08, u);
+    if m.len > 0.0 {
+        let mmss = |t: f32| format!("{}:{:02}", t.max(0.0) as u32 / 60, t.max(0.0) as u32 % 60);
+        let tl = format!("{} / {}", mmss(m.pos), mmss(m.len));
+        b.text(tx + tmax, ty, 12.0 * u, &tl, alpha(DIM, e), Align::Right, true, 0.0);
+    }
+    let title = fit(b, &m.title, 20.0 * u, 0.08, tmax);
+    b.text(tx, ty + 19.0 * u, 20.0 * u, &title, alpha(TEXT, e), Align::Left, false, 0.08);
+    let artist = fit(b, &m.artist, 15.0 * u, 0.0, tmax);
+    b.text(tx, ty + 38.0 * u, 15.0 * u, &artist, alpha(DIM, e), Align::Left, false, 0.0);
+    if !m.full {
+        return;
+    }
+    // previous, play / pause, next
+    for k in 0..3u8 {
+        let id = Hit::Media(k);
+        let cx = x + cw - 16.0 * u - br - (2 - k) as f32 * (br * 2.0 + 6.0 * u);
+        let cy = by;
+        ui.hit(cx - br, cy - br, br * 2.0, br * 2.0, id);
+        let hv = ui.ease(id, ui.hovered(id), 16.0);
+        let b = &mut *ui.b;
+        let main = k == 1;
+        let rr = br * (1.0 + 0.08 * hv);
+        if main {
+            b.disc(cx, cy, rr, alpha(mix(TEXT, accent, hv), e));
+        } else if hv > 0.01 {
+            b.disc(cx, cy, rr, [1.0, 1.0, 1.0, 0.12 * hv * e]);
+        }
+        let ic = if main { alpha(DARK, e) } else { alpha(mix(TEXT, accent, hv), e) };
+        let s = br * 0.42;
+        match k {
+            1 if m.playing => {
+                b.rect(cx - s * 0.75, cy - s, s * 0.5, s * 2.0, ic);
+                b.rect(cx + s * 0.25, cy - s, s * 0.5, s * 2.0, ic);
+            }
+            1 => b.tri([[cx - s * 0.6, cy - s], [cx + s, cy], [cx - s * 0.6, cy + s]], [ic; 3]),
+            _ => {
+                let d = if k == 2 { 1.0 } else { -1.0 };
+                b.tri([[cx - s * 0.8 * d, cy - s * 0.85], [cx + s * 0.45 * d, cy], [cx - s * 0.8 * d, cy + s * 0.85]], [ic; 3]);
+                b.rect(cx + s * 0.45 * d - s * 0.15 * (1.0 - d), cy - s * 0.85, s * 0.3, s * 1.7, ic);
+            }
+        }
+    }
 }
