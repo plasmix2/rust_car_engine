@@ -10,8 +10,10 @@ together, live. In the game: **Main menu > Multiplayer**.
   stage in the Stages tab changes it for everyone in the room. Lap times and people joining and
   leaving pop up while you drive.
 
-Up to 16 cars per room. Cars pass through each other (no car-to-car crashes yet), and other cars
-are drawn with your car's body in their own paint.
+Up to 16 cars per room. Cars crash into each other: shunt someone and they get shoved, and both
+cars take damage. Cars that start on the same line, or are put back on the road on top of each
+other, pass through each other until they are apart. Other cars are drawn with your car's body in
+their own paint.
 
 ## Putting the server online (one time, about 10 minutes)
 
@@ -108,7 +110,13 @@ game on one computer can join the same room.
 - A **Cloudflare Worker** (`server/`) gives each room its own **Durable Object**. It relays the
   snapshots over WebSockets to everyone else in the room. It never runs the car physics.
 - Other cars are drawn 0.12 s in the past, blended smoothly between the snapshots either side of
-  that moment, so network jitter doesn't show.
+  that moment, so network jitter doesn't show. Cars close to yours are drawn where they are now
+  instead (carried on from their last snapshot), so a crash looks like the cars touched.
+- **Crashes**: each game moves only its own car. The car you hit is a box where it is now; the
+  game that sees the two touch first works out the bounce for both cars (`Vehicle::collide_car`),
+  takes its own share and sends the other car its share in a `bump` message. For 0.3 s after a
+  crash the two only keep apart without bouncing again, so one crash counts once even though each
+  side hears about the other a little late.
 
 ### The server (`server/src/index.ts`)
 
@@ -123,13 +131,14 @@ The room:
 - remembers the stage (set by whoever opens the room, changed by anyone with a `stage` message)
 - turns away wrong protocol versions and full rooms (16)
 - drops impossible lap times
+- passes a `bump` only to the car that was hit
 - forgets itself 10 minutes after the last player leaves, so the code can be used again
 
 ### In the game
 
 | File | What it is |
 |---|---|
-| `src/net.rs` | messages (`hello`, `welcome`, `refused`, `joined`, `left`, `snap`, `lap`, `stage`), `Session` (who is in the room, sending our car, collecting theirs) and `RemoteCar` (drawing a car between snapshots) |
+| `src/net.rs` | messages (`hello`, `welcome`, `refused`, `joined`, `left`, `snap`, `lap`, `stage`, `bump`), `Session` (who is in the room, sending our car, collecting theirs) and `RemoteCar` (drawing a car between snapshots) |
 | `src/ws.rs` | the WebSocket link, on its own thread so the game never waits on the network; and where the server address comes from |
 | `src/main.rs` | the Multiplayer screen, room events, handing other cars to the renderer |
 
@@ -146,7 +155,6 @@ screenshot with the other car in it.
 
 ## Still to do
 
-1. Car-to-car collisions.
-2. Draw each car with its own body shape (today everyone is drawn with your car's body).
-3. Leaderboards and downloadable ghosts: a plain Worker with D1. Each lap's `InputFrame`s are
+1. Draw each car with its own body shape (today everyone is drawn with your car's body).
+2. Leaderboards and downloadable ghosts: a plain Worker with D1. Each lap's `InputFrame`s are
    uploaded so a lap can be replayed and checked.

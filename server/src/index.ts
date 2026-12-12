@@ -34,7 +34,8 @@ type Msg =
   | { type: "left"; id: number }
   | { type: "snap"; id: number; snap: unknown }
   | { type: "lap"; id: number; time: number }
-  | { type: "stage"; id: number; stage: string };
+  | { type: "stage"; id: number; stage: string }
+  | { type: "bump"; id: number; to: number; dv: [number, number, number] };
 
 function newCode(): string {
   const bytes = crypto.getRandomValues(new Uint8Array(CODE_LEN));
@@ -145,6 +146,15 @@ export class Room extends DurableObject<Env> {
       case "lap":
         if (!tag.player || !(msg.time >= FASTEST_LAP)) return;
         return this.broadcast(null, { type: "lap", id: tag.id, time: msg.time });
+      case "bump": {
+        // a crash, worked out by the game that saw it first: only the car that was hit hears it
+        if (!tag.player || !Array.isArray(msg.dv) || msg.dv.length !== 3) return;
+        const dv = msg.dv.map(Number) as [number, number, number];
+        if (!dv.every(Number.isFinite) || Math.hypot(...dv) > 40) return;
+        const target = this.players().find((p) => p.tag.id === msg.to);
+        if (target && target.ws !== ws) this.send(target.ws, { type: "bump", id: tag.id, to: msg.to, dv });
+        return;
+      }
       case "stage": {
         if (!tag.player) return;
         const stage = String(msg.stage).slice(0, 32);
