@@ -280,6 +280,42 @@ fn surfaces_and_sliding_differ() {
     assert!(snow.1 < gravel.1);
 }
 
+/// The new effects can be heard: tunnel echo, ABS chatter, bridge planks.
+#[test]
+fn tunnel_abs_and_bridge_are_heard() {
+    let car = car("rally");
+    let lv = |o: Opt, s: VehicleState, e: Env| rms_db(&steady(&car, 3.0, o, s, e));
+    let (open, tunnel) = (lv(ALL, driving(20.0, 1.0), Env::default()), lv(ALL, driving(20.0, 1.0), Env { tunnel: 1.0, ..Default::default() }));
+    let braking = |abs: f32| { let mut s = rolling(15.0); s.brake = 1.0; s.abs = abs; lv(solo(layer::BODY), s, Env::default()) };
+    let (no_abs, abs) = (braking(0.0), braking(1.0));
+    let (road, deck) = (lv(solo(layer::TIRES), rolling(8.0), Env::default()), lv(solo(layer::TIRES), rolling(8.0), Env { bridge: 1.0, ..Default::default() }));
+    println!("open {open:.1} / tunnel {tunnel:.1} dBFS; braking {no_abs:.1} / with ABS {abs:.1}; road {road:.1} / bridge {deck:.1}");
+    assert!(tunnel > open + 1.5);
+    assert!(abs > no_abs + 3.0);
+    assert!(deck > road + 2.0);
+    // a big crash breaks glass: more high end than a small knock
+    let hit = |dv: f32| {
+        let x = run(&car, 2.0, solo(layer::BODY), |t| { let mut s = rolling(0.0); if (t - 0.5).abs() < 0.005 { s.impact = dv; } (s, Env::default(), vec![]) });
+        bright_hz(&x[(0.5 * SR) as usize * 2..])
+    };
+    let (knock, smash) = (hit(4.0), hit(14.0));
+    // wipers in the rain from the cabin
+    let cab = |rain: f32| lv(solo(layer::BODY), rolling(0.0), Env { rain, inside: 1.0, ..Default::default() });
+    let (dry_cab, wipers) = (cab(0.0), cab(1.0));
+    // mud squelches: darker than gravel
+    let mud = { let mut s = rolling(8.0); s.wheels.iter_mut().for_each(|w| w.surface = 4); bright_hz(&steady(&car, 2.0, solo(layer::TIRES), s, Env::default())) };
+    let gravel = bright_hz(&steady(&car, 2.0, solo(layer::TIRES), rolling(8.0), Env::default()));
+    println!("crash brightness {knock:.0} / {smash:.0} Hz; cabin dry {dry_cab:.1} / wipers {wipers:.1} dBFS; tyres gravel {gravel:.0} / mud {mud:.0} Hz");
+    assert!(smash > knock * 1.2);
+    assert!(wipers > dry_cab + 3.0);
+    assert!(mud < gravel * 0.8);
+    // on its roof, the shell grinds along the ground
+    let roof = |scrape: f32| { let mut s = rolling(0.0); s.scrape = scrape; lv(solo(layer::BODY), s, Env::default()) };
+    let (still, grinding) = (roof(0.0), roof(60000.0));
+    println!("roof still {still:.1} / grinding {grinding:.1} dBFS");
+    assert!(grinding > still + 10.0);
+}
+
 #[test]
 #[cfg_attr(debug_assertions, ignore = "slow: use --release")]
 fn layer_balance() {
@@ -480,7 +516,7 @@ fn cpu_cost() {
     let mut m = Mixer::new(&car("rally"), SR, clips(SR));
     let mut s = driving(35.0, 1.0);
     s.wheels.iter_mut().for_each(|w| w.slip_speed = 6.0);
-    let e = Env { rain: 1.0, wet: 1.0, night: 1.0, forest: 1.0, inside: 0.5 };
+    let e = Env { rain: 1.0, wet: 1.0, night: 1.0, forest: 1.0, inside: 0.5, tunnel: 1.0, bridge: 1.0 };
     let mut d = Director::new(&car("rally"));
     let mut b = vec![0.0; 1024];
     let n = 1000;
@@ -580,6 +616,31 @@ fn render_scenarios() {
     save("tarmac_squeal", run(&rally, 8.0, ALL, |t| {
         let mut s = driving(18.0, 0.6);
         s.wheels.iter_mut().for_each(|w| { w.surface = 3; w.slip_speed = 7.0 * (0.5 - 0.5 * (t * 1.2).cos()); });
+        (s, dry, none())
+    }));
+    save("tunnel", run(&rally, 8.0, ALL, |t| (driving(12.0 + 2.0 * t, 1.0), Env { tunnel: if t > 3.0 { 1.0 } else { 0.0 }, ..dry }, none())));
+    save("bridge", run(&rally, 6.0, ALL, |t| (driving(12.0, 0.4), Env { bridge: if t > 2.0 { 1.0 } else { 0.0 }, ..dry }, none())));
+    save("abs_stop", run(&rally, 5.0, ALL, |t| {
+        let mut s = driving((25.0 - 8.0 * t).max(0.0), 0.0);
+        s.brake = if t > 0.5 { 1.0 } else { 0.0 };
+        s.abs = if t > 0.6 && t < 3.0 { 0.8 } else { 0.0 };
+        (s, dry, none())
+    }));
+    save("glass_crash", run(&rally, 4.0, ALL, |t| { let mut s = driving(15.0, 0.5); if (t - 1.0).abs() < 0.005 { s.impact = 14.0; } (s, dry, none()) }));
+    save("mud", run(&rally, 6.0, ALL, |t| { let mut s = driving(6.0 + t, 0.8); s.wheels.iter_mut().for_each(|w| { w.surface = 4; w.slip_speed = if t > 3.0 { 5.0 } else { 0.5 }; }); (s, dry, none()) }));
+    save("wipers_rain", run(&rally, 6.0, ALL, |_| (driving(10.0, 0.3), Env { rain: 1.0, wet: 1.0, inside: 1.0, ..dry }, none())));
+    save("rollover", run(&rally, 6.0, ALL, |t| {
+        let mut s = driving((18.0 - 4.0 * t).max(0.0), 0.0);
+        if (t - 0.8).abs() < 0.005 { s.impact = 9.0; }
+        if (t - 1.6).abs() < 0.005 { s.impact = 6.0; }
+        s.scrape = if t > 1.6 && t < 4.5 { 80000.0 * (4.5 - t) / 2.9 } else { 0.0 };
+        if t > 0.8 { s.wheels.iter_mut().for_each(|w| w.on_ground = false); }
+        (s, dry, none())
+    }));
+    save("big_landing", run(&rally, 4.0, ALL, |t| {
+        let mut s = driving(20.0, 0.6);
+        if (0.5..1.5).contains(&t) { s.wheels.iter_mut().for_each(|w| { w.on_ground = false; w.load = 0.0; }); }
+        if (t - 1.5).abs() < 0.02 { s.wheels.iter_mut().for_each(|w| { w.susp_vel = 3.0; w.compression = 0.27; }); }
         (s, dry, none())
     }));
     save("snow", run(&rally, 8.0, ALL, |t| {

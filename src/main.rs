@@ -1723,7 +1723,8 @@ impl Game {
                 continue;
             }
             let dz = |v: f32| if v.abs() < 0.12 { 0.0 } else { (v.abs() - 0.12) / 0.88 * v.signum() };
-            let trig = |b| gp.button_data(b).map_or(0.0, |d| d.value());
+            // a little dead zone so a resting finger does not drag the brakes
+            let trig = |b| gp.button_data(b).map_or(0.0, |d| ((d.value() - 0.04) / 0.96).max(0.0));
             p.throttle = p.throttle.max(trig(Button::RightTrigger2));
             p.brake = p.brake.max(trig(Button::LeftTrigger2));
             let s = dz(gp.value(Axis::LeftStickX));
@@ -1988,7 +1989,19 @@ impl Game {
         };
         let inside = self.camera == 3;
         let (night, lights) = (self.renderer.as_ref().map_or(0.0, |r| r.night()), self.lights_on());
-        let env = Env { rain: self.rain, wet: self.wet, night, inside: inside as u8 as f32, forest: self.world.forest(state.pos.x, state.pos.z) };
+        let (n, i) = (self.world.centerline.len(), self.stage.idx);
+        let road = self.world.centerline.get(i).copied().unwrap_or(state.pos);
+        let tunnel = self.world.tunnels.iter().any(|t| t.contains(i, n)) && (state.pos - road).length() < 8.0;
+        let bridge = self.world.deck_height(state.pos.x, state.pos.z).is_some_and(|y| (state.pos.y - y).abs() < 2.0);
+        let env = Env {
+            rain: self.rain,
+            wet: self.wet,
+            night,
+            inside: inside as u8 as f32,
+            forest: self.world.forest(state.pos.x, state.pos.z),
+            tunnel: tunnel as u8 as f32,
+            bridge: bridge as u8 as f32,
+        };
         if let Some(a) = self.audio.as_mut() {
             a.set_horn(horn);
             a.update(&state, &env);
