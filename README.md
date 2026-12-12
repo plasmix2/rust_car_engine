@@ -100,6 +100,8 @@ To drive a different car: `cargo run --release -- assets/cars/coupe.toml`
 
 Gamepads work too, but have not been tested much.
 
+**Steering wheels** (Logitech G920, also G29/G923): the rim steers linearly over its whole turn, the pedals are throttle/brake (clutch is read but the cars have no clutch yet), the paddles shift, A is the handbrake, Menu pauses and the d-pad works as on a gamepad. Force feedback comes from the front tyres. Tweak it under `[wheel]` in settings.toml (it is written there after the first run): `steer_range = 0.5` gives full lock at half the rim's rotation, `invert_steer`, `invert_pedals`, `combined_pedals`, `ffb = 0.7` (0 = off), `invert_ffb`. On Linux the evdev axis/button codes can be changed there too; run with `APEX_WHEEL_DEBUG=1` to print what the wheel reports.
+
 ## Cars
 
 Each car is a text file in `assets/cars`. Copy one and change the numbers to make your own.

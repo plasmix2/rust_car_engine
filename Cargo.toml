@@ -19,3 +19,11 @@ tungstenite = { version = "0.30.0", default-features = false, features = ["hands
 webpki-roots = "1"
 wgpu = "24"
 winit = "0.30"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = ["Foundation", "Gaming_Input", "Gaming_Input_ForceFeedback"] }
+windows-core = "0.62"
+windows-numerics = "0.3"

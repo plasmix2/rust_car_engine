@@ -15,6 +15,7 @@ mod sim;
 mod stage;
 mod update;
 mod world;
+mod wheel;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -217,6 +218,8 @@ struct Settings {
     name: Option<String>,
     /// multiplayer server address, if not the one the game was built with
     server: Option<String>,
+    /// steering wheel calibration
+    wheel: Option<wheel::WheelCfg>,
 }
 
 fn settings_path() -> Option<PathBuf> {
@@ -308,6 +311,7 @@ struct Game {
     window: Option<Arc<Window>>,
     renderer: Option<Renderer>,
     pads: Option<gilrs::Gilrs>,
+    wheel: wheel::Wheel,
     pad: Pad,
     keys: Keys,
     // smoothed driver input
@@ -527,6 +531,7 @@ impl Game {
             window: None,
             renderer: None,
             pads: gilrs::Gilrs::new().ok(),
+            wheel: wheel::Wheel::new(saved.as_ref().and_then(|s| s.wheel.clone()).unwrap_or_default()),
             pad: Pad::default(),
             keys: Keys::default(),
             throttle: 0.0,
@@ -689,7 +694,7 @@ impl Game {
             return;
         }
         let car = std::path::Path::new(&self.cars[self.car_idx].0).file_stem().map(|s| s.to_string_lossy().into_owned());
-        let st = Settings { graphics: Some(self.preset.name().into()), hud: Some(self.hud_mode.name().into()), camera: Some(self.camera), car, paint: Some(self.paint), stage: Some(stages::STAGES[self.stage_idx].id.into()), tunes: self.tunes.clone(), name: Some(self.player_name.clone()), server: self.server.clone() };
+        let st = Settings { graphics: Some(self.preset.name().into()), hud: Some(self.hud_mode.name().into()), camera: Some(self.camera), car, paint: Some(self.paint), stage: Some(stages::STAGES[self.stage_idx].id.into()), tunes: self.tunes.clone(), name: Some(self.player_name.clone()), server: self.server.clone(), wheel: Some(self.wheel.cfg.clone()) };
         if let (Some(p), Ok(t)) = (settings_path(), toml::to_string(&st)) {
             let _ = std::fs::write(p, t);
         }
@@ -1649,43 +1654,74 @@ impl Game {
 
     fn poll_pad(&mut self) {
         use gilrs::{Axis, Button, EventType};
+        let wf = self.wheel.poll(self.pads.as_ref());
         let Some(g) = self.pads.as_mut() else { return };
+        // a wheel is read by `wheel`; gilrs's idea of its axes and buttons is ignored
+        let is_wheel = |g: &gilrs::Gilrs, id| { let gp = g.gamepad(id); wheel::is_wheel(gp.vendor_id(), gp.product_id()) };
+        let mut presses = Vec::new();
         let mut cmds = Vec::new();
-        let mut map_buttons = Vec::new();
         while let Some(e) = g.next_event() {
             if let EventType::ButtonPressed(b, _) = e.event {
-                let menus = self.paused || self.screen != Screen::Playing;
-                if self.map.open {
-                    map_buttons.push(b);
-                    continue;
+                if !is_wheel(g, e.id) {
+                    presses.push(b);
                 }
-                let c = match b {
-                    Button::Start if self.screen == Screen::Title => Cmd::Select,
-                    Button::Start => Cmd::Pause,
-                    Button::East if menus => Cmd::Pause,
-                    Button::South if menus => Cmd::Select,
-                    Button::DPadUp if menus => Cmd::Up,
-                    Button::DPadDown if menus => Cmd::Down,
-                    Button::DPadLeft if menus => Cmd::Left,
-                    Button::DPadRight if menus => Cmd::Right,
-                    Button::Select if menus => Cmd::Update,
-                    Button::LeftTrigger if menus => Cmd::ShiftDown,
-                    Button::RightTrigger if menus => Cmd::ShiftUp,
-                    Button::West => Cmd::ShiftDown,
-                    Button::East => Cmd::ShiftUp,
-                    Button::North => Cmd::Camera,
-                    Button::Select => Cmd::Recover,
-                    Button::DPadUp => Cmd::Lights,
-                    Button::DPadDown => Cmd::Map,
-                    Button::DPadLeft => Cmd::TimeOfDay,
-                    Button::DPadRight => Cmd::Rain,
-                    _ => continue,
-                };
-                cmds.push(c);
             }
         }
+        if let Some(w) = &wf {
+            use wheel::WBtn as W;
+            for &b in &w.pressed {
+                presses.push(match b {
+                    W::A => Button::South,
+                    W::B => Button::East,
+                    W::X => Button::West,
+                    W::Y => Button::North,
+                    W::Menu => Button::Start,
+                    W::View => Button::Select,
+                    W::Up => Button::DPadUp,
+                    W::Down => Button::DPadDown,
+                    W::Left => Button::DPadLeft,
+                    W::Right => Button::DPadRight,
+                    W::Rsb => Button::RightThumb,
+                    W::Lsb => Button::LeftThumb,
+                    W::ShiftUp => Button::RightTrigger,
+                    W::ShiftDown => Button::LeftTrigger,
+                });
+            }
+        }
+        let mut map_buttons = Vec::new();
+        for b in presses {
+            let menus = self.paused || self.screen != Screen::Playing;
+            if self.map.open {
+                map_buttons.push(b);
+                continue;
+            }
+            let c = match b {
+                Button::Start if self.screen == Screen::Title => Cmd::Select,
+                Button::Start => Cmd::Pause,
+                Button::East if menus => Cmd::Pause,
+                Button::South if menus => Cmd::Select,
+                Button::DPadUp if menus => Cmd::Up,
+                Button::DPadDown if menus => Cmd::Down,
+                Button::DPadLeft if menus => Cmd::Left,
+                Button::DPadRight if menus => Cmd::Right,
+                Button::Select if menus => Cmd::Update,
+                Button::LeftTrigger | Button::West => Cmd::ShiftDown,
+                Button::RightTrigger | Button::East => Cmd::ShiftUp,
+                Button::North => Cmd::Camera,
+                Button::Select => Cmd::Recover,
+                Button::DPadUp => Cmd::Lights,
+                Button::DPadDown => Cmd::Map,
+                Button::DPadLeft => Cmd::TimeOfDay,
+                Button::DPadRight => Cmd::Rain,
+                _ => continue,
+            };
+            cmds.push(c);
+        }
         let mut p = Pad::default();
-        for (_, gp) in g.gamepads() {
+        for (id, gp) in g.gamepads() {
+            if is_wheel(g, id) {
+                continue;
+            }
             let dz = |v: f32| if v.abs() < 0.12 { 0.0 } else { (v.abs() - 0.12) / 0.88 * v.signum() };
             let trig = |b| gp.button_data(b).map_or(0.0, |d| d.value());
             p.throttle = p.throttle.max(trig(Button::RightTrigger2));
@@ -1697,6 +1733,15 @@ impl Game {
             p.look += Vec2::new(dz(gp.value(Axis::RightStickX)), dz(gp.value(Axis::RightStickY)));
             p.pan += Vec2::new(dz(gp.value(Axis::LeftStickX)), -dz(gp.value(Axis::LeftStickY)));
             p.zoom += trig(Button::RightTrigger2) - trig(Button::LeftTrigger2);
+        }
+        if let Some(w) = &wf {
+            // the rim is linear over its whole turn: no stick curve, and it wins over sticks
+            p.steer = w.steer;
+            p.throttle = p.throttle.max(w.throttle);
+            p.brake = p.brake.max(w.brake);
+            p.handbrake |= w.held(wheel::WBtn::A);
+            p.horn |= w.held(wheel::WBtn::Lsb);
+            p.zoom += w.throttle - w.brake;
         }
         p.steer = p.steer.clamp(-1.0, 1.0);
         self.pad = p;
@@ -1755,6 +1800,8 @@ impl Game {
             self.map.update(&d, Vec2::new(p.x, p.z), self.mouse, dt, w, h);
         }
         let (state, cam) = self.update(if self.paused || self.map.open { 0.0 } else { dt });
+        let live = !self.paused && !self.map.open && self.screen == Screen::Playing && self.demo.is_none();
+        self.wheel.set_force(if live { wheel::feedback(&state, self.pad.steer) } else { 0.0 });
         if let Some(r) = self.renderer.as_mut() {
             r.render(&state, &cam);
         }
