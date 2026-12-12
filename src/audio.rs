@@ -122,6 +122,8 @@ struct Reverb {
     fl: [usize; 4],
     flp: [Lp; 4],
     forest: f32,
+    /// 0..1 inside a tunnel: hard walls close by, a long ringing tail
+    tunnel: f32,
 }
 impl Reverb {
     fn new(sr: f32) -> Self {
@@ -138,6 +140,7 @@ impl Reverb {
             fl,
             flp: [Lp::new(2200.0, sr); 4],
             forest: 0.0,
+            tunnel: 0.0,
         }
     }
     fn clear(&mut self) {
@@ -153,7 +156,7 @@ impl Reverb {
             for (d, g) in self.taps[c] {
                 s += self.line.read(d) * g;
             }
-            o[c] = self.lp[c].tick(s) * (0.15 + 0.85 * self.forest);
+            o[c] = self.lp[c].tick(s) * (0.15 + 0.85 * self.forest + 2.0 * self.tunnel);
         }
         self.line.push(x + 1e-18);
         let mut y = [0.0; 4];
@@ -161,9 +164,9 @@ impl Reverb {
             y[i] = self.flp[i].tick(self.fdn[i].read(self.fl[i]));
         }
         let half = 0.5 * (y[0] + y[1] + y[2] + y[3]);
-        let fb = 0.55 + 0.2 * self.forest;
+        let fb = (0.55 + 0.2 * self.forest + 0.3 * self.tunnel).min(0.86);
         for i in 0..4 {
-            self.fdn[i].push(x * 0.35 + fb * (y[i] - half));
+            self.fdn[i].push(x * (0.35 + 0.5 * self.tunnel) + fb * (y[i] - half));
         }
         o[0] += 0.5 * (y[0] + y[2]);
         o[1] += 0.5 * (y[1] + y[3]);
@@ -363,6 +366,8 @@ impl Mixer {
             f.set(18000.0 * (1700.0f32 / 18000.0).powf(wi), 0.65, self.sr);
         }
         self.rev.forest += a(0.3) * (p.forest - self.rev.forest);
+        self.rev.tunnel += a(0.25) * (p.tunnel - self.rev.tunnel);
+        self.tires.bridge = p.bridge;
 
         self.eng.control(
             &engine::EngIn { rpm: p.rpm, throttle: p.throttle, load: p.load, cut: p.cut, boost: p.boost, speed: p.speed, gear: p.gear },
@@ -377,6 +382,7 @@ impl Mixer {
             &world::WorldIn {
                 speed: p.speed,
                 brake: p.brake,
+                abs: p.abs,
                 rough: p.rough * (p.speed / 3.0).min(1.0),
                 grounded: p.grounded,
                 rain: p.rain,
@@ -433,7 +439,9 @@ impl Mixer {
         let send = exhaust
             + (0.5 * (w.ext[0] + w.ext[1]) * g.body + w.horn * g.horn) * l_body
             + 0.2 * (t.crunch[0] + t.crunch[1]) * g.stones * l_tire
-            + (0.4 * w.thunder[0] * g.thunder + 1.2 * (w.birds[0] + w.birds[1]) * g.birds) * l_world;
+            + (0.4 * w.thunder[0] * g.thunder + 1.2 * (w.birds[0] + w.birds[1]) * g.birds) * l_world
+            // in a tunnel the walls throw back everything, tyres and engine included
+            + self.rev.tunnel * (0.6 * exhaust + e.intake * g.intake * l_eng * de + 0.5 * (t.roar[0] + t.roar[1]) * g.roar * l_tire);
         let rv = self.rev.tick(send);
 
         let mut o = [0.0; 2];
@@ -445,7 +453,7 @@ impl Mixer {
                 + w.birds[c] * g.birds
                 + w.crickets[c] * g.crickets
                 + w.breeze[c] * g.breeze;
-            let ext = mono_ext + (tire * l_tire + w.ext[c] * g.body * l_body + amb * l_world) * dr + rv[c] * g.reverb;
+            let ext = mono_ext + (tire * l_tire + w.ext[c] * g.body * l_body + amb * l_world) * dr + rv[c] * g.reverb * (1.0 + 1.2 * self.rev.tunnel);
             // cabin: outside sounds have to come through the bodywork
             let ext = if wi > 0.01 { self.cab[c].lp(ext) * self.c_out } else { ext };
             let int = mono_int + (w.int[c] * g.body * self.c_body * l_body + w.rain_roof[c] * g.rain_roof * wi * l_world) * dr;

@@ -101,6 +101,8 @@ struct Bird {
 pub struct WorldIn {
     pub speed: f32,
     pub brake: f32,
+    /// 0..1 ABS activity
+    pub abs: f32,
     pub rough: f32,
     pub grounded: f32,
     pub rain: f32,
@@ -145,6 +147,9 @@ pub struct World {
     // brakes
     br_on: f32,
     br_ph: [f32; 2],
+    abs_ph: f32,
+    g_abs: f32,
+    abs_bp: Svf,
     br_f: f32,
     br_bp: Svf,
     g_scrub: f32,
@@ -207,6 +212,9 @@ impl World {
             g_rattle: 0.0,
             br_on: 0.0,
             br_ph: [0.0; 2],
+            abs_ph: 0.0,
+            g_abs: 0.0,
+            abs_bp: Svf::new(190.0, 2.5, sr),
             br_f: 1900.0,
             br_bp: Svf::new(620.0, 1.0, sr),
             g_scrub: 0.0,
@@ -486,6 +494,7 @@ impl World {
         let sc = on * smoothstep(0.3, 2.0, v) * (1.0 - 0.75 * smoothstep(8.0, 30.0, v));
         self.g_scrub += alpha(0.05, dt) * (sc - self.g_scrub);
         self.br_bp.set(420.0 + 22.0 * v, 0.9, sr);
+        self.g_abs += alpha(0.03, dt) * (p.abs * smoothstep(1.0, 4.0, v) * p.grounded - self.g_abs);
         self.wheel_inc = v / 2.05 / sr;
 
         // wind
@@ -747,7 +756,14 @@ impl World {
             self.br_ph[1] = (self.br_ph[1] + f * 1.503 / sr).fract();
             squeal = ((TAU * self.br_ph[0]).sin() + 0.4 * (TAU * self.br_ph[1]).sin()) * self.g_squeal * self.g_squeal * disc;
         }
-        o.brake = scrub + 0.45 * squeal;
+        // ABS: the pump and valves chattering at about 15 Hz, a buzz you feel through the pedal
+        let mut abs = 0.0;
+        if self.g_abs > 1e-3 {
+            self.abs_ph = (self.abs_ph + 15.0 / sr).fract();
+            let pulse = (1.0 - self.abs_ph * 4.0).max(0.0);
+            abs = (self.abs_bp.bp(n[0]) * 3.0 + 0.5 * (TAU * 55.0 * self.abs_ph).sin()) * pulse * pulse * self.g_abs;
+        }
+        o.brake = scrub + 0.45 * squeal + 2.5 * abs;
 
         for c in 0..2 {
             o.wind[c] = self.wind_f[c].lp(n[c]) * 2.2 * self.g_wind;

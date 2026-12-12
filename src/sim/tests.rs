@@ -884,3 +884,23 @@ fn abs_steers_while_braking() {
     assert!(turned > 20.0, "only turned {turned} deg");
     assert!(kmh < 50.0, "barely slowed: {kmh}");
 }
+
+/// The brake pedal is progressive: a light touch trails the brakes, the last part of the travel
+/// does the real stopping.
+#[test]
+fn brake_pedal_is_progressive() {
+    let def = rally();
+    let g = Patch(crate::world::SURF_ASPHALT, 1.0);
+    let decel = |p: f32| {
+        let mut v = Vehicle::new(&def, Vec3::new(0.0, def.body.cg_height, 0.0));
+        run(&mut v, &Input { handbrake: 1.0, ..Default::default() }, &g, 0.5);
+        set_speed(&mut v, 80.0 / 3.6, 3);
+        run(&mut v, &Input { brake: p, ..Default::default() }, &g, 0.2);
+        let v0 = v.vel.length();
+        run(&mut v, &Input { brake: p, ..Default::default() }, &g, 0.5);
+        (v0 - v.vel.length()) / 0.5 / 9.81
+    };
+    let (light, half, full) = (decel(0.2), decel(0.5), decel(1.0));
+    println!("brake 20%: {light:.2} g, 50%: {half:.2} g, 100%: {full:.2} g");
+    assert!(light < 0.25 && half < 0.65 && full > 1.0);
+}

@@ -145,6 +145,9 @@ pub struct Vehicle {
     /// hardest hit this frame: (speed, where on the car)
     hit: (f32, Vec3),
     brake_out: f32,
+    /// brake line pressure 0..1 (lags the pedal)
+    brk_p: f32,
+    abs_act: f32,
     hand_out: f32,
     // engine / drivetrain
     omega_e: f32,
@@ -283,6 +286,8 @@ impl Vehicle {
             impact: 0.0,
             hit: (0.0, Vec3::ZERO),
             brake_out: 0.0,
+            brk_p: 0.0,
+            abs_act: 0.0,
             hand_out: 0.0,
             omega_e: c.idle,
             idle_i: 0.12,
@@ -411,6 +416,7 @@ impl Vehicle {
         self.ang = Vec3::ZERO;
         self.steer_n = 0.0;
         self.cs = 0.0;
+        self.brk_p = 0.0;
         for i in 0..4 {
             let w = &mut self.wheels[i];
             w.omega = 0.0;
@@ -501,7 +507,7 @@ impl Vehicle {
             // (only once stopped: braking to a halt should not drop it straight into reverse)
             if input.brake > 0.05 && thr < 0.05 && vf < 0.4 {
                 self.rev_timer += h;
-                if self.rev_timer > 0.25 {
+                if self.rev_timer > 0.5 {
                     self.rev_timer = 0.0;
                     self.start_shift(-1);
                     return;
@@ -600,6 +606,12 @@ impl Vehicle {
         };
         self.thr_cmd = thr_cmd;
         self.brake_out = brk_cmd;
+        // a real brake pedal is progressive: the first part of the travel just trails the brakes,
+        // most of the stopping power is at the bottom; pressure builds over a few hundredths
+        let want = brk_cmd.clamp(0.0, 1.0).powf(1.8);
+        let tau = if want > self.brk_p { 0.07 } else { 0.04 };
+        self.brk_p += (want - self.brk_p) * (1.0 - (-h / tau).exp());
+        let brk_cmd = self.brk_p;
         self.hand_out = input.handbrake;
 
         // ---------------------------------------------------------------- suspension geometry
@@ -838,6 +850,7 @@ impl Vehicle {
         // ---------------------------------------------------------------- wheels
         let handbrake = input.handbrake;
         let mut body_f = [Vec3::ZERO; 4];
+        let mut abs_sum = 0.0;
         for i in 0..4 {
             let w = &mut self.wheels[i];
             let drive = c.shares[i] * ratio * c.eff * tc;
@@ -847,6 +860,7 @@ impl Vehicle {
             // ABS holds each tyre near its peak slip, so the fronts still steer while braking hard
             let kp = self.tire.kappa_peak;
             let abs_f = if self.def.assists.abs && speed > 3.0 { ((w.kappa + 1.5 * kp) / (0.45 * kp)).clamp(0.0, 1.0) } else { 1.0 };
+            if brk_cmd > 0.2 && w.on_ground { abs_sum += 0.25 * (1.0 - abs_f); }
             let brk_cmd = (if i == esc_wheel { brk_cmd.max(0.7 * esc_lvl) } else if i >= 2 { brk_cmd * (1.0 - 0.85 * esc_lvl) } else { brk_cmd }) * abs_f;
             let tb = if w.front {
                 brk_cmd * c.brk_f
@@ -878,6 +892,10 @@ impl Vehicle {
                 tq_tot += (w.cp - self.pos).cross(f);
             }
         }
+
+        // how busy the ABS is, smoothed (it cycles far faster than a frame)
+        let busy = (abs_sum * 4.0f32).min(1.0);
+        self.abs_act += (busy - self.abs_act) * (1.0 - (-h / 0.06).exp());
 
         // ---------------------------------------------------------------- aero
         let v2 = self.vel.length_squared();
@@ -917,6 +935,7 @@ impl Vehicle {
         s.shift_count = self.shifts;
         s.impact = self.impact;
         s.impact_at = self.hit.1;
+        s.abs = self.abs_act;
         let _ = c;
         for i in 0..4 {
             let w = &self.wheels[i];
