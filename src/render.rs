@@ -542,7 +542,7 @@ impl Renderer {
         let premul = wgpu::BlendComponent { src_factor: wgpu::BlendFactor::One, dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha, operation: wgpu::BlendOperation::Add };
         let p_hud = mk2("hud", &hud_layout, &hud_sm, "vs_hud", "fs_hud", &hud_bufs, format, HUD_MSAA, Some(wgpu::BlendState { color: premul, alpha: premul }));
         let p_comp = mk2("hud composite", &bloom_layout, &bloom_sm, "vs", "fs_copy", &[], format, 1, Some(wgpu::BlendState { color: premul, alpha: premul }));
-        let hud_cap = 160_000;
+        let hud_cap = 400_000;
         let hud_vb = device.create_buffer(&wgpu::BufferDescriptor { label: Some("hud vb"), size: (hud_cap * std::mem::size_of::<hud::HudVert>()) as u64, usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
         let srgb = format.is_srgb();
         let mut lb = hud::HudBuilder::new(&atlas);

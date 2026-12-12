@@ -28,6 +28,8 @@ pub enum Hit {
     /// tuning: a row, and the arrows on it
     Tune(u8),
     TuneArrow(u8, bool),
+    /// a button on the stage map
+    Map(u8),
 }
 
 pub const TABS: [&str; 4] = ["HOME", "STAGES", "GARAGE", "SETTINGS"];
