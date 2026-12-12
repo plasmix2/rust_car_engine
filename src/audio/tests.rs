@@ -293,6 +293,22 @@ fn tunnel_abs_and_bridge_are_heard() {
     assert!(tunnel > open + 1.5);
     assert!(abs > no_abs + 3.0);
     assert!(deck > road + 2.0);
+    // a big crash breaks glass: more high end than a small knock
+    let hit = |dv: f32| {
+        let x = run(&car, 2.0, solo(layer::BODY), |t| { let mut s = rolling(0.0); if (t - 0.5).abs() < 0.005 { s.impact = dv; } (s, Env::default(), vec![]) });
+        bright_hz(&x[(0.5 * SR) as usize * 2..])
+    };
+    let (knock, smash) = (hit(4.0), hit(14.0));
+    // wipers in the rain from the cabin
+    let cab = |rain: f32| lv(solo(layer::BODY), rolling(0.0), Env { rain, inside: 1.0, ..Default::default() });
+    let (dry_cab, wipers) = (cab(0.0), cab(1.0));
+    // mud squelches: darker than gravel
+    let mud = { let mut s = rolling(8.0); s.wheels.iter_mut().for_each(|w| w.surface = 4); bright_hz(&steady(&car, 2.0, solo(layer::TIRES), s, Env::default())) };
+    let gravel = bright_hz(&steady(&car, 2.0, solo(layer::TIRES), rolling(8.0), Env::default()));
+    println!("crash brightness {knock:.0} / {smash:.0} Hz; cabin dry {dry_cab:.1} / wipers {wipers:.1} dBFS; tyres gravel {gravel:.0} / mud {mud:.0} Hz");
+    assert!(smash > knock * 1.2);
+    assert!(wipers > dry_cab + 3.0);
+    assert!(mud < gravel * 0.8);
 }
 
 #[test]
@@ -605,6 +621,9 @@ fn render_scenarios() {
         s.abs = if t > 0.6 && t < 3.0 { 0.8 } else { 0.0 };
         (s, dry, none())
     }));
+    save("glass_crash", run(&rally, 4.0, ALL, |t| { let mut s = driving(15.0, 0.5); if (t - 1.0).abs() < 0.005 { s.impact = 14.0; } (s, dry, none()) }));
+    save("mud", run(&rally, 6.0, ALL, |t| { let mut s = driving(6.0 + t, 0.8); s.wheels.iter_mut().for_each(|w| { w.surface = 4; w.slip_speed = if t > 3.0 { 5.0 } else { 0.5 }; }); (s, dry, none()) }));
+    save("wipers_rain", run(&rally, 6.0, ALL, |_| (driving(10.0, 0.3), Env { rain: 1.0, wet: 1.0, inside: 1.0, ..dry }, none())));
     save("snow", run(&rally, 8.0, ALL, |t| {
         let mut s = driving(4.0 + 2.5 * t, 0.6);
         s.wheels.iter_mut().for_each(|w| { w.surface = 5; w.slip_speed = if t > 5.0 { 6.0 } else { 0.3 }; });

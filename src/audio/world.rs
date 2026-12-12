@@ -131,7 +131,11 @@ pub struct WorldOut {
 pub struct World {
     sr: f32,
     rng: Rng,
-    modal: [Modal; 28],
+    modal: [Modal; 48],
+    /// seconds since the glass last broke (it only shatters once in a while)
+    glass_t: f32,
+    /// windscreen wiper cycle, seconds
+    wiper: f32,
     thuds: [Thud; 10],
     notes: [Note; 16],
     birds: [Bird; 3],
@@ -197,7 +201,9 @@ impl World {
         World {
             sr,
             rng: Rng::new(0xbeef),
-            modal: [Modal::default(); 28],
+            modal: [Modal::default(); 48],
+            glass_t: 10.0,
+            wiper: 0.0,
             thuds: [Thud::default(); 10],
             notes: [Note::default(); 16],
             birds: [Bird { wait: 1.0, ..Default::default() }, Bird { wait: 2.6, ..Default::default() }, Bird { wait: 6.0, ..Default::default() }],
@@ -254,7 +260,7 @@ impl World {
     }
 
     pub fn reset(&mut self) {
-        self.modal = [Modal::default(); 28];
+        self.modal = [Modal::default(); 48];
         self.thuds = [Thud::default(); 10];
         self.drops.clear();
         self.crunch.clear();
@@ -385,6 +391,19 @@ impl World {
         self.crunch_t = 0.0;
         self.crunch_amp = self.crunch_amp.max(a);
         self.rattle_env += 2.5 * a;
+        // a big hit breaks glass: a sharp crack, then shards tinkling down for a second
+        if dv > 7.0 && self.glass_t > 2.5 {
+            self.glass_t = 0.0;
+            let g = ((dv - 7.0) / 8.0).clamp(0.4, 1.0);
+            self.modal(0.002, &[(2650.0, 0.05, 0.5), (4370.0, 0.04, 0.4), (6900.0, 0.03, 0.35)], (5200.0, 0.6, 0.06, 1.6, false), g, 0.0, Bus::Ext);
+            for i in 0..18 {
+                let d = 0.02 + self.rng.uniform().powf(1.6) * 1.1 + 0.01 * i as f32;
+                let f = self.rng.log_range(2800.0, 9500.0);
+                let e = g * self.rng.range(0.12, 0.45) * (1.0 - 0.5 * d);
+                let p = 0.9 * self.rng.white();
+                self.modal(d, &[(f, 0.05, 0.45), (f * 1.73, 0.035, 0.3), (f * 2.41, 0.025, 0.2)], (f, 1.5, 0.008, 0.5, false), e, p, Bus::Ext);
+            }
+        }
         // bits falling off
         let n = if dv > 3.0 { ((dv - 2.0) * 0.8).min(8.0) as u32 } else { 0 };
         for _ in 0..n {
@@ -509,6 +528,23 @@ impl World {
 
         // rain: individual drops on the bodywork
         self.rain += alpha(0.4, dt) * (p.rain - self.rain);
+        self.glass_t += dt;
+        // windscreen wipers in the rain, heard from the cabin: a swish each way, a thunk at each end
+        if self.rain > 0.25 && p.inside > 0.5 {
+            let period = if self.rain > 0.7 { 1.1 } else { 1.6 };
+            let before = self.wiper;
+            self.wiper = (self.wiper + dt) % period;
+            let stroke = 0.45;
+            for (at, way) in [(0.0f32, -0.3f32), (stroke, 0.3)] {
+                if before <= at && self.wiper > at || (at == 0.0 && self.wiper < before) {
+                    let r = self.rng.range(0.95, 1.05);
+                    self.modal(0.0, &[(190.0 * r, 0.06, 0.4), (520.0 * r, 0.04, 0.2)], (1500.0, 0.6, 0.38, 0.35, false), 0.9, way, Bus::Int);
+                    self.modal(stroke - 0.02, &[(150.0 * r, 0.05, 0.45), (860.0 * r, 0.03, 0.2)], (600.0, 0.8, 0.02, 0.3, true), 1.0, -way, Bus::Int);
+                }
+            }
+        } else {
+            self.wiper = 0.0;
+        }
         self.drop_next -= self.rain * 170.0 * (1.0 + v / 40.0) * dt;
         let mut guard = 0;
         while self.drop_next <= 0.0 && guard < 4 && self.rain > 0.01 {
