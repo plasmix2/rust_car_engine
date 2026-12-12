@@ -271,6 +271,13 @@ fn surfaces_and_sliding_differ() {
     assert!(dirt.1 < gravel.1);
     assert!(slide.0 > gravel.0 + 3.0);
     assert!(wet.0 > gravel.0 + 1.0 && wet.1 > gravel.1);
+    // tarmac: quieter rolling than gravel, but the tyres squeal when they slide or spin
+    let (tarmac, squeal, spin) = (t(3, 0.0, 0.0), t(3, 6.0, 0.0), t(3, 2.5, 0.0));
+    assert!(tarmac.0 < gravel.0 - 2.0);
+    assert!(squeal.0 > tarmac.0 + 6.0 && spin.0 > tarmac.0 + 2.0);
+    // snow: duller than gravel
+    let snow = t(5, 0.0, 0.0);
+    assert!(snow.1 < gravel.1);
 }
 
 #[test]
@@ -568,6 +575,16 @@ fn render_scenarios() {
     save("surfaces", run(&rally, 9.0, solo(layer::TIRES), |t| {
         let mut s = rolling(14.0);
         s.wheels.iter_mut().for_each(|w| w.surface = (t / 3.0) as u8);
+        (s, dry, none())
+    }));
+    save("tarmac_squeal", run(&rally, 8.0, ALL, |t| {
+        let mut s = driving(18.0, 0.6);
+        s.wheels.iter_mut().for_each(|w| { w.surface = 3; w.slip_speed = 7.0 * (0.5 - 0.5 * (t * 1.2).cos()); });
+        (s, dry, none())
+    }));
+    save("snow", run(&rally, 8.0, ALL, |t| {
+        let mut s = driving(4.0 + 2.5 * t, 0.6);
+        s.wheels.iter_mut().for_each(|w| { w.surface = 5; w.slip_speed = if t > 5.0 { 6.0 } else { 0.3 }; });
         (s, dry, none())
     }));
     let wet = Env { rain: 1.0, wet: 1.0, forest: 0.7, ..Default::default() };

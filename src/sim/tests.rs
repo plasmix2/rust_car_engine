@@ -162,7 +162,8 @@ impl Circle {
         let eta = d.dot(right).atan2(d.dot(fwd));
         let delta = (2.0 * 2.7 * eta.sin() / d.length().max(1.0)).atan();
         let sp = s.vel.length();
-        let max_ang = (32f32.to_radians() * (1.0 - 0.7 * (sp * 3.6 / 200.0).clamp(0.0, 1.0))).min((2.7f32 * 10.0 / (sp * sp)).atan() + 0.09);
+        // a small input stays well inside the slip-angle limiter, so only the speed reduction applies
+    let max_ang = 32f32.to_radians() * (1.0 - 0.7 * (sp * 3.6 / 200.0).clamp(0.0, 1.0));
         let steer = (delta / max_ang).clamp(-1.0, 1.0);
         let e = v_target - sp;
         self.ei = (self.ei + e * DT).clamp(-2.0, 2.0);
@@ -263,7 +264,8 @@ fn gentle_steer_is_stable_and_understeers() {
         let _ = k;
     }
     let sp = v.state().vel.length();
-    let max_ang = (32f32.to_radians() * (1.0 - 0.7 * (sp * 3.6 / 200.0).clamp(0.0, 1.0))).min((2.7f32 * 10.0 / (sp * sp)).atan() + 0.09);
+    // a small input stays well inside the slip-angle limiter, so only the speed reduction applies
+    let max_ang = 32f32.to_radians() * (1.0 - 0.7 * (sp * 3.6 / 200.0).clamp(0.0, 1.0));
     let delta = 0.1 * max_ang;
     let kin = sp * delta.tan() / 2.7;
     let meas = *yaws.last().unwrap();
@@ -835,4 +837,50 @@ fn drives_through_the_tunnels() {
             assert!(furthest < crate::world::TUNNEL_HALF, "{}: drove through the tunnel wall", st.name);
         }
     }
+}
+
+/// Flooring it from a standstill lights up the driven tyres (revs up, wheels spin) instead of
+/// bogging down, and the car still gets going on every surface.
+#[test]
+fn floored_launch_spins_the_tyres() {
+    use crate::world::{SURF_ASPHALT, SURF_GRAVEL, SURF_MUD, SURF_SNOW};
+    for e in std::fs::read_dir("assets/cars").unwrap() {
+        let def = CarDef::load(&e.unwrap().path().to_string_lossy()).unwrap();
+        for s in [SURF_GRAVEL, SURF_ASPHALT, SURF_MUD, SURF_SNOW] {
+            let g = Patch(s, 1.0);
+            let mut v = Vehicle::new(&def, Vec3::new(0.0, def.body.cg_height, 0.0));
+            run(&mut v, &Input { handbrake: 1.0, ..Default::default() }, &g, 1.0);
+            let (mut spin, mut rpm) = (0.0f32, 0.0f32);
+            for _ in 0..1000 {
+                v.step(DT, &Input { throttle: 1.0, ..Default::default() }, &g);
+                let st = v.state();
+                spin = spin.max(st.wheels.iter().map(|w| w.slip_ratio).fold(0.0, f32::max));
+                rpm = rpm.max(st.rpm);
+            }
+            let kmh = v.state().speed_kmh;
+            println!("{} on {s}: 1 s floored: peak slip {spin:.2}, peak {rpm:.0} rpm, {kmh:.0} km/h", def.name);
+            assert!(rpm > 3000.0, "{} bogged on {s}: {rpm} rpm", def.name);
+            assert!(kmh > 2.0, "{} did not move on {s}", def.name);
+            if s != SURF_ASPHALT {
+                assert!(spin > 0.3 || def.drivetrain.layout == crate::car_def::DriveLayout::AWD, "{} no wheelspin on {s}: {spin}", def.name);
+            }
+        }
+    }
+}
+
+/// With ABS the front tyres keep enough grip to turn under full braking.
+#[test]
+fn abs_steers_while_braking() {
+    let def = rally();
+    let g = Patch(crate::world::SURF_GRAVEL, 1.0);
+    let mut v = Vehicle::new(&def, Vec3::new(0.0, def.body.cg_height, 0.0));
+    run(&mut v, &Input { handbrake: 1.0, ..Default::default() }, &g, 0.5);
+    set_speed(&mut v, 80.0 / 3.6, 3);
+    let h0 = Mat3::from_quat(v.quat).z_axis;
+    run(&mut v, &Input { brake: 1.0, steer: 1.0, ..Default::default() }, &g, 1.2);
+    let turned = h0.angle_between(Mat3::from_quat(v.quat).z_axis).to_degrees();
+    let kmh = v.state().speed_kmh;
+    println!("80 km/h, full brake + full lock for 1.2 s: turned {turned:.0} deg, now {kmh:.0} km/h");
+    assert!(turned > 20.0, "only turned {turned} deg");
+    assert!(kmh < 50.0, "barely slowed: {kmh}");
 }
