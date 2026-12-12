@@ -13,7 +13,7 @@ use crate::common::VehicleState;
 
 #[path = "hud/menus.rs"]
 mod menus;
-pub use menus::{CarCard, Hit, Paint, StageCard};
+pub use menus::{CarCard, Hit, MusicHud, Paint, StageCard};
 #[path = "hud/map.rs"]
 mod mapui;
 pub use mapui::MapFrame;
@@ -575,6 +575,8 @@ pub struct Hud {
     pub hits: Vec<([f32; 4], Hit)>,
     /// what the mouse is over
     pub hover: Option<Hit>,
+    /// now playing card (Spotify or another music app), if there is one to show
+    pub music: Option<menus::MusicHud>,
     /// mouse wheel notches waiting for a list to scroll by (up is positive); used up each frame
     pub wheel: f32,
     /// other players' names over their cars: (screen position, name, opacity)
@@ -629,6 +631,7 @@ impl Hud {
             hits: Vec::new(),
             hover: None,
             wheel: 0.0,
+            music: None,
             tags: Vec::new(),
             anim: HashMap::new(),
             clocks: HashMap::new(),
@@ -682,7 +685,7 @@ impl Hud {
         let u = (h / 1080.0).max(0.5);
         let m = 30.0 * u;
         let (disp_rpm, gear_flash, time, steer, throttle, brake, g_head, g_trail, g_s, debug, controls_visible) = (self.disp_rpm, self.gear_flash, self.time, self.steer, self.throttle, self.brake, self.g_head, self.g_trail, self.g_s, self.debug, self.controls_visible);
-        let Hud { b, car, scratch, controls, stage, mode, free_roam, track, car_xz, fwd, quality, hits, hover, wheel, anim, clocks, tab_slide, tags, map, route, waypoint, .. } = &mut *self;
+        let Hud { b, car, scratch, controls, stage, mode, free_roam, track, car_xz, fwd, quality, hits, hover, wheel, music, anim, clocks, tab_slide, tags, map, route, waypoint, .. } = &mut *self;
         b.clear();
         hits.clear();
 
@@ -1051,6 +1054,9 @@ impl Hud {
             }
             if let Some(n) = &stage.update {
                 menus::update_card(&mut ui, n);
+            }
+            if let Some(m) = music.as_ref().filter(|_| !controls_visible) {
+                menus::music(&mut ui, m);
             }
             if controls_visible {
                 menus::controls(&mut ui, controls, &car.name);

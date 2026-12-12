@@ -27,6 +27,6 @@ winresource = "0.1"
 libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
-windows = { version = "0.62", features = ["Foundation", "Gaming_Input", "Gaming_Input_ForceFeedback"] }
+windows = { version = "0.62", features = ["Foundation", "Gaming_Input", "Gaming_Input_ForceFeedback", "Media_Control"] }
 windows-core = "0.62"
 windows-numerics = "0.3"

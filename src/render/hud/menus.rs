@@ -30,6 +30,8 @@ pub enum Hit {
     TuneArrow(u8, bool),
     /// a button on the stage map
     Map(u8),
+    /// music card: 0 previous, 1 play / pause, 2 next
+    Media(u8),
 }
 
 pub const TABS: [&str; 4] = ["HOME", "STAGES", "GARAGE", "SETTINGS"];
@@ -1258,4 +1260,130 @@ pub(super) fn controls(ui: &mut Ui, list: &[(String, String)], car: &str) {
         y += row_h;
     }
     st(b, lx, h - 70.0 * u, 22.0 * u, "Press F1, Esc or click to close", ACC, Align::Left, false, 0.08, u);
+}
+
+// =====================================================================================
+// Now playing (Spotify or any music app)
+// =====================================================================================
+
+/// What the music card shows.
+pub struct MusicHud {
+    pub title: String,
+    pub artist: String,
+    pub playing: bool,
+    pub spotify: bool,
+    /// seconds in, and the track length (0 if unknown)
+    pub pos: f32,
+    pub len: f32,
+    /// how far the card is shown, 0..1 (a toast while driving fades in and out)
+    pub show: f32,
+    /// the menu version, with play / pause / skip buttons; otherwise a small toast
+    pub full: bool,
+}
+
+const SPOTIFY_GREEN: Col = [0.12, 0.84, 0.38, 1.0];
+
+/// Cuts `s` down with an ellipsis until it fits in `max` pixels.
+fn fit(b: &HudBuilder, s: &str, px: f32, bold: f32, max: f32) -> String {
+    if b.text_width_b(s, px, false, bold) <= max {
+        return s.to_string();
+    }
+    let mut cs: Vec<char> = s.chars().collect();
+    while !cs.is_empty() {
+        cs.pop();
+        let t = format!("{}…", cs.iter().collect::<String>().trim_end());
+        if b.text_width_b(&t, px, false, bold) <= max {
+            return t;
+        }
+    }
+    String::new()
+}
+
+pub(super) fn music(ui: &mut Ui, m: &MusicHud) {
+    let (w, h, u) = (ui.w, ui.h, ui.u);
+    let a = m.show.clamp(0.0, 1.0);
+    if a < 0.01 {
+        return;
+    }
+    let e = 1.0 - (1.0 - a).powi(3);
+    // menus: a strip on the key-hint line, bottom right; driving: a toast top right
+    let (cw, chh) = if m.full { (540.0 * u, 70.0 * u) } else { (380.0 * u, 70.0 * u) };
+    let (x, y) = if m.full { (w - 90.0 * u - cw, h - 60.0 * u - chh * 0.5) } else { (w - 28.0 * u - cw, 74.0 * u) };
+    let x = x + (1.0 - e) * 60.0 * u;
+    // equaliser bars bounce while it plays and settle when paused
+    let lively = ui.ease(Hit::Media(100), m.playing, 5.0);
+    let ph = ui.clock(Hit::Media(101), 1.0);
+    let b = &mut *ui.b;
+    b.rrect(x + 6.0 * u, y + 10.0 * u, cw, chh, 8.0 * u, [0.0, 0.0, 0.0, 0.25 * e]);
+    b.rrect_g(x, y, cw, chh, 8.0 * u, [0.07, 0.08, 0.11, 0.92 * e], [0.02, 0.025, 0.04, 0.92 * e]);
+    b.rrect_ring(x, y, cw, chh, 8.0 * u, 1.2 * u, [1.0, 1.0, 1.0, 0.10 * e]);
+    let accent = if m.spotify { SPOTIFY_GREEN } else { ACC };
+    // progress along the bottom edge
+    if m.len > 0.0 {
+        let f = (m.pos / m.len).clamp(0.0, 1.0);
+        let (px, py, pw) = (x + 10.0 * u, y + chh - 5.0 * u, cw - 20.0 * u);
+        b.rect(px, py, pw, 2.0 * u, [1.0, 1.0, 1.0, 0.12 * e]);
+        b.rect(px, py, pw * f, 2.0 * u, alpha(accent, e));
+    }
+    // badge: a disc with three bars
+    let r = 21.0 * u;
+    let (bx, by) = (x + 16.0 * u + r, y + chh * 0.5 - 2.0 * u);
+    b.disc(bx, by, r, alpha(accent, e));
+    for k in 0..3 {
+        let fk = k as f32;
+        let bounce = 0.5 + 0.5 * (ph * (7.0 + fk * 2.3) + fk * 1.9).sin();
+        let bh = r * (0.35 + 0.65 * (0.4 + 0.6 * bounce * lively) * (1.0 - 0.25 * (fk - 1.0).abs()));
+        let bw = r * 0.22;
+        let bxk = bx + (fk - 1.0) * r * 0.38 - bw * 0.5;
+        b.rrect(bxk, by + r * 0.42 - bh, bw, bh, bw * 0.4, alpha(DARK, e));
+    }
+    let br = 18.0 * u;
+    let buttons_w = if m.full { 3.0 * br * 2.0 + 2.0 * 6.0 * u + 16.0 * u } else { 0.0 };
+    let tx = bx + r + 14.0 * u;
+    let tmax = x + cw - 16.0 * u - buttons_w - tx;
+    let label = if !m.playing { "PAUSED" } else if m.spotify { "SPOTIFY" } else { "NOW PLAYING" };
+    let ty = by - 16.0 * u;
+    st(b, tx, ty, 12.0 * u, label, alpha(accent, e), Align::Left, false, 0.08, u);
+    if m.len > 0.0 {
+        let mmss = |t: f32| format!("{}:{:02}", t.max(0.0) as u32 / 60, t.max(0.0) as u32 % 60);
+        let tl = format!("{} / {}", mmss(m.pos), mmss(m.len));
+        b.text(tx + tmax, ty, 12.0 * u, &tl, alpha(DIM, e), Align::Right, true, 0.0);
+    }
+    let title = fit(b, &m.title, 20.0 * u, 0.08, tmax);
+    b.text(tx, ty + 19.0 * u, 20.0 * u, &title, alpha(TEXT, e), Align::Left, false, 0.08);
+    let artist = fit(b, &m.artist, 15.0 * u, 0.0, tmax);
+    b.text(tx, ty + 38.0 * u, 15.0 * u, &artist, alpha(DIM, e), Align::Left, false, 0.0);
+    if !m.full {
+        return;
+    }
+    // previous, play / pause, next
+    for k in 0..3u8 {
+        let id = Hit::Media(k);
+        let cx = x + cw - 16.0 * u - br - (2 - k) as f32 * (br * 2.0 + 6.0 * u);
+        let cy = by;
+        ui.hit(cx - br, cy - br, br * 2.0, br * 2.0, id);
+        let hv = ui.ease(id, ui.hovered(id), 16.0);
+        let b = &mut *ui.b;
+        let main = k == 1;
+        let rr = br * (1.0 + 0.08 * hv);
+        if main {
+            b.disc(cx, cy, rr, alpha(mix(TEXT, accent, hv), e));
+        } else if hv > 0.01 {
+            b.disc(cx, cy, rr, [1.0, 1.0, 1.0, 0.12 * hv * e]);
+        }
+        let ic = if main { alpha(DARK, e) } else { alpha(mix(TEXT, accent, hv), e) };
+        let s = br * 0.42;
+        match k {
+            1 if m.playing => {
+                b.rect(cx - s * 0.75, cy - s, s * 0.5, s * 2.0, ic);
+                b.rect(cx + s * 0.25, cy - s, s * 0.5, s * 2.0, ic);
+            }
+            1 => b.tri([[cx - s * 0.6, cy - s], [cx + s, cy], [cx - s * 0.6, cy + s]], [ic; 3]),
+            _ => {
+                let d = if k == 2 { 1.0 } else { -1.0 };
+                b.tri([[cx - s * 0.8 * d, cy - s * 0.85], [cx + s * 0.45 * d, cy], [cx - s * 0.8 * d, cy + s * 0.85]], [ic; 3]);
+                b.rect(cx + s * 0.45 * d - s * 0.15 * (1.0 - d), cy - s * 0.85, s * 0.3, s * 1.7, ic);
+            }
+        }
+    }
 }

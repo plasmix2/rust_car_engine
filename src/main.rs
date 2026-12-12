@@ -16,6 +16,7 @@ mod stage;
 mod update;
 mod world;
 mod wheel;
+mod media;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -124,6 +125,7 @@ enum Item {
     TimeOfDay,
     Weather,
     Sound,
+    Music,
     Fullscreen,
     Controls,
     MainMenu,
@@ -131,8 +133,8 @@ enum Item {
     Back,
 }
 
-const PAUSE_ITEMS: [Item; 13] = [Item::Resume, Item::Restart, Item::Mode, Item::Graphics, Item::Hud, Item::Camera, Item::TimeOfDay, Item::Weather, Item::Sound, Item::Fullscreen, Item::Controls, Item::MainMenu, Item::Quit];
-const SETTINGS_ITEMS: [Item; 9] = [Item::Graphics, Item::Hud, Item::Camera, Item::TimeOfDay, Item::Weather, Item::Sound, Item::Fullscreen, Item::Controls, Item::Back];
+const PAUSE_ITEMS: [Item; 14] = [Item::Resume, Item::Restart, Item::Mode, Item::Graphics, Item::Hud, Item::Camera, Item::TimeOfDay, Item::Weather, Item::Sound, Item::Music, Item::Fullscreen, Item::Controls, Item::MainMenu, Item::Quit];
+const SETTINGS_ITEMS: [Item; 10] = [Item::Graphics, Item::Hud, Item::Camera, Item::TimeOfDay, Item::Weather, Item::Sound, Item::Music, Item::Fullscreen, Item::Controls, Item::Back];
 
 /// Rows of the multiplayer screen.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -237,6 +239,8 @@ struct Settings {
     server: Option<String>,
     /// steering wheel calibration
     wheel: Option<wheel::WheelCfg>,
+    /// show what Spotify / the music app is playing
+    music: Option<bool>,
 }
 
 fn settings_path() -> Option<PathBuf> {
@@ -278,6 +282,8 @@ struct Demo {
     map: Option<f32>,
     /// put a waypoint this far round the lap (0..1)
     waypoint: Option<f32>,
+    /// pretend a song is playing (to screenshot the music card)
+    music: bool,
 }
 
 fn smoothstep(a: f32, b: f32, x: f32) -> f32 {
@@ -365,6 +371,14 @@ struct Game {
     rng: u32,
     last_wheels: Option<[Vec3; 4]>,
     muted: bool,
+    /// now playing: Spotify or another music app
+    media: media::Media,
+    music_on: bool,
+    /// last track seen (title, artist), seconds left on the driving toast, and how far it is shown
+    music_last: Option<(String, String)>,
+    music_toast: f32,
+    music_show: f32,
+    music_clock: Instant,
     paused: bool,
     menu_sel: usize,
     debug: bool,
@@ -584,6 +598,12 @@ impl Game {
             rng: 0x9E37_79B9,
             last_wheels: None,
             muted: false,
+            media: media::Media::start(),
+            music_on: saved.as_ref().and_then(|s| s.music).unwrap_or(true),
+            music_last: None,
+            music_toast: 0.0,
+            music_show: 0.0,
+            music_clock: Instant::now(),
             paused: false,
             menu_sel: 0,
             debug: false,
@@ -721,7 +741,7 @@ impl Game {
             return;
         }
         let car = std::path::Path::new(&self.cars[self.car_idx].0).file_stem().map(|s| s.to_string_lossy().into_owned());
-        let st = Settings { graphics: Some(self.preset.name().into()), hud: Some(self.hud_mode.name().into()), camera: Some(self.camera), car, paint: Some(self.paint), stage: Some(stages::STAGES[self.stage_idx].id.into()), tunes: self.tunes.clone(), name: Some(self.player_name.clone()), server: self.server.clone(), wheel: Some(self.wheel.cfg.clone()) };
+        let st = Settings { graphics: Some(self.preset.name().into()), hud: Some(self.hud_mode.name().into()), camera: Some(self.camera), car, paint: Some(self.paint), stage: Some(stages::STAGES[self.stage_idx].id.into()), tunes: self.tunes.clone(), name: Some(self.player_name.clone()), server: self.server.clone(), wheel: Some(self.wheel.cfg.clone()), music: Some(self.music_on) };
         if let (Some(p), Ok(t)) = (settings_path(), toml::to_string(&st)) {
             let _ = std::fs::write(p, t);
         }
@@ -749,6 +769,7 @@ impl Game {
             Item::TimeOfDay => ("Time of day", ["Morning", "Midday", "Sunset", "Night"][self.tod].into(), true, "T while driving."),
             Item::Weather => ("Weather", if self.rain_on { "Rain" } else { "Clear" }.into(), true, "Rain makes the gravel slippery\nand the tarmac shiny. P while driving."),
             Item::Sound => ("Sound", on(!self.muted), true, "N while driving."),
+            Item::Music => ("Now playing", on(self.music_on), true, "Shows what Spotify (or another\nmusic app) is playing, with play,\npause and skip in the menus.\nNo sign-in: just have the app open."),
             Item::Fullscreen => ("Full screen", on(self.window.as_ref().is_some_and(|w| w.fullscreen().is_some())), true, "F11 at any time."),
             Item::Controls => ("Controls", String::new(), false, "Show every key. F1 while driving."),
             Item::MainMenu => ("Main menu", String::new(), false, "Leave the stage and go back\nto the main menu."),
@@ -798,6 +819,10 @@ impl Game {
                 if let Some(a) = self.audio.as_mut() {
                     a.set_master(v);
                 }
+            }
+            Item::Music => {
+                self.music_on = !self.music_on;
+                self.save_settings();
             }
             Item::Fullscreen => self.toggle_fullscreen(),
             _ => {}
@@ -864,6 +889,35 @@ impl Game {
                 a.say(&["ready"]);
             }
         }
+    }
+
+    /// The music card: in the main menu and the pause menu it stays up with its buttons; while
+    /// driving it pops up for a few seconds when the song changes.
+    fn music_hud(&mut self) -> Option<render::hud::MusicHud> {
+        // its own clock: the game's stops while paused, and the card should still fade in
+        let now = Instant::now();
+        let dt = if self.demo.is_some() { 1.0 / 60.0 } else { (now - self.music_clock).as_secs_f32().min(0.1) };
+        self.music_clock = now;
+        let track = if self.demo.as_ref().is_some_and(|d| d.music) {
+            Some(media::Track { title: "Gravel Nights (Extended Mix)".into(), artist: "The Hairpins".into(), playing: true, spotify: true, pos: 83.0, len: 214.0 })
+        } else {
+            self.media.now()
+        };
+        let Some(t) = track.filter(|_| self.music_on) else {
+            self.music_show = 0.0;
+            return None;
+        };
+        let key = (t.title.clone(), t.artist.clone());
+        if self.music_last.as_ref() != Some(&key) {
+            self.music_last = Some(key);
+            self.music_toast = 6.0;
+        }
+        self.music_toast = (self.music_toast - dt).max(0.0);
+        let full = matches!(self.screen, Screen::Home) || (self.screen == Screen::Playing && self.paused && !self.map.open);
+        let driving = self.screen == Screen::Playing && !self.paused && !self.map.open && self.hud_mode != HudMode::Off;
+        let want = if full || (driving && self.music_toast > 0.0) { 1.0 } else { 0.0 };
+        self.music_show += (want - self.music_show) * (1.0 - (-dt * 8.0).exp());
+        Some(render::hud::MusicHud { title: t.title, artist: t.artist, playing: t.playing, spotify: t.spotify, pos: t.pos, len: t.len, show: self.music_show, full })
     }
 
     fn in_menus(&self) -> bool {
@@ -1062,6 +1116,10 @@ impl Game {
                 self.sfx(Sfx::UiTick);
             }
             Hit::Map(id) => self.map_button(id),
+            Hit::Media(k) => {
+                self.media.send([media::Cmd::Prev, media::Cmd::Toggle, media::Cmd::Next][k.min(2) as usize]);
+                self.sfx(Sfx::UiTick);
+            }
             Hit::Tune(i) => self.tune_sel = i as usize,
             Hit::TuneArrow(i, right) => {
                 self.tune_sel = i as usize;
@@ -2283,6 +2341,7 @@ impl Game {
                 progress: self.stage.progress(),
             });
         }
+        let music = self.music_hud();
         // frost the game behind the menus, but not where the scene is the point: the title
         // and the garage, where you look at the car
         let blur = match self.screen {
@@ -2305,6 +2364,7 @@ impl Game {
             r.set_hud_input(input.throttle, input.brake, input.steer);
             r.set_debug(self.debug);
             r.set_ui_blur(blur);
+            r.hud_mut().music = music;
             let hd = r.hud_mut();
             hd.mode = self.hud_mode;
             hd.free_roam = free;
@@ -2752,7 +2812,7 @@ fn main() {
             car = Some(a);
             continue;
         }
-        let d = demo.get_or_insert(Demo { secs: 12.0, shot: "shot.png".into(), tod: 0, rain: false, camera: 0, speed: 24.0, weave: 0.0, look: Vec2::ZERO, menu: false, wander: 0.0, quality: None, hud: None, free: false, screen: None, at: None, stage: None, car: None, paint: None, mouse: None, damage: None, tune: None, map: None, waypoint: None, net: None, server: None });
+        let d = demo.get_or_insert(Demo { secs: 12.0, shot: "shot.png".into(), tod: 0, rain: false, camera: 0, speed: 24.0, weave: 0.0, look: Vec2::ZERO, menu: false, wander: 0.0, quality: None, hud: None, free: false, screen: None, at: None, stage: None, car: None, paint: None, mouse: None, damage: None, tune: None, map: None, waypoint: None, music: false, net: None, server: None });
         let mut num = || it.next().and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.0);
         match a.as_str() {
             "--secs" => d.secs = num(),
@@ -2789,6 +2849,7 @@ fn main() {
             "--damage" => d.damage = Some(Vec2::new(num(), num())),
             "--map" => d.map = Some(num()),
             "--waypoint" => d.waypoint = Some(num()),
+            "--music" => d.music = true,
             _ => {}
         }
     }
