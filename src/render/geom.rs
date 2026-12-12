@@ -55,6 +55,18 @@ impl MeshBuilder {
         self.idx.extend(order.iter().map(|i| base + i));
     }
 
+    /// Like [`quad`](Self::quad), with a colour per corner.
+    pub fn quad_c(&mut self, p: [Vec3; 4], n: [Vec3; 4], c: [[f32; 3]; 4], m: f32) {
+        let g = (p[2] - p[0]).cross(p[3] - p[1]);
+        let navg = n[0] + n[1] + n[2] + n[3];
+        let base = self.verts.len() as u32;
+        for i in 0..4 {
+            self.verts.push(Vertex { pos: p[i].to_array(), nrm: n[i].to_array(), col: [c[i][0], c[i][1], c[i][2], m] });
+        }
+        let order: [u32; 6] = if g.dot(navg) >= 0.0 { [0, 1, 2, 0, 2, 3] } else { [0, 2, 1, 0, 3, 2] };
+        self.idx.extend(order.iter().map(|i| base + i));
+    }
+
     pub fn add_box(&mut self, center: Vec3, half: Vec3, rot: Quat, c: [f32; 3], m: f32) {
         for ax in 0..3 {
             for s in [-1.0f32, 1.0] {

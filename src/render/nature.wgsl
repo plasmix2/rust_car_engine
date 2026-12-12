@@ -148,8 +148,13 @@ fn shade_ground(in: TOut) -> vec4<f32> {
     alb = mix(alb, mudc, mudk);
     let mud_pool = mudk * smoothstep(0.52, 0.60, nb * 0.5 + nm * 0.5 + (nf - 0.5) * 0.04);
 
+    // grass that has been driven over: the blades lie down and catch the light, so the track
+    // shows as a paler, yellower sheen like a mown stripe rather than a dug rut
+    let lawn = (1.0 - verge) * (1.0 - mudk) * (1.0 - snow) * (1.0 - smoothstep(0.80, 0.68, N0.y + (nm - 0.47) * 0.15));
+    let pressed = smoothstep(0.02, 0.20, df.y) * lawn;
+    alb = mix(alb, alb * vec3<f32>(1.30, 1.22, 0.85) + vec3<f32>(0.010, 0.008, 0.0), pressed * 0.6);
     // freshly turned earth: dark and damp in the rut, pale loose stuff thrown up beside it
-    alb = mix(alb, alb * vec3<f32>(0.46, 0.41, 0.36), rutd * 0.95 * (1.0 - 0.5 * mudk));
+    alb = mix(alb, alb * vec3<f32>(0.46, 0.41, 0.36), rutd * 0.95 * (1.0 - 0.5 * mudk) * (1.0 - 0.6 * lawn));
     alb = mix(alb, mix(mix(vec3<f32>(0.21, 0.155, 0.105), vec3<f32>(0.34, 0.28, 0.21), road), mudc * 1.25, mudk) * (0.7 + 0.6 * nf), pile * 0.75);
 
     // snow: deep and soft off the road, packed and greyer where cars have run, blue in the shadows of
@@ -231,13 +236,24 @@ fn vs_plant(i: PIn) -> POut {
     var sc = i.ip.w;
     let kind = i.col.w;
     if (kind > 1.5 && kind < 2.5) {
-        sc *= 1.0 - smoothstep(55.0, 85.0, length(i.ip.xyz - g.eye.xyz));
+        let far = max(g.qual2.x, 1.0);
+        sc *= 1.0 - smoothstep(55.0 * far, 85.0 * far, length(i.ip.xyz - g.eye.xyz));
         // mostly buried under snow
         sc *= 1.0 - 0.85 * g.shadow_c.w;
-        // flattened where a wheel has run over it
-        sc *= 1.0 - 0.78 * smoothstep(0.006, 0.02, -deform_at(i.ip.xz).x);
     }
     var lp = vec3<f32>(i.pos.x * c + i.pos.z * s, i.pos.y, -i.pos.x * s + i.pos.z * c) * sc;
+    if (kind > 1.5 && kind < 2.5) {
+        // squashed where a wheel has run over it: the blades are bent over and pressed flat along
+        // the ground (splayed out from the tuft, with a lean of their own), not cut short
+        let df = deform_at(i.ip.xz);
+        let squash = max(smoothstep(0.02, 0.16, df.y), smoothstep(0.004, 0.02, -df.x));
+        if (squash > 0.0) {
+            let lean = vec2<f32>(cos(i.yt.x * 3.7), sin(i.yt.x * 3.7));
+            let out = normalize(lp.xz + lean * 0.06 + vec2<f32>(1e-4, 0.0));
+            let h = max(lp.y, 0.0);
+            lp = vec3<f32>(lp.x + out.x * h * 0.9 * squash, mix(lp.y, 0.012 + h * 0.08, squash), lp.z + out.y * h * 0.9 * squash);
+        }
+    }
     lp += sway(i.ip.xyz, lp, kind, g.eye.w);
     var o: POut;
     o.wpos = i.ip.xyz + lp;
@@ -262,7 +278,11 @@ fn fs_plant(in: POut) -> @location(0) vec4<f32> {
     var ao = 1.0;
     var glow = vec3<f32>(0.0);
     let back = pow(max(dot(V, -L), 0.0), 3.0);
+    var alb = in.col;
     if (in.kind > 0.5 && in.kind < 1.5) {
+        // break up the flat facets: clusters of lighter and darker needles / leaves
+        let q = in.wpos * vec3<f32>(2.3, 3.1, 2.3);
+        alb *= 0.80 + 0.32 * vnoise(q.xz + q.y) + 0.14 * vnoise(q.zx * 3.1 - q.y * 2.0);
         direct = max((ndl + 0.25) / 1.25, 0.0);
         ao = 0.55 + 0.45 * smoothstep(0.0, 6.0, in.up);
         // sun shining through the leaves
@@ -272,8 +292,11 @@ fn fs_plant(in: POut) -> @location(0) vec4<f32> {
         ao = 0.45 + 0.55 * smoothstep(0.0, 0.3, in.up);
         glow = in.col * vec3<f32>(1.4, 1.25, 0.5) * back * 0.55;
     }
+    if (in.kind < 0.5) {
+        // bark: fine vertical grain
+        alb *= 0.82 + 0.3 * vnoise(vec2<f32>(atan2(in.nrm.z, in.nrm.x) * 6.0, in.wpos.y * 9.0));
+    }
     // snow settles on everything that faces up
-    var alb = in.col;
     if (g.shadow_c.w > 0.0) {
         let lie = select(0.85, 0.65, in.kind > 0.5 && in.kind < 1.5);
         let cover = g.shadow_c.w * smoothstep(0.10, 0.65, N.y + (vnoise(in.wpos.xz * 1.7 + in.wpos.y) - 0.5) * 0.5) * lie;

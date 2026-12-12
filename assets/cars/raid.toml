@@ -1,0 +1,91 @@
+name = "Apex Raid (desert raid truck)"
+
+[body]
+mass = 2000.0
+inertia = [4200.0, 4600.0, 1250.0]   # pitch(X), yaw(Y), roll(Z)
+cg_height = 0.80
+cg_to_front_axle = 1.50
+wheelbase = 3.20
+track_front = 1.74
+track_rear = 1.74
+size = [2.04, 1.98, 5.52]
+color = [0.70, 0.66, 0.58]
+style = "raid"
+
+[engine]
+idle_rpm = 800.0
+redline_rpm = 4800.0
+limiter_rpm = 5200.0
+inertia = 0.32
+torque_curve = [[1000,420],[2000,620],[3000,640],[4000,560],[4800,470],[5200,400]]
+friction_torque = 28.0
+friction_per_krpm = 8.0
+cylinders = 6
+turbo = 0.30
+turbo_lag = 0.7
+
+[drivetrain]
+layout = "AWD"
+awd_front_bias = 0.45
+gear_ratios = [3.60, 2.42, 1.75, 1.33, 1.05, 0.86]
+reverse_ratio = 3.30
+final_drive = 4.30
+efficiency = 0.88
+shift_time = 0.22
+clutch_max_torque = 1500.0
+diff_preload = 160.0
+diff_lock_ratio = 0.60
+
+[brakes]
+max_torque_front = 3600.0
+max_torque_rear = 2500.0
+handbrake_torque = 3400.0
+
+[suspension]
+spring_front = 52000.0
+spring_rear = 56000.0
+damper_bump_front = 4800.0
+damper_rebound_front = 7200.0
+damper_bump_rear = 4800.0
+damper_rebound_rear = 7200.0
+rest_length = 0.62
+travel = 0.40
+anti_roll_front = 32000.0
+anti_roll_rear = 22000.0
+
+[tires]
+radius = 0.42
+width = 0.30
+wheel_inertia = 3.2
+rolling_resistance = 0.016
+lat_b = 8.5
+lat_c = 1.45
+lat_d = 1.15
+lat_e = -0.5
+long_b = 11.0
+long_c = 1.45
+long_d = 1.25
+long_e = -0.3
+load_sensitivity = 0.06
+nominal_load = 5500.0
+relaxation_length = 0.55
+
+[aero]
+drag_cd = 0.48
+frontal_area = 3.2
+lift_cl = 0.05
+air_density = 1.225
+
+[steering]
+max_angle_deg = 34.0
+speed_reduction = 0.6
+reduction_speed_kmh = 180.0
+ackermann = 0.6
+rate = 3.2
+
+[audio]
+sample_dir = "assets/audio"
+engine_gain = 1.05
+open_exhaust = false
+gear_whine = 0.6
+pops = 0.05

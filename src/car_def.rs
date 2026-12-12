@@ -28,6 +28,25 @@ pub struct Body {
     pub track_rear: f32,           // m
     pub size: [f32; 3],            // render box: width, height, length (m)
     pub color: [f32; 3],           // linear RGB
+    /// Which body is drawn: "rally" hatch (default), "street" hatch, "pickup" truck or "raid" truck.
+    #[serde(default)] pub style: BodyStyle,
+}
+
+#[derive(Deserialize, Clone, Copy, Debug, PartialEq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum BodyStyle {
+    /// Stage hatchback: wing, roof scoop, roll cage, bonnet lamp pod, mud flaps.
+    #[default]
+    Rally,
+    /// The same hatchback as a road car: no wing or cage, plain paint, proper seats.
+    Street,
+    /// Off-road pickup: tall fenders, open bed with a roll bar and spare wheel.
+    Pickup,
+    /// Desert raid truck: the pickup with a hardtop over the bed.
+    Raid,
+}
+impl BodyStyle {
+    pub fn is_truck(self) -> bool { matches!(self, BodyStyle::Pickup | BodyStyle::Raid) }
 }
 
 #[derive(Deserialize, Clone, Debug)]

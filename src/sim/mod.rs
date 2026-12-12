@@ -25,6 +25,9 @@ const G: f32 = 9.81;
 const RPM_PER_RAD: f32 = 60.0 / std::f32::consts::TAU;
 const RAD_PER_RPM: f32 = std::f32::consts::TAU / 60.0;
 const MAX_SUBSTEP: f32 = 0.0011;
+/// Mud ploughing drag per wheel, as a fraction of its load per m/s of speed, and its cap.
+const MUD_PLOUGH: f32 = 0.0045;
+const MUD_PLOUGH_MAX: f32 = 0.09;
 
 #[inline]
 fn smoothstep(a: f32, b: f32, x: f32) -> f32 {
@@ -512,11 +515,13 @@ impl Vehicle {
             // rally style: hang on to the revs, and drop down the box under braking
             let lazy = self.def.engine.redline_rpm * 0.60;
             let up_rpm = lazy + (self.def.engine.redline_rpm - 400.0 - lazy) * thr.powf(0.8);
-            let down_rpm = 2000.0 + 1400.0 * thr.max(input.brake);
+            // shift points scale with the engine, so a low-revving diesel still changes up
+            let scale = (self.def.engine.redline_rpm / 7200.0).min(1.0);
+            let down_rpm = (2000.0 + 1400.0 * thr.max(input.brake)) * scale;
             if self.gear < ng {
                 let r_next = self.gear_ratio_abs(self.gear + 1);
                 let rpm_after = rpm * r_next / r_cur;
-                if rpm > up_rpm && rpm_after > down_rpm + 800.0 && input.brake < 0.5 {
+                if rpm > up_rpm && rpm_after > down_rpm + 800.0 * scale && input.brake < 0.5 {
                     self.start_shift(self.gear + 1);
                     return;
                 }
@@ -848,8 +853,15 @@ impl Vehicle {
         for i in 0..4 {
             let w = &self.wheels[i];
             if w.on_ground {
-                f_tot += body_f[i];
-                tq_tot += (w.cp - self.pos).cross(body_f[i]);
+                let mut f = body_f[i];
+                // a tyre in mud ploughs through it: drag that grows with speed, at the wheel, so one
+                // side in a bog pulls the car towards it
+                if w.surface == crate::world::SURF_MUD {
+                    let v = self.vel - w.n * self.vel.dot(w.n);
+                    f -= v * (w.load * MUD_PLOUGH) * (MUD_PLOUGH_MAX / (MUD_PLOUGH * v.length()).max(MUD_PLOUGH_MAX)).min(1.0);
+                }
+                f_tot += f;
+                tq_tot += (w.cp - self.pos).cross(f);
             }
         }
 
