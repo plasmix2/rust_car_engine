@@ -13,7 +13,7 @@ together, live. In the game: **Main menu > Multiplayer**.
 Up to 16 cars per room. Cars pass through each other (no car-to-car crashes yet), and other cars
 are drawn with your car's body in their own paint.
 
-## Putting the server online (one time, about 15 minutes)
+## Putting the server online (one time, about 10 minutes)
 
 The rooms run on **Cloudflare Workers** with **Durable Objects** (one per room). The free plan is
 enough for playing with friends: each driver costs about one request a second, and the free
@@ -21,54 +21,48 @@ plan allows 100,000 a day, so roughly 25 driver-hours a day.
 
 You only need to do this once. Nobody else needs an account: players just get the game.
 
+Everything happens in the browser: Cloudflare builds and deploys the server straight from this
+GitHub repository, so nothing needs installing on your PC.
+
 ### 1. Make a Cloudflare account
 
-Sign up at <https://dash.cloudflare.com/sign-up> (free). The first time you open **Workers & Pages**
-in the dashboard it asks you to pick a `workers.dev` subdomain, for example `merik`. Pick one.
+Sign up at <https://dash.cloudflare.com/sign-up> (free). The first time you open
+**Workers & Pages** it asks you to pick a `workers.dev` subdomain, for example `merik`. Pick one.
 
-### 2. Install Node.js
+### 2. Import the repository
 
-Get the LTS version from <https://nodejs.org> and install it. Check it in a terminal (PowerShell on
-Windows): `node --version` should print v20 or newer.
+1. In the Cloudflare dashboard open **Workers & Pages** and choose **Create application**.
+2. Choose **Import a repository** (GitHub). Sign in to GitHub when asked and let the Cloudflare
+   app see `plasmix2/rust_car_engine` (you can give it this one repository only).
+3. Pick `rust_car_engine` and fill in:
+   - **Project name**: `apex-rally-rooms` (it must match `name` in `server/wrangler.toml`,
+     or the build fails)
+   - **Branch**: `main`. Before the multiplayer pull request is merged, use
+     `claude/multiplayer-rooms` instead, and switch it to `main` afterwards under the Worker's
+     **Settings > Build**.
+   - **Build command**: leave empty
+   - **Deploy command**: `npx wrangler deploy` (the default)
+   - **Root directory** (under Advanced settings): `server`
+4. **Save and Deploy**. The first build takes a minute or two.
 
-### 3. Get the code and install the server's tools
+The Durable Objects the rooms need are on the free plan (`server/wrangler.toml` already asks for
+the free, SQLite kind). No API keys or secrets are needed.
 
-```bash
-git clone https://github.com/plasmix2/rust_car_engine
-cd rust_car_engine/server
-npm install
-```
+### 3. Check it is up
 
-(If you already have the repository, `git pull` and go into its `server` folder.)
-
-### 4. Log in to Cloudflare from the terminal
-
-```bash
-npx wrangler login
-```
-
-A browser window opens: sign in and press **Allow**. This stores a login on your computer only.
-You never need to paste a password or API key anywhere.
-
-### 5. Deploy
-
-```bash
-npx wrangler deploy
-```
-
-At the end it prints the address of your server, like
-`https://apex-rally-rooms.merik.workers.dev`. Open it in a browser: it should say
+When the build is green, the Worker's page shows its address, like
+`https://apex-rally-rooms.merik.workers.dev`. Open it: it should say
 `Apex Rally rooms: up (protocol 2)`.
 
-No secrets or keys are needed: the server only passes car positions between players.
+From now on, every push to that branch that changes the server redeploys it by itself.
 
-### 6. Point the game at the server
+### 4. Point the game at the server
 
 So every released build knows the address:
 
 1. On GitHub, open the repository's **Settings > Secrets and variables > Actions**.
 2. Choose the **Variables** tab (not Secrets) and **New repository variable**.
-3. Name: `APEX_SERVER`. Value: the address from step 5, e.g.
+3. Name: `APEX_SERVER`. Value: the address from step 3, e.g.
    `https://apex-rally-rooms.merik.workers.dev`.
 
 The next release (the next merge to `main`, or **Actions > Release > Run workflow**) has it built in,
@@ -81,18 +75,23 @@ to the address, or add this line to `settings.toml` next to the game:
 server = "https://apex-rally-rooms.merik.workers.dev"
 ```
 
-### 7. Play
+### 5. Play
 
 Open **Multiplayer**, **Create room**, and send the code to a friend. They pick **Join room**,
 type the code and press Enter.
 
 ### Updating the server later
 
-When `server/` changes, run `npx wrangler deploy` in that folder again. If `PROTOCOL` changed, deploy
-the server at the same time as the release, because older games are turned away with "update the
-game".
+Cloudflare redeploys it on every push to the branch it watches. If `PROTOCOL` changed, the
+server and the game release go out together when the change is merged, and older games are
+turned away with "update the game" until they auto-update.
 
-### Testing on your own computer
+### Deploying from a terminal instead
+
+If you ever prefer it: install Node.js, then in `server/` run `npm install`,
+`npx wrangler login` (signs in through the browser) and `npx wrangler deploy`.
+
+### Testing on your own computer (needs Node.js)
 
 ```bash
 cd server
