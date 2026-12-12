@@ -13,6 +13,9 @@ mod world;
 mod quality;
 #[path = "../src/stages.rs"]
 mod stages;
+#[path = "../src/map.rs"]
+#[allow(dead_code)]
+mod map;
 #[path = "../src/render.rs"]
 mod render;
 

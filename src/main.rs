@@ -3,6 +3,7 @@ mod audio;
 mod car_def;
 mod common;
 mod deform;
+mod map;
 mod tuning;
 mod net;
 mod ws;
@@ -36,7 +37,7 @@ use world::World;
 
 const PHYSICS_DT: f32 = 1.0 / 1000.0;
 const CAMERAS: [&str; 4] = ["CHASE", "FAR CHASE", "BONNET", "COCKPIT"];
-const CONTROLS: [(&str, &str); 15] = [
+const CONTROLS: [(&str, &str); 17] = [
     ("W  /  S", "Accelerate / brake, then reverse"),
     ("A  /  D", "Steer"),
     ("Space", "Handbrake"),
@@ -47,6 +48,8 @@ const CONTROLS: [(&str, &str); 15] = [
     ("T", "Time of day"),
     ("P", "Rain on / off"),
     ("L  /  H", "Headlights / horn"),
+    ("M", "Stage map (drag, scroll, click a waypoint)"),
+    ("N", "Sound on / off"),
     ("E  /  Q", "Shift up / down"),
     ("F2  /  F4", "HUD style / graphics preset"),
     ("U", "Install an update, when one is offered"),
@@ -75,6 +78,10 @@ struct Pad {
     handbrake: bool,
     horn: bool,
     look: Vec2,
+    /// left stick, both axes (for panning the map)
+    pan: Vec2,
+    /// right trigger minus left trigger
+    zoom: f32,
 }
 
 /// One-press commands, from keyboard, gamepad or menu.
@@ -101,6 +108,7 @@ enum Cmd {
     HudCycle,
     GraphicsCycle,
     Update,
+    Map,
 }
 
 /// Rows of the pause and settings menus.
@@ -246,6 +254,10 @@ struct Demo {
     /// go online: Some(None) creates a room, Some(Some(code)) joins one
     net: Option<Option<String>>,
     server: Option<String>,
+    /// open the stage map at this zoom (pixels per metre; 0 = whole stage)
+    map: Option<f32>,
+    /// put a waypoint this far round the lap (0..1)
+    waypoint: Option<f32>,
 }
 
 fn smoothstep(a: f32, b: f32, x: f32) -> f32 {
@@ -353,6 +365,12 @@ struct Game {
     hovered: Option<Hit>,
     cursor_visible: bool,
     cursor_pointer: bool,
+    // stage map
+    map: map::MapView,
+    /// built the first time the map opens on a stage
+    map_data: Option<Arc<map::MapData>>,
+    /// where the car has been on this stage (x, z), for the map
+    trail: Vec<[f32; 2]>,
 }
 
 /// Name and details from a car's name, e.g. "Apex Coupe (RWD, 1350 kg)" -> ("Apex Coupe", "RWD, 1350 kg").
@@ -558,6 +576,9 @@ impl Game {
             hovered: None,
             cursor_visible: true,
             cursor_pointer: false,
+            map: map::MapView::default(),
+            map_data: None,
+            trail: Vec::new(),
         };
         g.tod = sd.tod;
         g.rain_on = sd.rain;
@@ -695,7 +716,7 @@ impl Game {
             Item::Camera => ("Camera", ["Chase", "Far chase", "Bonnet", "Cockpit"][self.camera].into(), true, "Where you watch from. C while driving."),
             Item::TimeOfDay => ("Time of day", ["Morning", "Midday", "Sunset", "Night"][self.tod].into(), true, "T while driving."),
             Item::Weather => ("Weather", if self.rain_on { "Rain" } else { "Clear" }.into(), true, "Rain makes the gravel slippery\nand the tarmac shiny. P while driving."),
-            Item::Sound => ("Sound", on(!self.muted), true, "M while driving."),
+            Item::Sound => ("Sound", on(!self.muted), true, "N while driving."),
             Item::Fullscreen => ("Full screen", on(self.window.as_ref().is_some_and(|w| w.fullscreen().is_some())), true, "F11 at any time."),
             Item::Controls => ("Controls", String::new(), false, "Show every key. F1 while driving."),
             Item::MainMenu => ("Main menu", String::new(), false, "Leave the stage and go back\nto the main menu."),
@@ -800,6 +821,7 @@ impl Game {
     }
 
     fn start_stage(&mut self) {
+        self.trail.clear();
         let (p, r) = self.world.spawn();
         self.damage = Damage::default();
         self.place(p, r);
@@ -813,7 +835,115 @@ impl Game {
     }
 
     fn in_menus(&self) -> bool {
-        self.screen != Screen::Playing || self.paused || self.controls_open()
+        self.screen != Screen::Playing || self.paused || self.controls_open() || self.map.open
+    }
+
+    fn window_size(&self) -> (f32, f32) {
+        self.window.as_ref().map_or((1600.0, 900.0), |w| {
+            let s = w.inner_size();
+            (s.width.max(1) as f32, s.height.max(1) as f32)
+        })
+    }
+
+    fn map_data(&mut self) -> Arc<map::MapData> {
+        if self.map_data.is_none() {
+            let name = stages::STAGES[self.stage_idx].name;
+            self.map_data = Some(Arc::new(map::MapData::build(&self.world, &self.stage.notes.iter().map(|n| (n.at, n.side, n.sev)).collect::<Vec<_>>(), name)));
+        }
+        self.map_data.clone().unwrap()
+    }
+
+    /// Open or close the stage map. Driving stops while it is open.
+    fn toggle_map(&mut self) {
+        if self.map.open {
+            self.map.close();
+            self.sfx(Sfx::UiTick);
+            if let Some(a) = self.audio.as_mut() {
+                a.set_paused(false);
+            }
+            return;
+        }
+        if self.screen != Screen::Playing || self.paused {
+            return;
+        }
+        let _ = self.map_data();
+        let p = self.vehicle.state().pos;
+        let (w, h) = self.window_size();
+        self.map.open_at(Vec2::new(p.x, p.z), w, h);
+        self.keys = Keys::default();
+        self.dragging = false;
+        self.release_cursor();
+        self.sfx(Sfx::UiTick);
+        if let Some(a) = self.audio.as_mut() {
+            a.set_paused(true);
+        }
+    }
+
+    /// Free roam: jump straight to the waypoint.
+    fn fast_travel(&mut self) {
+        let Some(wp) = self.map.waypoint else { return };
+        if self.mode != GameMode::FreeRoam {
+            self.banner("FAST TRAVEL IS FOR FREE ROAM", 1.6, [1.0, 0.55, 0.2, 1.0]);
+            return;
+        }
+        let (p, r) = self.world.pose_at(wp);
+        self.place(p, r);
+        self.stage.warp(wp);
+        self.map.waypoint = None;
+        self.trail.clear();
+        if self.map.open {
+            self.toggle_map();
+        }
+        self.note("FAST TRAVEL");
+    }
+
+    /// Something pressed on the map's own buttons.
+    fn map_button(&mut self, id: u8) {
+        let (w, h) = self.window_size();
+        match id {
+            map::BTN_ZOOM_IN => self.map.zoom_by(1.6, None, w, h),
+            map::BTN_ZOOM_OUT => self.map.zoom_by(1.0 / 1.6, None, w, h),
+            map::BTN_FIT => {
+                let d = self.map_data();
+                self.map.fit(&d, w, h);
+            }
+            map::BTN_CENTRE => self.map.centre_on_car(),
+            map::BTN_TRAVEL => self.fast_travel(),
+            map::BTN_CLEAR => self.map.waypoint = None,
+            _ => self.toggle_map(),
+        }
+        self.sfx(Sfx::UiTick);
+    }
+
+    /// Keys while the map is open. Returns true when the key was the map's.
+    fn map_key(&mut self, code: KeyCode, down: bool, repeat: bool) -> bool {
+        let held = match code {
+            KeyCode::KeyA | KeyCode::ArrowLeft => Some(0),
+            KeyCode::KeyD | KeyCode::ArrowRight => Some(1),
+            KeyCode::KeyW | KeyCode::ArrowUp => Some(2),
+            KeyCode::KeyS | KeyCode::ArrowDown => Some(3),
+            KeyCode::KeyE | KeyCode::Equal | KeyCode::NumpadAdd | KeyCode::PageUp => Some(4),
+            KeyCode::KeyQ | KeyCode::Minus | KeyCode::NumpadSubtract | KeyCode::PageDown => Some(5),
+            _ => None,
+        };
+        if let Some(k) = held {
+            self.map.keys[k] = down;
+            return true;
+        }
+        if !down || repeat {
+            return !matches!(code, KeyCode::F11);
+        }
+        match code {
+            KeyCode::KeyM | KeyCode::Escape | KeyCode::Tab => self.toggle_map(),
+            KeyCode::KeyC | KeyCode::Space => self.map_button(map::BTN_CENTRE),
+            KeyCode::KeyF | KeyCode::Home => self.map_button(map::BTN_FIT),
+            KeyCode::Enter | KeyCode::NumpadEnter => self.fast_travel(),
+            KeyCode::Backspace | KeyCode::Delete | KeyCode::KeyX => self.map.waypoint = None,
+            KeyCode::KeyN => self.command(Cmd::Mute),
+            KeyCode::F11 => return false,
+            _ => {}
+        }
+        true
     }
 
     /// The topmost thing under the mouse, from what the HUD drew last frame.
@@ -899,6 +1029,7 @@ impl Game {
                 self.tuning = true;
                 self.sfx(Sfx::UiTick);
             }
+            Hit::Map(id) => self.map_button(id),
             Hit::Tune(i) => self.tune_sel = i as usize,
             Hit::TuneArrow(i, right) => {
                 self.tune_sel = i as usize;
@@ -963,6 +1094,9 @@ impl Game {
         self.cam_init = true;
         self.last_wheels = None;
         self.stage = Stage::new(&self.world, save_file(i, &self.def));
+        self.map_data = None;
+        self.map = map::MapView::default();
+        self.trail.clear();
         self.tod = sd.tod;
         self.rain_on = sd.rain;
         self.rain = sd.rain as u8 as f32;
@@ -1281,6 +1415,7 @@ impl Game {
                 }
             }
             Cmd::Debug => self.debug = !self.debug,
+            Cmd::Map => self.toggle_map(),
             Cmd::Pause => self.set_paused(true),
             Cmd::HudCycle => {
                 self.hud_mode = self.hud_mode.next();
@@ -1516,9 +1651,14 @@ impl Game {
         use gilrs::{Axis, Button, EventType};
         let Some(g) = self.pads.as_mut() else { return };
         let mut cmds = Vec::new();
+        let mut map_buttons = Vec::new();
         while let Some(e) = g.next_event() {
             if let EventType::ButtonPressed(b, _) = e.event {
                 let menus = self.paused || self.screen != Screen::Playing;
+                if self.map.open {
+                    map_buttons.push(b);
+                    continue;
+                }
                 let c = match b {
                     Button::Start if self.screen == Screen::Title => Cmd::Select,
                     Button::Start => Cmd::Pause,
@@ -1536,6 +1676,7 @@ impl Game {
                     Button::North => Cmd::Camera,
                     Button::Select => Cmd::Recover,
                     Button::DPadUp => Cmd::Lights,
+                    Button::DPadDown => Cmd::Map,
                     Button::DPadLeft => Cmd::TimeOfDay,
                     Button::DPadRight => Cmd::Rain,
                     _ => continue,
@@ -1554,11 +1695,29 @@ impl Game {
             p.handbrake |= gp.is_pressed(Button::South);
             p.horn |= gp.is_pressed(Button::LeftThumb);
             p.look += Vec2::new(dz(gp.value(Axis::RightStickX)), dz(gp.value(Axis::RightStickY)));
+            p.pan += Vec2::new(dz(gp.value(Axis::LeftStickX)), -dz(gp.value(Axis::LeftStickY)));
+            p.zoom += trig(Button::RightTrigger2) - trig(Button::LeftTrigger2);
         }
         p.steer = p.steer.clamp(-1.0, 1.0);
         self.pad = p;
         for c in cmds {
             self.command(c);
+        }
+        for b in map_buttons {
+            match b {
+                Button::East | Button::DPadDown | Button::Start => self.toggle_map(),
+                Button::South => {
+                    if let Some(d) = self.map_data.clone() {
+                        self.map.mark_centre(&d);
+                        self.sfx(Sfx::UiTick);
+                    }
+                }
+                Button::West => self.map.waypoint = None,
+                Button::North => self.fast_travel(),
+                Button::RightThumb | Button::LeftThumb => self.map_button(map::BTN_CENTRE),
+                Button::Select => self.map_button(map::BTN_FIT),
+                _ => {}
+            }
         }
     }
 
@@ -1587,7 +1746,15 @@ impl Game {
         let dt = (now - self.last).as_secs_f32().min(0.05);
         self.last = now;
         self.poll_pad();
-        let (state, cam) = self.update(if self.paused { 0.0 } else { dt });
+        if self.map.open {
+            let d = self.map_data();
+            let p = self.vehicle.state().pos;
+            let (w, h) = self.window_size();
+            self.map.pad_pan = self.pad.pan;
+            self.map.pad_zoom = self.pad.zoom;
+            self.map.update(&d, Vec2::new(p.x, p.z), self.mouse, dt, w, h);
+        }
+        let (state, cam) = self.update(if self.paused || self.map.open { 0.0 } else { dt });
         if let Some(r) = self.renderer.as_mut() {
             r.render(&state, &cam);
         }
@@ -1895,6 +2062,60 @@ impl Game {
             let l = (f.x * f.x + f.z * f.z).sqrt().max(1e-4);
             [f.x / l, f.z / l]
         };
+
+        // ---- stage map: the trail, the way to the waypoint, and the map itself when open
+        let car_xz = [state.pos.x, state.pos.z];
+        if self.screen == Screen::Playing && dt > 0.0 && self.trail.last().is_none_or(|l| Vec2::from(*l).distance(Vec2::from(car_xz)) > 4.0) {
+            if self.trail.len() >= 6000 {
+                self.trail.drain(..1000);
+            }
+            self.trail.push(car_xz);
+        }
+        let (mut map_frame, mut route_pts, mut waypoint) = (None, Vec::new(), None);
+        if let (Some(wp), Some(d)) = (self.map.waypoint, self.map_data.clone()) {
+            let n = d.road.len().max(1);
+            let car = Vec2::from(car_xz);
+            let car_idx = if Vec2::from(d.road[self.stage.idx % n]).distance(car) < 40.0 { self.stage.idx % n } else { d.nearest(car).map_or(0, |(i, _)| i) };
+            let (steps, dir) = d.route(car_idx, wp, free);
+            let near = Vec2::from(d.road[wp % n]).distance(car) < 14.0;
+            if near && !self.map.open && self.screen == Screen::Playing {
+                self.map.waypoint = None;
+                self.banner("WAYPOINT REACHED", 1.6, [0.25, 0.70, 1.0, 1.0]);
+                self.sfx(Sfx::Checkpoint);
+            } else {
+                route_pts = (0..=steps).step_by(2).map(|s| d.road[(car_idx as i32 + dir * s as i32).rem_euclid(n as i32) as usize]).collect();
+                waypoint = Some((d.road[wp % n], steps as f32 * d.step_len()));
+            }
+        }
+        if self.map.open {
+            let d = self.map_data();
+            let n = d.road.len().max(1);
+            let car = Vec2::from(car_xz);
+            let car_idx = if Vec2::from(d.road[self.stage.idx % n]).distance(car) < 40.0 { self.stage.idx % n } else { d.nearest(car).map_or(0, |(i, _)| i) };
+            let ghost = self.stage.ghost().filter(|_| !free).map(|(p, _)| [p.x, p.z]);
+            map_frame = Some(render::hud::MapFrame {
+                route: self.map.waypoint.map(|wp| d.route(car_idx, wp, free)),
+                data: d,
+                center: self.map.center.into(),
+                zoom: self.map.zoom,
+                anim: self.map.anim,
+                follow: self.map.follow,
+                hover: self.map.hover,
+                mouse: self.mouse.map(|m| m.into()),
+                waypoint: self.map.waypoint,
+                car: car_xz,
+                fwd,
+                car_idx,
+                ghost,
+                others: self.net.cars().iter().map(|c| { let p = c.pose().0; [p.x, p.z] }).collect(),
+                trail: self.trail.clone(),
+                free,
+                lap: self.stage.lap,
+                time: self.stage.time,
+                best: self.stage.best_time(),
+                progress: self.stage.progress(),
+            });
+        }
         if let Some(r) = self.renderer.as_mut() {
             r.fx = render::SceneFx { rain: self.rain, wet: self.wet, flash: self.flash, lights, inside, cam_vel: if self.paused || self.screen != Screen::Playing { Vec3::ZERO } else { state.vel } };
             // the ghost and other players go down the same path
@@ -1914,6 +2135,9 @@ impl Game {
             hd.free_roam = free;
             hd.car_xz = [state.pos.x, state.pos.z];
             hd.fwd = fwd;
+            hd.map = map_frame;
+            hd.route = route_pts;
+            hd.waypoint = waypoint;
             let h = r.stage_hud();
             h.time = self.stage.time;
             h.best = self.stage.best_time();
@@ -2027,6 +2251,10 @@ impl Game {
                 std::thread::sleep(std::time::Duration::from_millis(16));
             }
         }
+        if let Some(f) = d.waypoint {
+            let data = self.map_data();
+            self.map.waypoint = Some((f.clamp(0.0, 0.999) * data.road.len() as f32) as usize);
+        }
         let mut worst = (0.0f32, 0.0f32);
         let (mut hits, mut air) = (0, 0.0f32);
         let steps = (d.secs * 60.0) as i32;
@@ -2052,6 +2280,21 @@ impl Game {
         if d.menu {
             self.paused = true;
             view = Some(self.update(0.0));
+        }
+        if let Some(z) = d.map {
+            let data = self.map_data();
+            self.toggle_map();
+            let (w, h) = self.window_size();
+            if z <= 0.0 {
+                self.map.fit(&data, w, h);
+            } else {
+                self.map.zoom_by(z / self.map.zoom.max(1e-4), None, w, h);
+            }
+            for _ in 0..60 {
+                let p = self.vehicle.state().pos;
+                self.map.update(&data, Vec2::new(p.x, p.z), self.mouse, 1.0 / 60.0, w, h);
+                view = Some(self.update(0.0));
+            }
         }
         if self.screen != Screen::Playing {
             view = Some(self.update(1.0 / 60.0));
@@ -2106,12 +2349,54 @@ impl ApplicationHandler for Game {
             WindowEvent::Focused(false) => {
                 // never leave a key stuck down after alt-tab
                 self.keys = Keys::default();
+                self.map.keys = [false; 6];
+                self.map.press = None;
                 self.dragging = false;
                 self.release_cursor();
             }
             WindowEvent::CursorMoved { position, .. } => {
-                self.mouse = Some(Vec2::new(position.x as f32, position.y as f32));
+                let p = Vec2::new(position.x as f32, position.y as f32);
+                if let (true, Some(last), Some((start, dragged))) = (self.map.open, self.mouse, self.map.press) {
+                    let moved = dragged || p.distance(start) > 5.0;
+                    self.map.press = Some((start, moved));
+                    if moved {
+                        self.map.pan_px(p - last);
+                    }
+                }
+                self.mouse = Some(p);
             }
+            WindowEvent::MouseWheel { delta, .. } if self.map.open => {
+                let dy = match delta {
+                    MouseScrollDelta::LineDelta(_, y) => y,
+                    MouseScrollDelta::PixelDelta(p) => p.y as f32 / 60.0,
+                };
+                let (w, h) = self.window_size();
+                self.map.zoom_by(1.25f32.powf(dy.clamp(-4.0, 4.0)), self.mouse, w, h);
+            }
+            WindowEvent::MouseInput { state, button, .. } if self.map.open => match (button, state) {
+                (MouseButton::Left, ElementState::Pressed) => self.map.press = self.mouse.map(|m| (m, false)),
+                (MouseButton::Left, ElementState::Released) => {
+                    let dragged = self.map.press.is_some_and(|(_, d)| d);
+                    self.map.press = None;
+                    if !dragged {
+                        match self.mouse.and_then(|p| self.hit_at(p)) {
+                            Some(Hit::Map(id)) => self.map_button(id),
+                            _ => {
+                                if let Some(d) = self.map_data.clone() {
+                                    let before = self.map.waypoint;
+                                    self.map.click(&d);
+                                    if self.map.waypoint != before {
+                                        self.sfx(Sfx::UiTick);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                (MouseButton::Right, ElementState::Pressed) => self.map.waypoint = None,
+                (MouseButton::Middle, ElementState::Pressed) => self.map_button(map::BTN_CENTRE),
+                _ => {}
+            },
             WindowEvent::CursorLeft { .. } => self.mouse = None,
             WindowEvent::MouseWheel { delta, .. } if self.in_menus() => {
                 let dy = match delta {
@@ -2166,6 +2451,9 @@ impl ApplicationHandler for Game {
                         return;
                     }
                 }
+                if self.map.open && self.map_key(code, down, event.repeat) {
+                    return;
+                }
                 match code {
                     KeyCode::ArrowUp | KeyCode::ArrowDown | KeyCode::ArrowLeft | KeyCode::ArrowRight if self.paused || self.screen != Screen::Playing => {}
                     KeyCode::KeyW | KeyCode::ArrowUp => self.keys.throttle = down && !self.paused,
@@ -2194,7 +2482,8 @@ impl ApplicationHandler for Game {
                         KeyCode::KeyT => Cmd::TimeOfDay,
                         KeyCode::KeyP => Cmd::Rain,
                         KeyCode::KeyL => Cmd::Lights,
-                        KeyCode::KeyM => Cmd::Mute,
+                        KeyCode::KeyM => Cmd::Map,
+                        KeyCode::KeyN => Cmd::Mute,
                         KeyCode::F1 => Cmd::Controls,
                         KeyCode::F3 => Cmd::Debug,
                         KeyCode::F11 => Cmd::Fullscreen,
@@ -2259,7 +2548,7 @@ fn main() {
             car = Some(a);
             continue;
         }
-        let d = demo.get_or_insert(Demo { secs: 12.0, shot: "shot.png".into(), tod: 0, rain: false, camera: 0, speed: 24.0, weave: 0.0, look: Vec2::ZERO, menu: false, wander: 0.0, quality: None, hud: None, free: false, screen: None, at: None, stage: None, car: None, paint: None, mouse: None, damage: None, tune: None, net: None, server: None });
+        let d = demo.get_or_insert(Demo { secs: 12.0, shot: "shot.png".into(), tod: 0, rain: false, camera: 0, speed: 24.0, weave: 0.0, look: Vec2::ZERO, menu: false, wander: 0.0, quality: None, hud: None, free: false, screen: None, at: None, stage: None, car: None, paint: None, mouse: None, damage: None, tune: None, map: None, waypoint: None, net: None, server: None });
         let mut num = || it.next().and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.0);
         match a.as_str() {
             "--secs" => d.secs = num(),
@@ -2294,6 +2583,8 @@ fn main() {
             "--paint" => d.paint = Some(num() as usize),
             "--mouse" => d.mouse = Some(Vec2::new(num(), num())),
             "--damage" => d.damage = Some(Vec2::new(num(), num())),
+            "--map" => d.map = Some(num()),
+            "--waypoint" => d.waypoint = Some(num()),
             _ => {}
         }
     }
