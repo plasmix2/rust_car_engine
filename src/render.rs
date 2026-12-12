@@ -71,6 +71,8 @@ struct Globals {
     qual2: [f32; 4],
     /// sea level, 1 on coastal stages
     sea: [f32; 4],
+    /// each window: crack origin (body space) and how cracked it is (>= 1 on a side or rear window = gone)
+    glass: [[f32; 4]; car::GLASS_SLOTS],
 }
 
 /// Everything the globals bind group needs besides the shadow map, kept so a bigger shadow map
@@ -184,6 +186,27 @@ pub struct SceneFx {
     pub cam_vel: Vec3,
 }
 
+/// How broken one window is.
+#[derive(Clone, Copy, Default)]
+struct GlassState {
+    /// 0 = whole; cracks spread as it rises; a side or rear window at 1 has burst
+    crack: f32,
+    /// where the cracks start, body space
+    origin: Vec3,
+    /// the hardest blow so far, which decides `origin`
+    strongest: f32,
+}
+
+/// A flying piece of broken window.
+struct Shard {
+    pos: Vec3,
+    vel: Vec3,
+    rot: Quat,
+    spin: Vec3,
+    age: f32,
+    size: f32,
+}
+
 /// Most other cars (ghost and other players) drawn at once.
 pub const MAX_OTHERS: usize = 16;
 /// Our car's instances: body, four wheels, steering wheel, four mud flaps. Other cars follow.
@@ -205,6 +228,7 @@ pub struct PlayerCar {
 }
 
 const MAX_STONES: usize = 300;
+const MAX_SHARDS: usize = 240;
 const RAIN_DROPS: u32 = 5000;
 /// Tiles per side of the scrolling rut texture (covers 128 m).
 const RUT_SLOTS: usize = 32;
@@ -296,6 +320,13 @@ pub struct Renderer {
     stones: Vec<(Vec3, Vec3, f32, f32)>,
     stone: GpuMesh,
     stone_inst: wgpu::Buffer,
+    /// windows of this car (None where it has none), and how each is broken
+    panes: [Option<car::Pane>; car::GLASS_SLOTS],
+    glass_state: [GlassState; car::GLASS_SLOTS],
+    shard: GpuMesh,
+    shard_inst: wgpu::Buffer,
+    shards: Vec<Shard>,
+    ground_y: f32,
     dust_acc: f32,
     /// 0..1 how much mud is caked on the car
     pub car_mud: f32,
@@ -731,6 +762,8 @@ impl Renderer {
             mb.add_box(Vec3::ZERO, Vec3::new(1.0, 0.7, 0.85), Quat::from_rotation_y(0.5), [0.20, 0.17, 0.14], 7.0);
             mesh_to_gpu(&device, &mb, "stone")
         };
+        let shard = mesh_to_gpu(&device, &car::build_shard(), "shard");
+        let shard_inst = device.create_buffer(&wgpu::BufferDescriptor { label: Some("shards"), size: (MAX_SHARDS * std::mem::size_of::<Instance>()) as u64, usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
         let stone_inst = device.create_buffer(&wgpu::BufferDescriptor { label: Some("stones"), size: (MAX_STONES * std::mem::size_of::<Instance>()) as u64, usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
         let post = mesh_to_gpu(&device, &geom::build_post(), "post");
         let gate = mesh_to_gpu(&device, &nature::build_gate(), "gate");
@@ -854,6 +887,12 @@ impl Renderer {
             stones: Vec::new(),
             stone,
             stone_inst,
+            panes: car::glass_panes(car),
+            glass_state: Default::default(),
+            shard,
+            shard_inst,
+            shards: Vec::new(),
+            ground_y: 0.0,
             rng: 0x1234_5677,
             car_inst,
             player_inst,
@@ -1118,6 +1157,8 @@ impl Renderer {
         self.interior_lite = mesh_to_gpu(d, &car::build_interior_lite(car), "interior lite");
         self.flap = mesh_to_gpu(d, &car::build_flap(car), "flap");
         self.flaps = car::flap_hinges(car);
+        self.panes = car::glass_panes(car);
+        self.glass_state = Default::default();
         self.steering = mesh_to_gpu(d, &car::build_steering_wheel(car), "steering");
         self.wheel = mesh_to_gpu(d, &car::build_wheel(car), "wheel");
         self.car_def = car.clone();
@@ -1270,6 +1311,7 @@ impl Renderer {
         }
         self.car_mud = (self.car_mud - dt * (0.002 + 0.010 * self.fx.rain) * (0.3 + v.min(30.0) / 30.0)).clamp(0.0, 1.0);
         self.update_wet_and_flaps(s, dt);
+        self.update_glass(s, dt);
         let back = s.rot * Vec3::Z;
         for w in &s.wheels {
             let rate = (w.slip_speed * 9.0 + (v - 8.0).max(0.0) * 0.8).min(70.0);
@@ -1307,6 +1349,79 @@ impl Renderer {
                     seed: e,
                 });
             }
+        }
+    }
+
+    /// Hits crack the windows. The laminated windscreen crazes outwards from where it was struck and
+    /// stays in its frame; the toughened side and rear windows take a knock and then burst all at once
+    /// into a shower of little pieces.
+    fn update_glass(&mut self, s: &VehicleState, dt: f32) {
+        // a repaired car (new stage, reset, new car) has new glass
+        if self.damage[0] <= 0.0 && self.glass_state.iter().any(|g| g.crack > 0.0) {
+            self.glass_state = Default::default();
+        }
+        self.ground_y = s.wheels.iter().map(|w| w.pos.y).sum::<f32>() * 0.25 - self.tire_r;
+        if s.impact > 3.0 {
+            let hit = s.impact - 3.0;
+            for i in 0..car::GLASS_SLOTS {
+                let Some(p) = self.panes[i] else { continue };
+                let g = &mut self.glass_state[i];
+                if i != 0 && g.crack >= 1.0 {
+                    continue;
+                }
+                let near = (-s.impact_at.distance(p.centre) / 1.1).exp();
+                let add = hit * near * if i == 0 { 0.09 } else { 0.10 };
+                if add < 0.02 {
+                    continue;
+                }
+                // the crack starts where the blow came closest, kept inside the glass
+                if add > g.strongest {
+                    g.strongest = add;
+                    let on = s.impact_at - p.normal * (s.impact_at - p.centre).dot(p.normal);
+                    let off = (on - p.centre).clamp_length_max(p.radius * 0.55);
+                    g.origin = p.centre + off;
+                }
+                g.crack = (g.crack + add).min(if i == 0 { 1.6 } else { 1.0 });
+                if i != 0 && g.crack >= 1.0 {
+                    self.burst(s, p);
+                }
+            }
+        }
+        // pieces of glass: tumble, bounce once or twice, and are gone
+        let gy = self.ground_y;
+        for sh in &mut self.shards {
+            sh.age += dt;
+            sh.vel.y -= 9.81 * dt;
+            sh.vel *= (-0.4 * dt).exp();
+            sh.pos += sh.vel * dt;
+            if sh.pos.y < gy + 0.01 && sh.vel.y < 0.0 {
+                sh.pos.y = gy + 0.01;
+                sh.vel = Vec3::new(sh.vel.x * 0.4, -sh.vel.y * 0.25, sh.vel.z * 0.4);
+                sh.spin *= 0.3;
+            }
+            sh.rot = Quat::from_scaled_axis(sh.spin * dt) * sh.rot;
+        }
+        self.shards.retain(|sh| sh.age < 2.6);
+    }
+
+    /// A toughened window lets go: pieces over the whole pane, thrown out by the blow and the car's speed.
+    fn burst(&mut self, s: &VehicleState, p: car::Pane) {
+        let n_world = s.rot * p.normal;
+        let tangent = p.normal.cross(Vec3::Y).normalize_or(Vec3::X);
+        let up = tangent.cross(p.normal);
+        for _ in 0..70 {
+            if self.shards.len() >= MAX_SHARDS {
+                break;
+            }
+            let (a, b, c, d, e) = (self.rnd() - 0.5, self.rnd() - 0.5, self.rnd(), self.rnd(), self.rnd());
+            let local = p.centre + tangent * (a * p.radius * 1.4) + up * (b * p.radius * 0.9);
+            let pos = s.pos + s.rot * local;
+            // most fall out and down, some are flung into the cabin
+            let out = if c < 0.75 { 0.5 + 2.5 * d } else { -1.5 * d };
+            let vel = s.vel * 0.9 + n_world * out + Vec3::new(e - 0.5, 0.4 * d, a) * 1.6;
+            let spin = Vec3::new(self.rnd() - 0.5, self.rnd() - 0.5, self.rnd() - 0.5) * 40.0;
+            let rot = Quat::from_scaled_axis(Vec3::new(a, b, c) * 6.0);
+            self.shards.push(Shard { pos, vel, rot, spin, age: 0.0, size: 1.0 + 1.0 * e });
         }
     }
 
@@ -1448,6 +1563,7 @@ impl Renderer {
             qual: [1.0 / self.quality.shadow_px as f32, if !self.quality.shadows { -1.0 } else { self.quality.wide_pcf as u8 as f32 }, self.quality.shafts as u8 as f32, self.quality.speed_blur as u8 as f32],
             qual2: [self.quality.view, self.quality.soft_shadows as u8 as f32, self.scale, self.quality.bloom_boost as u8 as f32],
             sea: [crate::world::SEA_LEVEL, self.sea, 0.0, 0.0],
+            glass: self.glass_state.map(|g| [g.origin.x, g.origin.y, g.origin.z, g.crack]),
         };
         self.queue.write_buffer(&self.globals_buf, 0, bytemuck::bytes_of(&globals));
 
@@ -1504,6 +1620,11 @@ impl Renderer {
             .collect();
         if !stones.is_empty() {
             self.queue.write_buffer(&self.stone_inst, 0, bytemuck::cast_slice(&stones));
+        }
+        // shards are not our car's glass: tint.w < -0.5 keeps the crack and wet looks off them
+        let shards: Vec<Instance> = self.shards.iter().map(|sh| Instance::new(Mat4::from_scale_rotation_translation(Vec3::splat(sh.size), sh.rot, sh.pos), [1.0, 1.0, 1.0, -2.0])).collect();
+        if !shards.is_empty() {
+            self.queue.write_buffer(&self.shard_inst, 0, bytemuck::cast_slice(&shards));
         }
 
         // HUD
@@ -1667,6 +1788,7 @@ impl Renderer {
 
             pass.set_pipeline(&pp.glass);
             draw(&mut pass, &self.glass, &self.car_inst, 0..1);
+            draw(&mut pass, &self.shard, &self.shard_inst, 0..shards.len() as u32);
             if !others.is_empty() {
                 pass.set_pipeline(&pp.ghost);
                 draw(&mut pass, &self.body, &self.car_inst, CAR_INSTS as u32..(CAR_INSTS + others.len()) as u32);

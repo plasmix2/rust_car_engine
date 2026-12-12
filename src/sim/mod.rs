@@ -145,6 +145,13 @@ pub struct Vehicle {
     /// hardest hit this frame: (speed, where on the car)
     hit: (f32, Vec3),
     brake_out: f32,
+    /// brake line pressure 0..1 (lags the pedal)
+    brk_p: f32,
+    abs_act: f32,
+    /// metal on the ground: sum of normal force x sliding speed (for audio)
+    scrape: f32,
+    /// points on the body shell that can touch the ground (body axes)
+    shell: [Vec3; 13],
     hand_out: f32,
     // engine / drivetrain
     omega_e: f32,
@@ -283,6 +290,22 @@ impl Vehicle {
             impact: 0.0,
             hit: (0.0, Vec3::ZERO),
             brake_out: 0.0,
+            brk_p: 0.0,
+            abs_act: 0.0,
+            scrape: 0.0,
+            shell: {
+                let [w, h, l] = b.size;
+                let zc = b.wheelbase * 0.5 - b.cg_to_front_axle;
+                let (sill, belt, roof) = (-b.cg_height + 0.22, -b.cg_height + 0.55 * h, -b.cg_height + h);
+                let (hx, hz) = (0.5 * w, 0.5 * l);
+                let (rx, rf, rr) = (0.36 * w, -0.22 * l, 0.28 * l);
+                [
+                    Vec3::new(-hx, sill, zc - hz), Vec3::new(hx, sill, zc - hz), Vec3::new(-hx, sill, zc + hz), Vec3::new(hx, sill, zc + hz),
+                    Vec3::new(-hx, belt, zc - hz), Vec3::new(hx, belt, zc - hz), Vec3::new(-hx, belt, zc + hz), Vec3::new(hx, belt, zc + hz),
+                    Vec3::new(-rx, roof, zc + rf), Vec3::new(rx, roof, zc + rf), Vec3::new(-rx, roof, zc + rr), Vec3::new(rx, roof, zc + rr),
+                    Vec3::new(0.0, roof, zc),
+                ]
+            },
             hand_out: 0.0,
             omega_e: c.idle,
             idle_i: 0.12,
@@ -325,6 +348,7 @@ impl Vehicle {
     pub fn clear_events(&mut self) {
         self.impact = 0.0;
         self.hit.0 = 0.0;
+        self.scrape = 0.0;
     }
 
     /// Crash response against solid posts: (x, z, radius, top) each. Trees are taller than the car
@@ -397,6 +421,122 @@ impl Vehicle {
         }
     }
 
+    /// Bump into another car: a box `half` = (half width, half length) wide round `pos`, turned
+    /// like `rot`, moving at `vel`, weighing `mass`. Only this car is pushed; in multiplayer the
+    /// other player's game works out the same crash from its side and pushes theirs.
+    ///
+    /// The other car is only known from the network, a little late, so it does not react to our
+    /// push straight away. So the bounce is worked out once, by whichever game sees the cars touch
+    /// first: it returns the other car's change of velocity, for its game to apply. With `bounce`
+    /// false the cars are only kept apart (for a moment after a crash, either side's).
+    pub fn collide_car(&mut self, pos: Vec3, rot: Quat, vel: Vec3, half: (f32, f32), mass: f32, bounce: bool) -> Option<Vec3> {
+        let [w, h, l] = self.def.body.size;
+        let zc = -self.c.a + self.c.wb * 0.5;
+        let centre = self.pos + self.quat * Vec3::new(0.0, 0.0, zc);
+        // one sitting on top of the other (a jump) passes over
+        if (pos.y - centre.y).abs() > h.max(1.0) * 1.1 {
+            return None;
+        }
+        let flat = |q: Quat| {
+            let mut f = q * Vec3::Z;
+            f.y = 0.0;
+            let f = f.normalize_or(Vec3::Z);
+            (Vec3::new(f.z, 0.0, -f.x), f)
+        };
+        let (ax, az) = flat(self.quat);
+        let (bx, bz) = flat(rot);
+        let (ha, hb) = ((w * 0.5, l * 0.5), half);
+        let mut d = pos - centre;
+        d.y = 0.0;
+        if d.length() > (ha.0 + ha.1 + hb.0 + hb.1) {
+            return None;
+        }
+        // separating axes of two boxes on the ground: the smallest overlap is the way out
+        let reach = |axis: Vec3, x: Vec3, z: Vec3, e: (f32, f32)| e.0 * x.dot(axis).abs() + e.1 * z.dot(axis).abs();
+        let mut best = (f32::MAX, Vec3::ZERO);
+        for axis in [ax, az, bx, bz] {
+            let gap = reach(axis, ax, az, ha) + reach(axis, bx, bz, hb) - d.dot(axis).abs();
+            if gap <= 0.0 {
+                return None;
+            }
+            if gap < best.0 {
+                best = (gap, if d.dot(axis) < 0.0 { -axis } else { axis });
+            }
+        }
+        let (depth, n) = best;
+        // where they touch: the corners of each that sit inside the other
+        let inside = |p: Vec3, c: Vec3, x: Vec3, z: Vec3, e: (f32, f32)| {
+            let r = p - c;
+            r.dot(x).abs() <= e.0 + 0.02 && r.dot(z).abs() <= e.1 + 0.02
+        };
+        let corners = |c: Vec3, x: Vec3, z: Vec3, e: (f32, f32)| [c + x * e.0 + z * e.1, c + x * e.0 - z * e.1, c - x * e.0 + z * e.1, c - x * e.0 - z * e.1];
+        let mut sum = Vec3::ZERO;
+        let mut k = 0.0;
+        let pos_flat = Vec3::new(pos.x, centre.y, pos.z);
+        for p in corners(pos_flat, bx, bz, hb) {
+            if inside(p, centre, ax, az, ha) {
+                sum += p;
+                k += 1.0;
+            }
+        }
+        for p in corners(centre, ax, az, ha) {
+            if inside(p, pos_flat, bx, bz, hb) {
+                sum += p;
+                k += 1.0;
+            }
+        }
+        let contact = if k > 0.0 { sum / k } else { centre + d * 0.5 };
+        // each game moves its own car half the way out
+        self.pos -= n * depth * 0.5;
+        let arm = contact - self.pos;
+        let inv = self.quat.inverse();
+        let v = self.vel + (self.quat * self.ang).cross(arm);
+        let vn = (v - vel).dot(n);
+        if vn <= 0.0 {
+            return None;
+        }
+        if !bounce {
+            // the other car has not moved off yet in what we have heard: just stay out of it
+            return None;
+        }
+        let inv_mass = |dir: Vec3| {
+            let t = inv * arm.cross(dir);
+            1.0 / self.c.mass + t.dot(self.c.inv_inertia * t)
+        };
+        // a fairly dead bump, like two cars' crumple zones
+        let jn = 1.3 * vn / (inv_mass(n) + 1.0 / mass.max(100.0));
+        let vt = {
+            let r = v - vel;
+            r - n * r.dot(n)
+        };
+        let td = vt.normalize_or_zero();
+        let jt = (vt.length() / inv_mass(td).max(1e-6)).min(0.3 * jn);
+        let j = -n * jn - td * jt;
+        self.vel += j / self.c.mass;
+        self.ang += self.c.inv_inertia * (inv * arm.cross(j));
+        self.ang = self.ang.clamp_length_max(6.0);
+        self.impact += vn;
+        if vn > self.hit.0 {
+            self.hit = (vn, inv * arm);
+        }
+        // the push the other car gets, equal and opposite, to send to its game
+        Some(-j / mass.max(100.0))
+    }
+
+    /// A shove from outside: another player's game worked out a crash and sent our share.
+    pub fn nudge(&mut self, dv: Vec3) {
+        let dv = dv.clamp_length_max(30.0);
+        self.vel += dv;
+        let speed = dv.length();
+        self.impact += speed;
+        if speed > self.hit.0 {
+            // struck on the side the push came from
+            let from = self.quat.inverse() * -dv.normalize_or_zero();
+            let [w, _, l] = self.def.body.size;
+            self.hit = (speed, Vec3::new(from.x * w * 0.5, 0.0, from.z * l * 0.5 - self.c.a + self.c.wb * 0.5));
+        }
+    }
+
     /// Reset and place the car at `pos` with orientation `rot` (e.g. on a stage start line).
     pub fn place(&mut self, pos: Vec3, rot: Quat) {
         self.reset(pos);
@@ -411,6 +551,7 @@ impl Vehicle {
         self.ang = Vec3::ZERO;
         self.steer_n = 0.0;
         self.cs = 0.0;
+        self.brk_p = 0.0;
         for i in 0..4 {
             let w = &mut self.wheels[i];
             w.omega = 0.0;
@@ -501,7 +642,7 @@ impl Vehicle {
             // (only once stopped: braking to a halt should not drop it straight into reverse)
             if input.brake > 0.05 && thr < 0.05 && vf < 0.4 {
                 self.rev_timer += h;
-                if self.rev_timer > 0.25 {
+                if self.rev_timer > 0.5 {
                     self.rev_timer = 0.0;
                     self.start_shift(-1);
                     return;
@@ -600,6 +741,12 @@ impl Vehicle {
         };
         self.thr_cmd = thr_cmd;
         self.brake_out = brk_cmd;
+        // a real brake pedal is progressive: the first part of the travel just trails the brakes,
+        // most of the stopping power is at the bottom; pressure builds over a few hundredths
+        let want = brk_cmd.clamp(0.0, 1.0).powf(1.8);
+        let tau = if want > self.brk_p { 0.07 } else { 0.04 };
+        self.brk_p += (want - self.brk_p) * (1.0 - (-h / tau).exp());
+        let brk_cmd = self.brk_p;
         self.hand_out = input.handbrake;
 
         // ---------------------------------------------------------------- suspension geometry
@@ -838,6 +985,7 @@ impl Vehicle {
         // ---------------------------------------------------------------- wheels
         let handbrake = input.handbrake;
         let mut body_f = [Vec3::ZERO; 4];
+        let mut abs_sum = 0.0;
         for i in 0..4 {
             let w = &mut self.wheels[i];
             let drive = c.shares[i] * ratio * c.eff * tc;
@@ -847,6 +995,7 @@ impl Vehicle {
             // ABS holds each tyre near its peak slip, so the fronts still steer while braking hard
             let kp = self.tire.kappa_peak;
             let abs_f = if self.def.assists.abs && speed > 3.0 { ((w.kappa + 1.5 * kp) / (0.45 * kp)).clamp(0.0, 1.0) } else { 1.0 };
+            if brk_cmd > 0.2 && w.on_ground { abs_sum += 0.25 * (1.0 - abs_f); }
             let brk_cmd = (if i == esc_wheel { brk_cmd.max(0.7 * esc_lvl) } else if i >= 2 { brk_cmd * (1.0 - 0.85 * esc_lvl) } else { brk_cmd }) * abs_f;
             let tb = if w.front {
                 brk_cmd * c.brk_f
@@ -878,6 +1027,43 @@ impl Vehicle {
                 tq_tot += (w.cp - self.pos).cross(f);
             }
         }
+
+        // how busy the ABS is, smoothed (it cycles far faster than a frame)
+        let busy = (abs_sum * 4.0f32).min(1.0);
+        self.abs_act += (busy - self.abs_act) * (1.0 - (-h / 0.06).exp());
+
+        // ---------------------------------------------------------------- body shell on the ground
+        // Rolled onto its roof or side, the shell rests and slides on the ground instead of falling
+        // through it (and then being flung out when a strut finds the surface again).
+        let mut scrape = 0.0;
+        let k_sh = c.mass * G * 25.0;
+        let c_sh = 2.0 * 0.8 * (k_sh * c.mass / 6.0).sqrt() / 2.0;
+        for p_b in self.shell {
+            let p = self.pos + rot * p_b;
+            let gy = ground.height(p.x, p.z);
+            if p.y >= gy + 0.05 { continue; }
+            let n = ground.normal(p.x, p.z);
+            let depth = (gy - p.y) * n.y;
+            if depth <= 0.0 { continue; }
+            let r = p - self.pos;
+            let vp = self.vel + omega_w.cross(r);
+            let vn = vp.dot(n);
+            let fn_ = (k_sh * depth.min(0.25) - c_sh * vn).max(0.0);
+            if fn_ <= 0.0 { continue; }
+            let vt = vp - n * vn;
+            let st = vt.length();
+            // metal and glass on dirt: it slides, but it drags hard
+            let ft = if st > 1e-4 { -vt / st * (0.55 * fn_ * (st / 0.4).tanh()) } else { Vec3::ZERO };
+            let f = n * fn_ + ft;
+            f_tot += f;
+            tq_tot += r.cross(f);
+            scrape += fn_ * st;
+            if -vn > 1.5 && -vn > self.hit.0 {
+                self.hit = (-vn, p_b);
+            }
+            if -vn > 1.5 { self.impact = self.impact.max(-vn); }
+        }
+        self.scrape = self.scrape.max(scrape);
 
         // ---------------------------------------------------------------- aero
         let v2 = self.vel.length_squared();
@@ -917,6 +1103,8 @@ impl Vehicle {
         s.shift_count = self.shifts;
         s.impact = self.impact;
         s.impact_at = self.hit.1;
+        s.abs = self.abs_act;
+        s.scrape = self.scrape;
         let _ = c;
         for i in 0..4 {
             let w = &self.wheels[i];

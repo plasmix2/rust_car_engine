@@ -10,3 +10,8 @@ class_name = "Room"
 [[migrations]]
 tag = "v1"
 new_sqlite_classes = ["Room"]
+
+# pull-request previews get their own rooms
+[[previews.durable_objects.bindings]]
+name = "ROOMS"
+class_name = "Room"

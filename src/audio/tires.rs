@@ -95,8 +95,8 @@ impl<const N: usize> Grains<N> {
 
 #[derive(Default, Clone, Copy)]
 struct Wheel {
-    /// share of each sound bank: 0 gravel, 1 loose, 2 grass, 3 tarmac, 4 snow
-    mix: [f32; 5],
+    /// share of each sound bank: 0 gravel, 1 loose, 2 grass, 3 tarmac, 4 snow, 5 mud
+    mix: [f32; 6],
     load: f32,
     slip: f32,
     next: f32,
@@ -146,6 +146,9 @@ pub struct Tires {
     ping_next: f32,
     /// metres to the next joint in the tarmac
     seam: f32,
+    /// 0..1 on a bridge deck: the planks drum under the tyres
+    pub bridge: f32,
+    plank: f32,
 }
 
 const PAN: [f32; 4] = [-0.55, 0.55, -0.7, 0.7];
@@ -178,12 +181,14 @@ impl Tires {
             sr,
             rng: Rng::new(0x7a31),
             grains: Grains::new(),
-            w: [Wheel { mix: [1.0, 0.0, 0.0, 0.0, 0.0], load: 0.0, slip: 0.0, next: 0.5, next_slip: 0.5 }; 4],
+            w: [Wheel { mix: [1.0, 0.0, 0.0, 0.0, 0.0, 0.0], load: 0.0, slip: 0.0, next: 0.5, next_slip: 0.5 }; 4],
             side: [mk(), mk()],
             speed: 0.0,
             wet: 0.0,
             ping_next: 1.0,
             seam: 6.0,
+            bridge: 0.0,
+            plank: 1.0,
         }
     }
     pub fn reset(&mut self) {
@@ -218,6 +223,18 @@ impl Tires {
             let amp = (0.012 + 0.02 * u) * heavy * (0.3 + 0.7 * fast);
             let (f, t60) = (self.rng.log_range(2500.0, 6500.0), self.rng.range(0.003, 0.008));
             self.grains.spawn(sr, Spec { f, q: 1.2, t60, attack: 0.0, amp, pan, delay });
+            return;
+        }
+        if which == 5 {
+            // mud: wet sucking squelches as the tread lets go, the odd splat of a thrown clod
+            let amp = (0.10 + 0.16 * u) * heavy * (0.5 + 0.5 * fast) * kick;
+            let (f, t60) = (self.rng.log_range(170.0, 520.0), self.rng.range(0.05, 0.12));
+            self.grains.spawn(sr, Spec { f, q: 3.5, t60, attack: 0.012, amp, pan, delay });
+            if u > 0.75 {
+                delay += (self.rng.range(0.02, 0.08) * sr) as u32;
+                let f = self.rng.log_range(700.0, 1500.0);
+                self.grains.spawn(sr, Spec { f, q: 1.6, t60: 0.03, attack: 0.002, amp: 0.6 * amp, pan, delay });
+            }
             return;
         }
         if which == 4 {
@@ -322,11 +339,27 @@ impl Tires {
             }
         }
 
+        // bridge deck: hollow drumming as each axle crosses the planks
+        if self.bridge > 0.5 && v > 1.0 {
+            self.plank -= v * dt;
+            if self.plank <= 0.0 {
+                self.plank = self.rng.range(0.9, 1.4);
+                let amp = 5.0 * smoothstep(1.0, 15.0, v).max(0.3) * contact;
+                let f = self.rng.range(65.0, 105.0);
+                for (i, &(wh, d)) in [(0usize, 0.0f32), (1, 0.0), (2, 2.5), (3, 2.5)].iter().enumerate() {
+                    let delay = ((d / v + 0.003 * i as f32) * sr) as u32;
+                    let heavy = (self.w[wh].load / 3500.0).clamp(0.2, 2.0).sqrt();
+                    self.grains.spawn(sr, Spec { f, q: 1.6, t60: 0.12, attack: 0.003, amp: amp * heavy, pan: PAN[wh], delay });
+                    self.grains.spawn(sr, Spec { f: self.rng.range(380.0, 650.0), q: 2.0, t60: 0.03, attack: 0.0, amp: 0.15 * amp * heavy, pan: PAN[wh], delay });
+                }
+            }
+        }
+
         // noise beds, left and right
         for s in 0..2 {
             let (a0, b0) = (self.w[s], self.w[s + 2]);
             let mix = |k: usize| 0.5 * (a0.mix[k] + b0.mix[k]);
-            let (gv, gd, gs, gt, gn) = (mix(0), mix(1), mix(2), mix(3), mix(4));
+            let (gv, gd, gs, gt, gn) = (mix(0), mix(1) + mix(5), mix(2), mix(3), mix(4));
             let ld = ((a0.load + b0.load) / 7000.0).clamp(0.0, 2.5).sqrt();
             let sl_w = |w: &Wheel| clamp01((w.slip - 0.5) / 7.0).powf(0.75) * (w.load / 3500.0).clamp(0.0, 2.2).sqrt();
             let sl = sl_w(&a0) + sl_w(&b0);

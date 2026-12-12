@@ -28,7 +28,7 @@ macro_rules! params {
         }
     };
 }
-params!(rpm, throttle, load, cut, boost, speed, gear, brake, rough, grounded, rain, wet, night, inside, forest, horn, master, paused);
+params!(rpm, throttle, load, cut, boost, speed, gear, brake, abs, scrape, rough, grounded, rain, wet, night, inside, forest, tunnel, bridge, horn, master, paused);
 
 impl Params {
     /// Replace anything non-finite or out of range.
@@ -41,13 +41,14 @@ impl Params {
         for x in [
             &mut self.throttle, &mut self.load, &mut self.cut, &mut self.boost, &mut self.brake, &mut self.grounded, &mut self.rain,
             &mut self.wet, &mut self.night, &mut self.inside, &mut self.forest, &mut self.horn, &mut self.master, &mut self.paused,
+            &mut self.abs, &mut self.scrape, &mut self.tunnel, &mut self.bridge,
         ] {
             c(x, 0.0, 1.0);
         }
         for i in 0..4 {
             c(&mut self.load4[i], 0.0, 20000.0);
             c(&mut self.slip4[i], 0.0, 60.0);
-            c(&mut self.surf4[i], 0.0, 4.0);
+            c(&mut self.surf4[i], 0.0, 5.0);
             c(&mut self.con4[i], 0.0, 1.0);
         }
         self
@@ -225,23 +226,28 @@ impl Director {
             speed,
             gear: s.gear as f32,
             brake: s.brake,
+            abs: s.abs,
+            // ~1 = a car's weight dragging along at 3 m/s
+            scrape: (sane(s.scrape, 0.0) / 36000.0).sqrt().min(1.0),
             rough: self.rough,
             grounded: grounded as f32 / 4.0,
-            rain: e.rain,
+            rain: e.rain * (1.0 - e.tunnel), // a tunnel roof keeps the rain off
             wet: e.wet,
             night: e.night,
             inside: e.inside,
             forest: e.forest,
+            tunnel: e.tunnel,
+            bridge: e.bridge,
             master: 1.0,
             ..Default::default()
         };
         for (i, w) in s.wheels.iter().enumerate() {
             p.load4[i] = w.load;
             p.slip4[i] = w.slip_speed.abs();
-            // the tyre-noise banks: 0 gravel, 1 loose (shoulder, mud), 2 grass, 3 tarmac, 4 snow
+            // the tyre-noise banks: 0 gravel, 1 loose shoulder, 2 grass, 3 tarmac, 4 snow, 5 mud
             p.surf4[i] = match w.surface {
                 3 /* world::SURF_ASPHALT */ => 3.0,
-                4 /* world::SURF_MUD */ => 1.0,
+                4 /* world::SURF_MUD */ => 5.0,
                 5 /* world::SURF_SNOW */ => 4.0,
                 s => s as f32,
             };

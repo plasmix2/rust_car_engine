@@ -160,6 +160,9 @@ pub enum Msg {
     Lap { id: PlayerId, time: f32 },
     /// client -> server: let's all drive this stage; server -> clients: `id` picked it
     Stage { id: PlayerId, stage: String },
+    /// `id` crashed into `to` and worked out the crash: `to`'s car changes velocity by `dv`.
+    /// The server passes it to `to` only. Games that don't know it just ignore it.
+    Bump { id: PlayerId, to: PlayerId, dv: [f32; 3] },
 }
 
 impl Msg {
@@ -252,7 +255,14 @@ impl RemoteCar {
 
     /// Where to draw the car at our time `now`.
     pub fn sample(&self, now: f32) -> Option<CarSnapshot> {
-        let t = now + self.offset? - INTERP_DELAY;
+        self.sample_behind(now, INTERP_DELAY)
+    }
+
+    /// Where the car is `delay` seconds before our time `now`. With no delay it is carried on
+    /// from the newest snapshot along its velocity: less smooth, but where it really is, which
+    /// is what matters when cars touch.
+    pub fn sample_behind(&self, now: f32, delay: f32) -> Option<CarSnapshot> {
+        let t = now + self.offset? - delay;
         let first = self.snaps.front()?;
         if t <= first.t {
             return Some(*first);
@@ -264,7 +274,7 @@ impl RemoteCar {
         }
         // ran out: carry on along the last velocity for a moment, then stop
         let last = *self.snaps.back()?;
-        let ahead = (t - last.t).min(0.25);
+        let ahead = (t - last.t).min(0.3);
         Some(CarSnapshot { pos: (Vec3::from_array(last.pos) + Vec3::from_array(last.vel) * ahead).to_array(), ..last })
     }
 }
@@ -281,6 +291,8 @@ pub enum NetEvent {
     Stage { by: String, stage: String },
     /// the room is gone: refused, connection lost or never made
     Closed(String),
+    /// player `from` crashed into us: our car changes velocity by the vector
+    Bumped(PlayerId, Vec3),
 }
 
 /// The game's side of multiplayer: who is in the room and where their cars are.
@@ -323,6 +335,13 @@ impl Session {
     /// What happened since the last call.
     pub fn take_events(&mut self) -> Vec<NetEvent> {
         std::mem::take(&mut self.events)
+    }
+
+    /// Tell player `to` that we crashed into them and how hard their car is shoved.
+    pub fn bump(&mut self, to: PlayerId, dv: Vec3) {
+        if let (true, Some(id)) = (self.in_room(), self.me) {
+            self.transport.send(&Msg::Bump { id, to, dv: dv.to_array() });
+        }
     }
 
     /// Ask the room to drive another stage.
@@ -396,6 +415,12 @@ impl Session {
                         self.events.push(NetEvent::Left(r.info.name));
                     }
                 }
+                Msg::Bump { id, to, dv } if Some(to) == self.me && self.remotes.contains_key(&id) => {
+                    let dv = Vec3::from_array(dv);
+                    if dv.is_finite() {
+                        self.events.push(NetEvent::Bumped(id, dv));
+                    }
+                }
                 Msg::Stage { id, stage } => {
                     let by = if Some(id) == self.me { "You".into() } else { self.name_of(id) };
                     self.events.push(NetEvent::Stage { by, stage });
@@ -422,14 +447,33 @@ impl Session {
         }
     }
 
+    /// Where every other car really is now, for crashing into: (player, snapshot).
+    pub fn bodies(&self) -> Vec<(PlayerId, &PlayerInfo, CarSnapshot)> {
+        self.remotes.iter().filter_map(|(id, r)| Some((*id, &r.info, r.sample_behind(self.clock, 0.0)?))).collect()
+    }
+
     /// Where to draw every other car right now.
     pub fn cars(&self) -> Vec<CarSnapshot> {
         self.remotes.values().filter_map(|r| r.sample(self.clock)).collect()
     }
 
     /// Every other player and where to draw their car right now (None until they have sent one).
-    pub fn players(&self) -> Vec<(PlayerId, &RemoteCar, Option<CarSnapshot>)> {
-        let mut v: Vec<_> = self.remotes.iter().map(|(id, r)| (*id, r, r.sample(self.clock))).collect();
+    /// Cars near `me` are drawn where they really are now rather than smoothly in the past, so a
+    /// crash looks like the cars touched.
+    pub fn players(&self, me: Vec3) -> Vec<(PlayerId, &RemoteCar, Option<CarSnapshot>)> {
+        let mut v: Vec<_> = self
+            .remotes
+            .iter()
+            .map(|(id, r)| {
+                let far = r.sample(self.clock);
+                let near = far.and_then(|f| {
+                    let d = Vec3::from_array(f.pos).distance(me);
+                    let k = ((d - 10.0) / 20.0).clamp(0.0, 1.0);
+                    r.sample_behind(self.clock, INTERP_DELAY * k * k * (3.0 - 2.0 * k))
+                });
+                (*id, r, near.or(far))
+            })
+            .collect();
         v.sort_by_key(|p| p.0);
         v
     }
@@ -460,6 +504,7 @@ mod tests {
     fn decodes_what_the_worker_sends() {
         assert_eq!(Msg::decode(r#"{"type":"welcome","protocol":2,"id":1,"room":"K7QXM","stage":"forest"}"#), Some(Msg::Welcome { protocol: 2, id: 1, room: "K7QXM".into(), stage: "forest".into() }));
         assert_eq!(Msg::decode(r#"{"type":"stage","id":3,"stage":"snow"}"#), Some(Msg::Stage { id: 3, stage: "snow".into() }));
+        assert_eq!(Msg::decode(r#"{"type":"bump","id":3,"to":1,"dv":[0,0,-4.5]}"#), Some(Msg::Bump { id: 3, to: 1, dv: [0.0, 0.0, -4.5] }));
         assert!(matches!(Msg::decode(r#"{"type":"joined","id":2,"player":{"name":"B","car":"rally","paint":1}}"#), Some(Msg::Joined { id: 2, .. })));
         let snap = Msg::decode(r#"{"type":"snap","id":1,"snap":{"t":1,"pos":[1,2,3],"rot":[0,0,0,1],"vel":[0,0,0],"steer":0,"spin":0,"rpm":3000,"gear":2,"flags":0}}"#);
         assert!(matches!(snap, Some(Msg::Snap { id: 1, snap }) if snap.pos == [1.0, 2.0, 3.0] && snap.gear == 2));

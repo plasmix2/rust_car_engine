@@ -1,5 +1,5 @@
 //! Render demo: a fake car drifts in circles. Usage:
-//!   cargo run --example render_demo -- [--stage ID] [--tod 0-3] [--secs N] [--screenshot out.png] [--t SECONDS] [--debug] [--no-controls] [--view chase|side|front|top] [--size WxH] [--preset NAME]
+//!   cargo run --example render_demo -- [--stage ID] [--tod 0-3] [--secs N] [--screenshot out.png] [--t SECONDS] [--debug] [--no-controls] [--view chase|side|front|top|far] [--size WxH] [--preset NAME]
 #![allow(dead_code)]
 #[path = "../src/car_def.rs"]
 mod car_def;
@@ -46,6 +46,8 @@ struct Args {
     mud: f32,
     stage: Option<String>,
     tod: Option<usize>,
+    /// crashes before the screenshot: (speed lost in m/s, where on the car: front|left|right|roof|rear)
+    crash: Vec<(f32, String)>,
 }
 
 fn fake_state(def: &car_def::CarDef, world: &world::World, t: f32) -> VehicleState {
@@ -109,6 +111,7 @@ fn camera(view: &str, s: &VehicleState, t: f32, def: &car_def::CarDef) -> Camera
             let e = c + s.rot * render::driver_eye(def);
             (e, e + fwd * 10.0)
         }
+        "far" => (c + right * 26.0 - fwd * 6.0 + Vec3::Y * 2.0, c + fwd * 4.0 - Vec3::Y * 2.0),
         "rear" => (c - fwd * 7.0 + right * 2.2 + Vec3::Y * 1.4, c),
         _ => (c - fwd * 7.5 + Vec3::Y * 2.4 - right * 1.0, c + fwd * 3.0),
     };
@@ -155,6 +158,28 @@ impl ApplicationHandler for App {
             r.fx.inside = self.args.view == "cockpit";
             r.car_wet = self.args.wet;
             r.car_mud = self.args.mud;
+            if !self.args.crash.is_empty() {
+                r.damage = [0.6, 0.0];
+                let [w, h, l] = self.def.body.size;
+                for (v, at) in &self.args.crash {
+                    // the screenshot car stands still, so the glass should not fly off at its speed
+                    let mut c = s;
+                    c.vel = Vec3::ZERO;
+                    c.impact = *v;
+                    c.impact_at = match at.as_str() {
+                        "left" => Vec3::new(-w * 0.5, 0.1, -0.2),
+                        "right" => Vec3::new(w * 0.5, 0.1, -0.2),
+                        "roof" => Vec3::new(0.0, h * 0.6, -0.4),
+                        "rear" => Vec3::new(0.0, 0.0, l * 0.5),
+                        _ => Vec3::new(0.15, 0.2, -l * 0.42),
+                    };
+                    r.step_effects_dt(&c, 1.0 / 60.0);
+                }
+                let still = VehicleState { vel: Vec3::ZERO, ..s };
+                for _ in 0..6 {
+                    r.step_effects_dt(&still, 1.0 / 60.0);
+                }
+            }
             let cam = camera(&self.args.view, &s, self.args.t, &self.def);
             for _ in 0..40 {
                 let _ = r.capture(&s, &cam);
@@ -204,7 +229,7 @@ impl ApplicationHandler for App {
 
 fn main() {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
-    let mut a = Args { secs: None, shot: None, t: 6.0, debug: false, controls: true, view: "chase".into(), size: (1600, 900), preset: None, car: "assets/cars/rally.toml".into(), stage: None, tod: None, wet: 0.0, mud: 0.0 };
+    let mut a = Args { secs: None, shot: None, t: 6.0, debug: false, controls: true, view: "chase".into(), size: (1600, 900), preset: None, car: "assets/cars/rally.toml".into(), stage: None, tod: None, wet: 0.0, mud: 0.0, crash: Vec::new() };
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
         match arg.as_str() {
@@ -215,6 +240,11 @@ fn main() {
             "--no-controls" => a.controls = false,
             "--car" => a.car = it.next().unwrap_or_default(),
             "--wet" => a.wet = it.next().and_then(|v| v.parse().ok()).unwrap_or(1.0),
+            "--crash" => {
+                if let Some((v, at)) = it.next().as_deref().and_then(|x| x.split_once('@')) {
+                    a.crash.push((v.parse().unwrap_or(20.0), at.to_string()));
+                }
+            }
             "--mud" => a.mud = it.next().and_then(|v| v.parse().ok()).unwrap_or(0.6),
             "--stage" => a.stage = it.next(),
             "--tod" => a.tod = it.next().and_then(|v| v.parse().ok()),
@@ -236,6 +266,11 @@ fn main() {
             let st = stages::STAGES.iter().find(|s| s.id == id).expect("no such stage");
             let w = world::World::generate_with(st.seed, st.layout());
             // --t for the car to be at each tunnel's entrance
+            for b in &w.bridges {
+                if let Some(i) = w.centerline.iter().position(|p| *p == b.deck[0]) {
+                    println!("bridge at --t {:.1}", (i as f32 - 12.0) * w.length / w.centerline.len() as f32 / 22.0);
+                }
+            }
             for t in &w.tunnels {
                 println!("tunnel at --t {:.1}", (t.start as f32 - 12.0) * w.length / w.centerline.len() as f32 / 22.0);
             }
