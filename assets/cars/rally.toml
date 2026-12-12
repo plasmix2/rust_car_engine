@@ -10,6 +10,7 @@ track_front = 1.60
 track_rear = 1.60
 size = [1.86, 1.43, 4.02]
 color = [0.03, 0.10, 0.42]
+style = "rally"
 
 [engine]
 idle_rpm = 1100.0

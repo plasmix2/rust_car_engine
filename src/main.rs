@@ -689,7 +689,7 @@ impl Game {
                 Preset::Performance => "Low detail and a lower render\nresolution that adjusts itself to\nkeep the frame rate smooth.\nBest for laptops.",
                 Preset::Balanced => "Good looks with resolution that\ndrops automatically when the frame\nrate falls below about 40.",
                 Preset::Quality => "Sharper shadows, anti-aliasing and\nlight shafts. Resolution still\nadjusts if the frame rate drops.",
-                Preset::Ultra => "Everything on, always at full\nresolution. Needs a strong GPU.",
+                Preset::Ultra => "Supersampled at 150%, 4K soft\nshadows, twice the grass and a\nmuch longer view of the forest.\nNeeds a strong GPU.",
             }),
             Item::Hud => ("HUD", self.hud_mode.name().into(), true, "Minimal: speed, revs, map and timer.\nFull: adds tyres, G-force and pedals.\nOff: a clean screen for photos.\nF2 cycles it while driving."),
             Item::Camera => ("Camera", ["Chase", "Far chase", "Bonnet", "Cockpit"][self.camera].into(), true, "Where you watch from. C while driving."),

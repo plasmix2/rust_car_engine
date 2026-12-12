@@ -1,5 +1,5 @@
 //! Render demo: a fake car drifts in circles. Usage:
-//!   cargo run --example render_demo -- [--secs N] [--screenshot out.png] [--t SECONDS] [--debug] [--no-controls] [--view chase|side|front|top] [--size WxH]
+//!   cargo run --example render_demo -- [--stage ID] [--tod 0-3] [--secs N] [--screenshot out.png] [--t SECONDS] [--debug] [--no-controls] [--view chase|side|front|top] [--size WxH] [--preset NAME]
 #![allow(dead_code)]
 #[path = "../src/car_def.rs"]
 mod car_def;
@@ -36,7 +36,13 @@ struct Args {
     controls: bool,
     view: String,
     size: (u32, u32),
+    preset: Option<String>,
     car: String,
+    /// wet paint (0..1) and caked mud (0..1) for the screenshot
+    wet: f32,
+    mud: f32,
+    stage: Option<String>,
+    tod: Option<usize>,
 }
 
 fn fake_state(def: &car_def::CarDef, world: &world::World, t: f32) -> VehicleState {
@@ -86,7 +92,7 @@ fn fake_state(def: &car_def::CarDef, world: &world::World, t: f32) -> VehicleSta
     s
 }
 
-fn camera(view: &str, s: &VehicleState, t: f32) -> Camera {
+fn camera(view: &str, s: &VehicleState, t: f32, def: &car_def::CarDef) -> Camera {
     let fwd = s.rot * -Vec3::Z;
     let right = s.rot * Vec3::X;
     let c = s.pos;
@@ -94,6 +100,11 @@ fn camera(view: &str, s: &VehicleState, t: f32) -> Camera {
         "side" => (c + right * 7.0 + Vec3::Y * 0.9, c),
         "front" => (c + fwd * 6.0 + right * 2.5 + Vec3::Y * 1.0, c),
         "top" => (c + Vec3::Y * 30.0 + Vec3::Z * 0.01, c),
+        "close" => (c + right * 2.6 - fwd * 1.2 + Vec3::Y * 0.9, c - fwd * 0.4),
+        "cockpit" => {
+            let e = c + s.rot * render::driver_eye(def);
+            (e, e + fwd * 10.0)
+        }
         "rear" => (c - fwd * 7.0 + right * 2.2 + Vec3::Y * 1.4, c),
         _ => (c - fwd * 7.5 + Vec3::Y * 2.4 - right * 1.0, c + fwd * 3.0),
     };
@@ -119,7 +130,13 @@ impl ApplicationHandler for App {
         let attrs = Window::default_attributes().with_title("render_demo").with_inner_size(winit::dpi::PhysicalSize::new(self.args.size.0, self.args.size.1));
         let window = Arc::new(el.create_window(attrs).unwrap());
         let mut r = Renderer::new(window.clone(), &self.def, &self.world);
+        if let Some(p) = self.args.preset.as_deref().and_then(quality::Preset::from_name) {
+            r.set_preset(p);
+        }
         r.set_debug(self.args.debug);
+        if let Some(t) = self.args.tod {
+            r.set_tod(t);
+        }
         r.set_controls_visible(self.args.controls);
         r.set_hud_input(0.8, 0.0, -0.4);
         if let Some(path) = self.args.shot.clone() {
@@ -131,7 +148,10 @@ impl ApplicationHandler for App {
                 s = fake_state(&self.def, &self.world, i as f32 / 60.0);
                 r.step_effects(&s);
             }
-            let cam = camera(&self.args.view, &s, self.args.t);
+            r.fx.inside = self.args.view == "cockpit";
+            r.car_wet = self.args.wet;
+            r.car_mud = self.args.mud;
+            let cam = camera(&self.args.view, &s, self.args.t, &self.def);
             for _ in 0..40 {
                 let _ = r.capture(&s, &cam);
             }
@@ -164,7 +184,7 @@ impl ApplicationHandler for App {
                     }
                 }
                 let s = fake_state(&self.def, &self.world, t);
-                let cam = camera(&self.args.view, &s, t);
+                let cam = camera(&self.args.view, &s, t, &self.def);
                 if let Some(r) = &mut self.renderer {
                     r.render(&s, &cam);
                 }
@@ -180,7 +200,7 @@ impl ApplicationHandler for App {
 
 fn main() {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
-    let mut a = Args { secs: None, shot: None, t: 6.0, debug: false, controls: true, view: "chase".into(), size: (1600, 900), car: "assets/cars/rally.toml".into() };
+    let mut a = Args { secs: None, shot: None, t: 6.0, debug: false, controls: true, view: "chase".into(), size: (1600, 900), preset: None, car: "assets/cars/rally.toml".into(), stage: None, tod: None, wet: 0.0, mud: 0.0 };
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
         match arg.as_str() {
@@ -190,7 +210,12 @@ fn main() {
             "--debug" => a.debug = true,
             "--no-controls" => a.controls = false,
             "--car" => a.car = it.next().unwrap_or_default(),
+            "--wet" => a.wet = it.next().and_then(|v| v.parse().ok()).unwrap_or(1.0),
+            "--mud" => a.mud = it.next().and_then(|v| v.parse().ok()).unwrap_or(0.6),
+            "--stage" => a.stage = it.next(),
+            "--tod" => a.tod = it.next().and_then(|v| v.parse().ok()),
             "--view" => a.view = it.next().unwrap_or_default(),
+            "--preset" => a.preset = it.next(),
             "--size" => {
                 if let Some(v) = it.next() {
                     if let Some((w, h)) = v.split_once('x') {
@@ -202,9 +227,21 @@ fn main() {
         }
     }
     let def = car_def::CarDef::load(&a.car).expect("load car");
+    let world = match &a.stage {
+        Some(id) => {
+            let st = stages::STAGES.iter().find(|s| s.id == id).expect("no such stage");
+            let w = world::World::generate_with(st.seed, st.layout());
+            // --t for the car to be at each tunnel's entrance
+            for t in &w.tunnels {
+                println!("tunnel at --t {:.1}", (t.start as f32 - 12.0) * w.length / w.centerline.len() as f32 / 22.0);
+            }
+            w
+        }
+        None => world::World::generate(7),
+    };
     let el = EventLoop::new().unwrap();
     el.set_control_flow(ControlFlow::Poll);
-    let mut app = App { args: a, def, world: world::World::generate(7), window: None, renderer: None, start: Instant::now(), frames: 0 };
+    let mut app = App { args: a, def, world, window: None, renderer: None, start: Instant::now(), frames: 0 };
     el.run_app(&mut app).unwrap();
 }
 

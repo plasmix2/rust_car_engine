@@ -10,6 +10,7 @@ track_front = 1.52
 track_rear = 1.54
 size = [1.82, 1.30, 4.40]
 color = [0.55, 0.02, 0.02]
+style = "street"
 
 [engine]
 idle_rpm = 900.0

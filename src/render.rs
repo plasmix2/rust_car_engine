@@ -21,6 +21,8 @@ pub mod car;
 pub mod hud;
 #[path = "render/nature.rs"]
 mod nature;
+#[path = "render/truck.rs"]
+mod truck;
 
 use geom::{Instance, MeshBuilder, Vertex};
 
@@ -38,7 +40,7 @@ const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 const HDR: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 /// Half-width in metres of the near and far sun-shadow maps.
 const SHADOW_R: [f32; 2] = [26.0, 150.0];
-const MAX_BLOOM: usize = 5;
+const MAX_BLOOM: usize = 6;
 const HUD_MSAA: u32 = 4;
 const MAX_DUST: usize = 700;
 
@@ -65,6 +67,48 @@ struct Globals {
     mot: [f32; 4],
     /// shadow texel size, wide shadow filter, light shafts, speed blur
     qual: [f32; 4],
+    /// plant view-distance multiplier, soft shadows, supersampling factor, bloom boost
+    qual2: [f32; 4],
+}
+
+/// Everything the globals bind group needs besides the shadow map, kept so a bigger shadow map
+/// can be made the first time a preset asks for it.
+struct GlobalsRes {
+    bgl: wgpu::BindGroupLayout,
+    sky_view: wgpu::TextureView,
+    sky_samp: wgpu::Sampler,
+    cmp_samp: wgpu::Sampler,
+    ground_view: wgpu::TextureView,
+    base_view: wgpu::TextureView,
+    rut_view: wgpu::TextureView,
+}
+
+impl GlobalsRes {
+    fn bind_group(&self, device: &wgpu::Device, globals_buf: &wgpu::Buffer, shadow_all: &wgpu::TextureView) -> wgpu::BindGroup {
+        use wgpu::BindingResource as Res;
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("globals bg"),
+            layout: &self.bgl,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: globals_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: Res::TextureView(&self.sky_view) },
+                wgpu::BindGroupEntry { binding: 2, resource: Res::Sampler(&self.sky_samp) },
+                wgpu::BindGroupEntry { binding: 3, resource: Res::TextureView(shadow_all) },
+                wgpu::BindGroupEntry { binding: 4, resource: Res::Sampler(&self.cmp_samp) },
+                wgpu::BindGroupEntry { binding: 5, resource: Res::TextureView(&self.ground_view) },
+                wgpu::BindGroupEntry { binding: 6, resource: Res::TextureView(&self.base_view) },
+                wgpu::BindGroupEntry { binding: 7, resource: Res::TextureView(&self.rut_view) },
+            ],
+        })
+    }
+}
+
+/// Two-cascade sun shadow map of `px` texels per side: the array view and one view per cascade.
+fn make_shadow_tex(device: &wgpu::Device, px: u32) -> (wgpu::TextureView, [wgpu::TextureView; 2]) {
+    let t = device.create_texture(&wgpu::TextureDescriptor { label: Some("sun shadow"), size: wgpu::Extent3d { width: px, height: px, depth_or_array_layers: 2 }, mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format: DEPTH_FORMAT, usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING, view_formats: &[] });
+    let all = t.create_view(&wgpu::TextureViewDescriptor { dimension: Some(wgpu::TextureViewDimension::D2Array), ..Default::default() });
+    let views = [0u32, 1].map(|i| t.create_view(&wgpu::TextureViewDescriptor { dimension: Some(wgpu::TextureViewDimension::D2), base_array_layer: i, array_layer_count: Some(1), ..Default::default() }));
+    (all, views)
 }
 
 #[repr(C)]
@@ -98,6 +142,8 @@ struct SpeciesGpu {
     lo: Option<GpuMesh>,
     inst: wgpu::Buffer,
     chunks: Vec<(std::ops::Range<u32>, Vec3, f32)>,
+    /// instances are shuffled within each chunk, so drawing only the first part thins it evenly
+    thin: bool,
     lod_dist: f32,
     max_dist: f32,
     shadow_dist: f32,
@@ -138,6 +184,8 @@ pub struct SceneFx {
 
 /// Most other cars (ghost and other players) drawn at once.
 pub const MAX_OTHERS: usize = 16;
+/// Our car's instances: body, four wheels, steering wheel, four mud flaps. Other cars follow.
+const CAR_INSTS: usize = 10;
 
 /// Another player's car, drawn solid in their paint (with this car's shape for now).
 #[derive(Clone, Copy, Debug)]
@@ -180,13 +228,26 @@ pub struct Renderer {
     lin_clamp: wgpu::Sampler,
 
     globals_buf: wgpu::Buffer,
-    bind_groups: [wgpu::BindGroup; 2],
+    globals_res: GlobalsRes,
+    /// one per shadow map size in `shadow_sizes`, made on demand
+    bind_groups: Vec<wgpu::BindGroup>,
+    shadow_sizes: Vec<u32>,
     hud_bind: wgpu::BindGroup,
     atlas_tex: wgpu::Texture,
     p_comp: wgpu::RenderPipeline,
     glass: GpuMesh,
     interior: GpuMesh,
     lightpod: GpuMesh,
+    /// cabin seen from outside (the full interior is only drawn from the driver's seat)
+    interior_lite: GpuMesh,
+    /// one mud flap, drawn at each hinge
+    flap: GpuMesh,
+    flaps: Vec<car::Flap>,
+    /// swing of each flap: angle (rad, + = bottom swung back) and its rate
+    flap_swing: [(f32, f32); 4],
+    prev_vel: Vec3,
+    /// 0..1 how wet the car's paint is (rain, spray, puddles, mud)
+    pub car_wet: f32,
     steering: GpuMesh,
     car_def: CarDef,
     p_sh_mesh: wgpu::RenderPipeline,
@@ -224,7 +285,7 @@ pub struct Renderer {
     patch: GpuMesh,
     front_z: f32,
     sun: Vec3,
-    shadow_views: [[wgpu::TextureView; 2]; 2],
+    shadow_views: Vec<[wgpu::TextureView; 2]>,
     light_bufs: [wgpu::Buffer; 2],
     light_bgs: [wgpu::BindGroup; 2],
     dust_vb: wgpu::Buffer,
@@ -464,36 +525,18 @@ impl Renderer {
         let gn = crate::world::N as u32;
         let base_view = tex("base height", gn, gn, wgpu::TextureFormat::R32Float, bytemuck::cast_slice(world.height_grid()));
         let ground_view = tex("ground map", gn, gn, wgpu::TextureFormat::Rgba8Unorm, &nature::build_ground_map(world, sun));
-        let mk_shadow_tex = |px: u32| {
-            let t = device.create_texture(&wgpu::TextureDescriptor { label: Some("sun shadow"), size: wgpu::Extent3d { width: px, height: px, depth_or_array_layers: 2 }, mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format: DEPTH_FORMAT, usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING, view_formats: &[] });
-            let all = t.create_view(&wgpu::TextureViewDescriptor { dimension: Some(wgpu::TextureViewDimension::D2Array), ..Default::default() });
-            let views = [0u32, 1].map(|i| t.create_view(&wgpu::TextureViewDescriptor { dimension: Some(wgpu::TextureViewDimension::D2), base_array_layer: i, array_layer_count: Some(1), ..Default::default() }));
-            (all, views)
-        };
-        // both sizes exist up front so quality can change without rebuilding anything big
-        let (shadow_all, shadow_v0) = mk_shadow_tex(1024);
-        let (shadow_all2, shadow_v1) = mk_shadow_tex(2048);
-        let shadow_views = [shadow_v0, shadow_v1];
+        // the two common sizes exist up front so quality can change without rebuilding anything big;
+        // Ultra's 4096 map is made the first time it is picked
+        let (shadow_all, shadow_v0) = make_shadow_tex(&device, 1024);
+        let (shadow_all2, shadow_v1) = make_shadow_tex(&device, 2048);
+        let shadow_views = vec![shadow_v0, shadow_v1];
         let linear = wgpu::FilterMode::Linear;
         let sky_samp = device.create_sampler(&wgpu::SamplerDescriptor { mag_filter: linear, min_filter: linear, address_mode_u: wgpu::AddressMode::Repeat, address_mode_v: wgpu::AddressMode::Repeat, ..Default::default() });
         let cmp_samp = device.create_sampler(&wgpu::SamplerDescriptor { mag_filter: linear, min_filter: linear, compare: Some(wgpu::CompareFunction::LessEqual), ..Default::default() });
         let lin_clamp = device.create_sampler(&wgpu::SamplerDescriptor { mag_filter: linear, min_filter: linear, ..Default::default() });
-        use wgpu::BindingResource as Res;
-        let make_bg = |shadow_all: &wgpu::TextureView| device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("globals bg"),
-            layout: &bgl,
-            entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: globals_buf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 1, resource: Res::TextureView(&sky_view) },
-                wgpu::BindGroupEntry { binding: 2, resource: Res::Sampler(&sky_samp) },
-                wgpu::BindGroupEntry { binding: 3, resource: Res::TextureView(shadow_all) },
-                wgpu::BindGroupEntry { binding: 4, resource: Res::Sampler(&cmp_samp) },
-                wgpu::BindGroupEntry { binding: 5, resource: Res::TextureView(&ground_view) },
-                wgpu::BindGroupEntry { binding: 6, resource: Res::TextureView(&base_view) },
-                wgpu::BindGroupEntry { binding: 7, resource: Res::TextureView(&rut_view) },
-            ],
-        });
-        let bind_groups = [make_bg(&shadow_all), make_bg(&shadow_all2)];
+        let globals_res = GlobalsRes { bgl, sky_view, sky_samp, cmp_samp, ground_view, base_view, rut_view };
+        let bind_groups = vec![globals_res.bind_group(&device, &globals_buf, &shadow_all), globals_res.bind_group(&device, &globals_buf, &shadow_all2)];
+        let bgl = &globals_res.bgl;
         let light_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("light bgl"), entries: &[ent(0, wgpu::ShaderStages::VERTEX, uni)] });
         let light_bufs = [0, 1].map(|_| device.create_buffer(&wgpu::BufferDescriptor { label: Some("light"), size: std::mem::size_of::<LightU>() as u64, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false }));
         let light_bgs = [0, 1].map(|i: usize| device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("light bg"), layout: &light_bgl, entries: &[wgpu::BindGroupEntry { binding: 0, resource: light_bufs[i].as_entire_binding() }] }));
@@ -541,7 +584,7 @@ impl Renderer {
         let common = include_str!("render/common.wgsl");
         let hud_src = format!("{}\n{}", common, include_str!("render/hud.wgsl"));
         let hud_sm = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("hud"), source: wgpu::ShaderSource::Wgsl(hud_src.into()) });
-        let hud_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("hud layout"), bind_group_layouts: &[&bgl, &hud_bgl], push_constant_ranges: &[] });
+        let hud_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("hud layout"), bind_group_layouts: &[bgl, &hud_bgl], push_constant_ranges: &[] });
         let hud_bufs = [wgpu::VertexBufferLayout { array_stride: std::mem::size_of::<hud::HudVert>() as u64, step_mode: wgpu::VertexStepMode::Vertex, attributes: &HUD_ATTRS }];
         let bloom_sm = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("bloom"), source: wgpu::ShaderSource::Wgsl(include_str!("render/bloom.wgsl").into()) });
         let bloom_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("bloom layout"), bind_group_layouts: &[&bloom_bgl], push_constant_ranges: &[] });
@@ -621,7 +664,7 @@ impl Renderer {
         loading("COMPILING SHADERS", 0.10);
         let scene_src = format!("{}\n{}", common, format!("{}\n{}\n{}\n{}", include_str!("render/scene.wgsl"), include_str!("render/car.wgsl"), include_str!("render/sway.wgsl"), include_str!("render/nature.wgsl")));
         let scene = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("scene"), source: wgpu::ShaderSource::Wgsl(scene_src.into()) });
-        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("layout"), bind_group_layouts: &[&bgl], push_constant_ranges: &[] });
+        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("layout"), bind_group_layouts: &[bgl], push_constant_ranges: &[] });
 
         let mesh_bufs = [
             wgpu::VertexBufferLayout { array_stride: std::mem::size_of::<Vertex>() as u64, step_mode: wgpu::VertexStepMode::Vertex, attributes: &MESH_ATTRS },
@@ -656,7 +699,7 @@ impl Renderer {
 
         // full-screen passes and the HUD (no depth)
         let post_sm = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("post"), source: wgpu::ShaderSource::Wgsl(format!("{}\n{}", common, include_str!("render/post.wgsl")).into()) });
-        let post_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("post layout"), bind_group_layouts: &[&bgl, &post_bgl], push_constant_ranges: &[] });
+        let post_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("post layout"), bind_group_layouts: &[bgl, &post_bgl], push_constant_ranges: &[] });
         let add_c = wgpu::BlendComponent { src_factor: wgpu::BlendFactor::One, dst_factor: wgpu::BlendFactor::One, operation: wgpu::BlendOperation::Add };
         let p_first = mk2("bloom first", &bloom_layout, &bloom_sm, "vs", "fs_first", &[], HDR, 1, None);
         let p_down = mk2("bloom down", &bloom_layout, &bloom_sm, "vs", "fs_down", &[], HDR, 1, None);
@@ -675,6 +718,8 @@ impl Renderer {
         let glass = mesh_to_gpu(&device, &car::build_glass(car), "glass");
         let interior = mesh_to_gpu(&device, &car::build_interior(car), "interior");
         let lightpod = mesh_to_gpu(&device, &car::build_lightpod(car), "lightpod");
+        let interior_lite = mesh_to_gpu(&device, &car::build_interior_lite(car), "interior lite");
+        let flap = mesh_to_gpu(&device, &car::build_flap(car), "flap");
         let steering = mesh_to_gpu(&device, &car::build_steering_wheel(car), "steering");
         let wheel = mesh_to_gpu(&device, &car::build_wheel(car), "wheel");
         let stone = {
@@ -706,13 +751,14 @@ impl Renderer {
                 lo: sp.lo.as_ref().map(|m| mesh_to_gpu(&device, m, "plant lo")),
                 inst: device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("plant inst"), contents: bytemuck::cast_slice(&sp.insts), usage: wgpu::BufferUsages::VERTEX }),
                 chunks: sp.chunks,
+                thin: sp.thin,
                 lod_dist: sp.lod_dist,
                 max_dist: sp.max_dist,
                 shadow_dist: sp.shadow_dist,
             })
             .collect();
         let dust_vb = device.create_buffer(&wgpu::BufferDescriptor { label: Some("dust"), size: (MAX_DUST * 6 * std::mem::size_of::<DustVert>()) as u64, usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
-        let car_inst = device.create_buffer(&wgpu::BufferDescriptor { label: Some("car instances"), size: ((6 + MAX_OTHERS) * std::mem::size_of::<Instance>()) as u64, usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+        let car_inst = device.create_buffer(&wgpu::BufferDescriptor { label: Some("car instances"), size: ((CAR_INSTS + MAX_OTHERS) * std::mem::size_of::<Instance>()) as u64, usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
         let player_inst = device.create_buffer(&wgpu::BufferDescriptor { label: Some("player instances"), size: (5 * MAX_OTHERS * std::mem::size_of::<Instance>()) as u64, usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
 
         loading("ALMOST READY", 0.96);
@@ -749,6 +795,12 @@ impl Renderer {
             glass,
             interior,
             lightpod,
+            interior_lite,
+            flap,
+            flaps: car::flap_hinges(car),
+            flap_swing: [(0.0, 0.0); 4],
+            prev_vel: Vec3::ZERO,
+            car_wet: 0.0,
             steering,
             car_def: car.clone(),
             p_sh_mesh,
@@ -766,6 +818,8 @@ impl Renderer {
             scaler,
             scale,
             shadow_px_idx: 0,
+            shadow_sizes: vec![1024, 2048],
+            globals_res,
             body,
             wheel,
             post,
@@ -826,8 +880,10 @@ impl Renderer {
                 .create_view(&Default::default())
         };
         // the 3D scene may render below window resolution; the post pass scales it up and the HUD stays sharp
-        let w = ((config.width as f32 * scale).round() as u32).max(64);
-        let h = ((config.height as f32 * scale).round() as u32).max(64);
+        // (above 1 on Ultra: supersampled, and the post pass filters it down)
+        let max_px = device.limits().max_texture_dimension_2d;
+        let w = ((config.width as f32 * scale).round() as u32).clamp(64, max_px);
+        let h = ((config.height as f32 * scale).round() as u32).clamp(64, max_px);
         let sampled = rt | wgpu::TextureUsages::TEXTURE_BINDING;
         let hdr = mk("hdr", w, h, 1, HDR, sampled);
         let bloom: Vec<_> = (1..=q.bloom_levels.clamp(1, MAX_BLOOM)).map(|k| mk("bloom", w >> k, h >> k, 1, HDR, sampled)).collect();
@@ -882,7 +938,23 @@ impl Renderer {
         if !self.pipes.iter().any(|p| p.samples == self.quality.msaa) {
             self.pipes.push(build_scene_pipes(&self.device, &self.scene_layout, &self.scene_module, self.quality.msaa));
         }
-        self.shadow_px_idx = if self.quality.shadow_px > 1024 { 1 } else { 0 };
+        // a GPU that cannot make a texture that big gets the biggest one it can
+        let max_px = self.device.limits().max_texture_dimension_2d;
+        let mut px = self.quality.shadow_px;
+        while px > 1024 && px > max_px {
+            px /= 2;
+        }
+        self.quality.shadow_px = px;
+        self.shadow_px_idx = match self.shadow_sizes.iter().position(|&s| s == px) {
+            Some(i) => i,
+            None => {
+                let (all, views) = make_shadow_tex(&self.device, px);
+                self.bind_groups.push(self.globals_res.bind_group(&self.device, &self.globals_buf, &all));
+                self.shadow_views.push(views);
+                self.shadow_sizes.push(px);
+                self.shadow_sizes.len() - 1
+            }
+        };
     }
 
     pub fn preset(&self) -> Preset {
@@ -1038,6 +1110,9 @@ impl Renderer {
         self.glass = mesh_to_gpu(d, &car::build_glass(car), "glass");
         self.interior = mesh_to_gpu(d, &car::build_interior(car), "interior");
         self.lightpod = mesh_to_gpu(d, &car::build_lightpod(car), "lightpod");
+        self.interior_lite = mesh_to_gpu(d, &car::build_interior_lite(car), "interior lite");
+        self.flap = mesh_to_gpu(d, &car::build_flap(car), "flap");
+        self.flaps = car::flap_hinges(car);
         self.steering = mesh_to_gpu(d, &car::build_steering_wheel(car), "steering");
         self.wheel = mesh_to_gpu(d, &car::build_wheel(car), "wheel");
         self.car_def = car.clone();
@@ -1189,10 +1264,11 @@ impl Renderer {
             }
         }
         self.car_mud = (self.car_mud - dt * (0.002 + 0.010 * self.fx.rain) * (0.3 + v.min(30.0) / 30.0)).clamp(0.0, 1.0);
+        self.update_wet_and_flaps(s, dt);
         let back = s.rot * Vec3::Z;
         for w in &s.wheels {
             let rate = (w.slip_speed * 9.0 + (v - 8.0).max(0.0) * 0.8).min(70.0);
-            if !w.on_ground || w.surface > 1 || self.stones.len() >= MAX_STONES || self.rnd() > rate * dt {
+            if !w.on_ground || (w.surface > 1 && w.surface != crate::world::SURF_MUD) || self.stones.len() >= MAX_STONES || self.rnd() > rate * dt {
                 continue;
             }
             let (a, b, c, d) = (self.rnd() - 0.5, self.rnd(), self.rnd() - 0.5, self.rnd());
@@ -1226,6 +1302,56 @@ impl Renderer {
                     seed: e,
                 });
             }
+        }
+    }
+
+    /// The paint gets wet in rain, from spray off a wet road and from mud, and dries in the airflow.
+    /// The mud flaps swing like pendulums under the body's accelerations, bumps and the wind.
+    fn update_wet_and_flaps(&mut self, s: &VehicleState, dt: f32) {
+        let v = s.vel.length();
+        let fx = self.fx;
+        let mut gain = 0.09 * fx.rain + 0.035 * fx.wet * (v / 20.0).min(1.0);
+        for w in &s.wheels {
+            if w.on_ground && w.surface == crate::world::SURF_MUD {
+                gain += 0.03 * (0.3 + (v / 10.0).min(1.0));
+            }
+            if w.on_ground && w.surface == crate::world::SURF_SNOW {
+                gain += 0.004 * (v / 15.0).min(1.0);
+            }
+        }
+        let dry = (0.010 + 0.0012 * v.min(40.0)) * (1.0 - fx.rain).max(0.0) * (1.0 - 0.6 * fx.wet);
+        self.car_wet = (self.car_wet + dt * (gain * (1.05 - self.car_wet) - dry)).clamp(0.0, 1.0);
+
+        // ---- mud flaps
+        let acc = ((s.vel - self.prev_vel) / dt.max(1e-3)).clamp_length_max(60.0);
+        self.prev_vel = s.vel;
+        let inv = s.rot.inverse();
+        // what a hanging flap feels in the car's frame: gravity minus the body's acceleration
+        let g_b = inv * (Vec3::new(0.0, -9.81, 0.0) - acc);
+        let air = inv * -s.vel; // wind over the car, body space (+z = blowing towards the back)
+        for i in 0..self.flaps.len().min(4) {
+            let (mut th, mut om) = self.flap_swing[i];
+            let l = (self.flaps[i].len * 0.55).max(0.05);
+            let (sn, cs) = th.sin_cos();
+            // tangent of the swing (bottom moving back): body (0, sin, cos)
+            let tang = g_b.y * sn + g_b.z * cs;
+            let wind = air.z.max(0.0).powi(2) * 0.0045 * cs * cs;
+            // the tyre in front flings grit at it on loose ground
+            let wh = &s.wheels[i.min(3)];
+            let kick = if wh.on_ground && wh.surface != crate::world::SURF_ASPHALT { (self.rnd() - 0.5) * (wh.slip_speed.min(12.0) * 2.5 + v.min(30.0) * 0.6) } else { 0.0 };
+            let alpha = tang / l + wind / l + kick - 2.6 * om;
+            om += alpha * dt;
+            th += om * dt;
+            // the tyre stops it swinging forward, the bodywork stops it flying up too far
+            if th < -0.35 {
+                th = -0.35;
+                om = om.abs() * 0.3;
+            }
+            if th > 1.2 {
+                th = 1.2;
+                om = -om.abs() * 0.3;
+            }
+            self.flap_swing[i] = (th, om);
         }
     }
 
@@ -1312,15 +1438,16 @@ impl Renderer {
             wx: [fx.rain, fx.wet, self.night(), fx.flash],
             patch_c: [patch_snap(s.pos.x), patch_snap(s.pos.z), nature::PATCH_HALF, fx.inside as u8 as f32],
             lamp_p: [lamp.x, lamp.y, lamp.z, if fx.lights { if self.night() > 0.5 { 5.0 } else { 0.9 } } else { 0.0 }],
-            lamp_d: lamp_dir.extend(0.0).to_array(),
+            lamp_d: lamp_dir.extend(self.car_wet).to_array(),
             mot: [fx.cam_vel.x, fx.cam_vel.y, fx.cam_vel.z, ((fx.cam_vel.length() - 18.0) / 30.0).clamp(0.0, 1.0)],
             qual: [1.0 / self.quality.shadow_px as f32, if !self.quality.shadows { -1.0 } else { self.quality.wide_pcf as u8 as f32 }, self.quality.shafts as u8 as f32, self.quality.speed_blur as u8 as f32],
+            qual2: [self.quality.view, self.quality.soft_shadows as u8 as f32, self.scale, self.quality.bloom_boost as u8 as f32],
         };
         self.queue.write_buffer(&self.globals_buf, 0, bytemuck::bytes_of(&globals));
 
         // car instances: body + 4 wheels
         let body_m = Mat4::from_rotation_translation(s.rot, s.pos);
-        let mut insts = [Instance::new(body_m, [self.car_color[0], self.car_color[1], self.car_color[2], car::lights(s.brake, s.gear < 0, if fx.lights { 1.0 } else { 0.0 })]); 6];
+        let mut insts = [Instance::new(body_m, [self.car_color[0], self.car_color[1], self.car_color[2], car::lights(s.brake, s.gear < 0, if fx.lights { 1.0 } else { 0.0 })]); CAR_INSTS];
         for i in 0..4 {
             let wh = &s.wheels[i];
             // the tyre flattens under load, so the hub sits that much lower
@@ -1330,11 +1457,15 @@ impl Renderer {
         }
         let turn = (s.wheels[0].steer_angle + s.wheels[1].steer_angle) * 4.5;
         insts[5] = Instance::new(body_m * car::steering_wheel_matrix(&self.car_def, turn), [1.0; 4]);
+        for (i, f) in self.flaps.iter().enumerate().take(4) {
+            insts[6 + i] = Instance::new(body_m * Mat4::from_translation(f.hinge) * Mat4::from_rotation_x(-self.flap_swing[i].0), [1.0; 4]);
+        }
+        let n_flaps = 6 + self.flaps.len().min(4) as u32;
         self.queue.write_buffer(&self.car_inst, 0, bytemuck::cast_slice(&insts));
         // other cars fade out of the way when they sit right on top of ours
         let others: Vec<Instance> = self.others.iter().filter(|(p, _)| p.distance(s.pos) > 2.5).take(MAX_OTHERS).map(|(p, q)| Instance::new(Mat4::from_rotation_translation(*q, *p), [1.0, 1.0, 1.0, -1.0])).collect();
         if !others.is_empty() {
-            self.queue.write_buffer(&self.car_inst, (6 * std::mem::size_of::<Instance>()) as u64, bytemuck::cast_slice(&others));
+            self.queue.write_buffer(&self.car_inst, (CAR_INSTS * std::mem::size_of::<Instance>()) as u64, bytemuck::cast_slice(&others));
         }
 
         // other players: bodies first, then their wheels, placed where this car's wheels sit at rest
@@ -1395,7 +1526,7 @@ impl Renderer {
 
         let mut enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("frame") });
         let draw = |pass: &mut wgpu::RenderPass<'_>, m: &GpuMesh, inst: &wgpu::Buffer, range: std::ops::Range<u32>| {
-            if range.is_empty() {
+            if range.is_empty() || m.n == 0 {
                 return;
             }
             pass.set_vertex_buffer(0, m.vb.slice(..));
@@ -1405,6 +1536,8 @@ impl Renderer {
         };
 
         let view = self.quality.view;
+        let grass = self.quality.grass.clamp(0.05, 1.0);
+        let thin = |sp: &SpeciesGpu, r: &std::ops::Range<u32>| if sp.thin { r.start..r.start + ((r.end - r.start) as f32 * grass).ceil() as u32 } else { r.clone() };
         // ---- sun shadows
         for k in 0..2 {
             let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -1421,6 +1554,7 @@ impl Renderer {
             pass.set_pipeline(&self.p_sh_mesh);
             draw(&mut pass, &self.body, &self.car_inst, 0..1);
             draw(&mut pass, &self.wheel, &self.car_inst, 1..5);
+            draw(&mut pass, &self.flap, &self.car_inst, 6..n_flaps);
             if np > 0 {
                 draw(&mut pass, &self.body, &self.player_inst, 0..np);
                 draw(&mut pass, &self.wheel, &self.player_inst, np..np * 5);
@@ -1437,7 +1571,7 @@ impl Renderer {
                         continue;
                     }
                     let mesh = if k == 1 { sp.lo.as_ref().unwrap_or(&sp.hi) } else { &sp.hi };
-                    draw(&mut pass, mesh, &sp.inst, range.clone());
+                    draw(&mut pass, mesh, &sp.inst, thin(sp, range));
                 }
             }
         }
@@ -1460,7 +1594,13 @@ impl Renderer {
 
             pass.set_pipeline(&pp.mesh);
             draw(&mut pass, &self.body, &self.car_inst, 0..1);
-            draw(&mut pass, &self.interior, &self.car_inst, 0..1);
+            draw(&mut pass, &self.flap, &self.car_inst, 6..n_flaps);
+            // the full cabin only from the driver's seat; from outside a cheap stand-in shows through the glass
+            if fx.inside {
+                draw(&mut pass, &self.interior, &self.car_inst, 0..1);
+            } else {
+                draw(&mut pass, &self.interior_lite, &self.car_inst, 0..1);
+            }
             draw(&mut pass, &self.steering, &self.car_inst, 5..6);
             if self.night() > 0.3 {
                 draw(&mut pass, &self.lightpod, &self.car_inst, 0..1);
@@ -1496,7 +1636,7 @@ impl Renderer {
                         Some(lo) if d > sp.lod_dist * view => lo,
                         _ => &sp.hi,
                     };
-                    draw(&mut pass, mesh, &sp.inst, range.clone());
+                    draw(&mut pass, mesh, &sp.inst, thin(sp, range));
                 }
             }
 
@@ -1523,7 +1663,7 @@ impl Renderer {
             draw(&mut pass, &self.glass, &self.car_inst, 0..1);
             if !others.is_empty() {
                 pass.set_pipeline(&pp.ghost);
-                draw(&mut pass, &self.body, &self.car_inst, 6..6 + others.len() as u32);
+                draw(&mut pass, &self.body, &self.car_inst, CAR_INSTS as u32..(CAR_INSTS + others.len()) as u32);
             }
             if !dust.is_empty() {
                 pass.set_pipeline(&pp.dust);
@@ -1596,5 +1736,43 @@ impl Renderer {
             }
         }
         enc
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// The scene shader parses and validates (no GPU needed), so a shader mistake fails CI instead
+    /// of the game at start-up.
+    #[test]
+    fn scene_shader_validates() {
+        use wgpu::naga;
+        let src = [include_str!("render/common.wgsl"), include_str!("render/scene.wgsl"), include_str!("render/car.wgsl"), include_str!("render/sway.wgsl"), include_str!("render/nature.wgsl")].join("\n");
+        let module = naga::front::wgsl::parse_str(&src).unwrap_or_else(|e| panic!("{}", e.emit_to_string(&src)));
+        naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all()).validate(&module).unwrap_or_else(|e| panic!("{}", e.emit_to_string(&src)));
+    }
+
+    /// Every car in the garage builds all its meshes, with sane sizes, and its flaps hang under the body.
+    #[test]
+    fn every_car_builds() {
+        for e in std::fs::read_dir("assets/cars").unwrap() {
+            let p = e.unwrap().path();
+            let def = crate::car_def::CarDef::load(&p.to_string_lossy()).unwrap();
+            let body = super::car::build_body(&def);
+            let glass = super::car::build_glass(&def);
+            let full = super::car::build_interior(&def);
+            let lite = super::car::build_interior_lite(&def);
+            let flap = super::car::build_flap(&def);
+            println!("{}: body {} tris, glass {}, interior {} (lite {}), flap {}", def.name, body.idx.len() / 3, glass.idx.len() / 3, full.idx.len() / 3, lite.idx.len() / 3, flap.idx.len() / 3);
+            assert!(body.idx.len() > 3000 && !glass.idx.is_empty());
+            assert!(lite.idx.len() * 3 < full.idx.len(), "{}: lite interior should be much lighter", def.name);
+            for v in body.verts.iter() {
+                let [x, y, z] = v.pos;
+                assert!(x.is_finite() && y.is_finite() && z.is_finite());
+                assert!(x.abs() < def.body.size[0] * 0.75 && y.abs() < def.body.size[1] * 1.6 && z.abs() < def.body.size[2] * 0.75, "{}: vertex {:?} outside the car", def.name, v.pos);
+            }
+            for f in super::car::flap_hinges(&def) {
+                assert!(f.len > 0.1 && f.hinge.y - f.len > -def.body.cg_height, "{}: flap {f:?}", def.name);
+            }
+        }
     }
 }

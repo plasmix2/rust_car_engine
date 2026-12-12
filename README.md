@@ -9,13 +9,23 @@ A rally driving game for Windows written in Rust with wgpu. The physics, graphic
 - Title screen, main menu, pause and settings menus in a Forza Horizon style, with animated icons,
   gradients and full mouse support
 - Six stages to pick from (pine forest, ridge, sunset tarmac, midnight woods, storm, frozen pass)
-- Garage: choose the car and its paint
+- Garage: five cars to choose from, each with its own paint: the RS Rally hatch, a road coupe, a
+  front-drive hot hatch, a V8 4x4 pickup truck and a desert raid truck
+- Stages that look and drive differently: rolling hills, sharp mountain ridges with big drops,
+  runs of hairpins, rivers crossed on bridges, and tunnels through the hills on Ridge Sprint,
+  Midnight Woods and Frozen Pass
+- Garage: tune the car (suspension, gearing, differentials) with a
+  line from each setting to its part on the car
 - Two modes: **Time Attack** (timer, pace notes, best-lap ghost) and **Free Roam** (just drive)
 - Graphics presets: Potato, Performance, Balanced (default), Quality, Ultra. All but Ultra lower the 3D
   resolution automatically when the frame rate drops below about 40, and the HUD always stays sharp
 - HUD styles: Minimal (speed, revs, minimap, timer), Full (adds tyres, G-force, pedals) and Off
-- Gravel, tarmac, mud and snow. Mud is slippery and drags at the wheels, and it cakes onto the car
-  the longer you drive through it
+- Gravel, tarmac, mud and snow. Mud is slippery and bogs the car down: it ploughs at every wheel in
+  it, so one side in a bog pulls the car round, and a rear-drive car can barely crawl through. It
+  cakes onto the car the longer you drive through it
+- The car gets wet in rain, from spray off a wet road and in mud: the paint darkens and beads with
+  water drops that run down the doors. Rubber mud flaps swing with every bump, brake and slide
+- The full cabin (dials, switches, seats, cage) is only drawn from the cockpit view
 - Updates itself: the game checks for a new build, shows *Update needed*, and U downloads and installs it
 - **Multiplayer rooms**: create a room and share its 5-letter code, or join a friend's, then drive
   the stage together and see each other's cars and lap times live (server setup: [docs/multiplayer.md](docs/multiplayer.md))
@@ -30,10 +40,6 @@ A rally driving game for Windows written in Rust with wgpu. The physics, graphic
 
 ## Planned
 
-- Stages that look and drive differently from each other: real hills and valleys, bridges, river
-  crossings, hairpins and tunnels, not just a new seed
-- Car tuning screen (suspension, gearing, differentials) with a line to each part on the car
-- Paint swatches drawn as 3D spheres
 - Better car physics and more tarmac sounds
 
 ## Install
