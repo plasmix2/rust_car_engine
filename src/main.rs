@@ -2283,6 +2283,13 @@ impl Game {
                 progress: self.stage.progress(),
             });
         }
+        // frost the game behind the menus, but not where the scene is the point: the title
+        // and the garage, where you look at the car
+        let blur = match self.screen {
+            Screen::Title | Screen::Garage => 0.0,
+            Screen::Playing => (self.paused || self.controls_open() || self.map.open) as u8 as f32,
+            _ => 1.0,
+        };
         if let Some(r) = self.renderer.as_mut() {
             r.fx = render::SceneFx { rain: self.rain, wet: self.wet, flash: self.flash, lights, inside, cam_vel: if self.paused || self.screen != Screen::Playing { Vec3::ZERO } else { state.vel } };
             // the ghost and other players go down the same path
@@ -2297,6 +2304,7 @@ impl Game {
             r.sync_ground(&mut self.world.deform, state.pos);
             r.set_hud_input(input.throttle, input.brake, input.steer);
             r.set_debug(self.debug);
+            r.set_ui_blur(blur);
             let hd = r.hud_mut();
             hd.mode = self.hud_mode;
             hd.free_roam = free;
@@ -2485,7 +2493,16 @@ impl ApplicationHandler for Game {
         if self.window.is_some() {
             return;
         }
-        let attrs = Window::default_attributes().with_title("Apex Rally").with_inner_size(winit::dpi::LogicalSize::new(1600.0, 900.0));
+        let attrs = Window::default_attributes().with_title("Apex Rally").with_inner_size(winit::dpi::LogicalSize::new(1600.0, 900.0)).with_window_icon(app_icon());
+        #[cfg(windows)]
+        let attrs = {
+            use winit::platform::windows::{IconExtWindows, WindowAttributesExtWindows};
+            // the exe's own icon (build.rs), at whatever size the taskbar wants
+            match winit::window::Icon::from_resource(1, None) {
+                Ok(big) => attrs.with_taskbar_icon(Some(big)),
+                Err(_) => attrs.with_taskbar_icon(app_icon()),
+            }
+        };
         let window = Arc::new(el.create_window(attrs).expect("create window"));
         self.window = Some(window);
         self.build_renderer();
@@ -2495,6 +2512,16 @@ impl ApplicationHandler for Game {
             return;
         }
         self.last = Instant::now();
+    }
+
+    /// Keep frames coming even if a redraw request gets lost. On Windows a request made while a
+    /// frame is still being handled can be swallowed when that frame blocks for a while (picking a
+    /// car rebuilds its meshes and restarts the audio stream), and nothing asked for another one
+    /// until a resize repainted the window: the game looked frozen.
+    fn about_to_wait(&mut self, _el: &ActiveEventLoop) {
+        if let Some(w) = &self.window {
+            w.request_redraw();
+        }
     }
 
     fn device_event(&mut self, _el: &ActiveEventLoop, _id: DeviceId, event: DeviceEvent) {
@@ -2570,7 +2597,12 @@ impl ApplicationHandler for Game {
                     MouseScrollDelta::LineDelta(_, y) => y,
                     MouseScrollDelta::PixelDelta(p) => p.y as f32 / 40.0,
                 };
-                if dy.abs() >= 0.5 {
+                if self.screen == Screen::Garage && !self.tuning {
+                    // the car list scrolls freely; picking is a click (or A / D)
+                    if let Some(r) = self.renderer.as_mut() {
+                        r.hud_mut().wheel += dy;
+                    }
+                } else if dy.abs() >= 0.5 {
                     let sideways = matches!(self.screen, Screen::Home | Screen::Stages);
                     let c = match (dy > 0.0, sideways) {
                         (true, false) => Cmd::Up,
@@ -2667,6 +2699,11 @@ impl ApplicationHandler for Game {
             el.exit();
         }
     }
+}
+
+/// The emblem for the title bar (64 x 64 RGBA, made by packaging/icon/make_icon.py).
+fn app_icon() -> Option<winit::window::Icon> {
+    winit::window::Icon::from_rgba(include_bytes!("../assets/icon.rgba").to_vec(), 64, 64).ok()
 }
 
 /// A name to start with: the computer's user name.

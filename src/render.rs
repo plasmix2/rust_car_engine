@@ -355,6 +355,8 @@ pub struct Renderer {
     last_frame: Instant,
     fps: f32,
     last_dt: f32,
+    /// frosted blur of the scene behind menus: current amount and where it is heading (0..1)
+    ui_blur: [f32; 2],
 }
 
 
@@ -911,6 +913,7 @@ impl Renderer {
             last_frame: Instant::now(),
             fps: 60.0,
             last_dt: 1.0 / 60.0,
+            ui_blur: [0.0; 2],
         };
         this.set_tod(0);
         this
@@ -1170,6 +1173,10 @@ impl Renderer {
         self.body_zc = -car.body.cg_to_front_axle + car.body.wheelbase * 0.5;
         self.car_color = car.body.color;
         self.hud.car = hud::HudCar { name: car.name.clone(), redline: car.engine.redline_rpm, limiter: car.engine.limiter_rpm, nominal_load: car.tires.nominal_load };
+    }
+    /// How much to blur the game behind the menus, 0..1. It eases there over a few frames.
+    pub fn set_ui_blur(&mut self, v: f32) {
+        self.ui_blur[1] = v.clamp(0.0, 1.0);
     }
     /// Body colour (linear RGB); None for the car's own.
     pub fn set_paint(&mut self, c: Option<[f32; 3]>) {
@@ -1541,11 +1548,13 @@ impl Renderer {
         let patch_snap = |v: f32| (v / nature::PATCH_STEP).round() * nature::PATCH_STEP;
         let lamp = s.pos + s.rot * Vec3::new(0.0, 0.12, self.front_z - 0.15);
         let lamp_dir = s.rot * Vec3::new(0.0, -0.075, -1.0).normalize();
+        let kb = 1.0 - (-self.last_dt * 9.0).exp();
+        self.ui_blur[0] += (self.ui_blur[1] - self.ui_blur[0]) * kb;
         let globals = Globals {
             view_proj: vp.to_cols_array_2d(),
             inv_view_proj: sky_basis(cam, w / h).to_cols_array_2d(),
             eye: [cam.eye.x, cam.eye.y, cam.eye.z, time],
-            sun_dir: [sun.x, sun.y, sun.z, 0.0],
+            sun_dir: [sun.x, sun.y, sun.z, self.ui_blur[0]],
             sun_color: (sky.sun_color * (1.0 - 0.82 * fx.rain)).extend(0.0).to_array(),
             car_color: [self.car_color[0], self.car_color[1], self.car_color[2], self.car_mud],
             shadow_a: [centre.x, centre.z, f2.x, f2.y],
