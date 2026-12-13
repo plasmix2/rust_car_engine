@@ -295,6 +295,16 @@ fn smoothstep(a: f32, b: f32, x: f32) -> f32 {
 /// Seconds added for being put back on the road in Time Attack.
 const RECOVER_PENALTY: f32 = 5.0;
 
+/// Steering offset a wrecked car's bent front end adds (at full damage). Kept small: at speed even
+/// 1% of lock curves the car several metres off line in a few seconds.
+const PULL_STEER: f32 = 0.012;
+
+/// Which way a hit bends the steering: only a blow to a front corner does (-1 left .. 1 right).
+/// Landings, scrapes along the floor, head-on and rear hits leave the steering true.
+fn steering_pull(at: Vec3, width: f32) -> f32 {
+    if at.z < 0.0 && at.x.abs() > 0.3 * width { at.x.signum() } else { 0.0 }
+}
+
 /// What crashes have done to the car.
 #[derive(Default, Clone, Copy)]
 struct Damage {
@@ -2086,7 +2096,9 @@ impl Game {
         let mut input = Input {
             throttle: self.throttle.max(self.pad.throttle),
             brake: self.brake.max(self.pad.brake),
-            steer: if self.pad.steer != 0.0 { self.pad.steer } else { self.steer },
+            // whichever is being turned further wins, so a wheel resting a hair off centre (or a
+            // pad's stick) cannot lock the keyboard out, nor the keyboard the pad
+            steer: if self.steer.abs() > self.pad.steer.abs() { self.steer } else { self.pad.steer },
             handbrake: (k.handbrake || self.pad.handbrake) as u8 as f32,
             shift_up: k.shift_up,
             shift_down: k.shift_down,
@@ -2100,7 +2112,7 @@ impl Game {
         // a battered car has less power and pulls to one side
         let d = self.damage;
         input.throttle *= 1.0 - 0.4 * smoothstep(0.15, 1.0, d.amount);
-        input.steer = (input.steer + d.pull * 0.07 * smoothstep(0.2, 1.0, d.amount)).clamp(-1.0, 1.0);
+        input.steer = (input.steer + d.pull * PULL_STEER * smoothstep(0.2, 1.0, d.amount)).clamp(-1.0, 1.0);
         let in_menu = self.screen != Screen::Playing;
         if (self.stage.held() && self.mode == GameMode::TimeAttack) || in_menu {
             input = Input { handbrake: 1.0, ..Default::default() };
@@ -2169,7 +2181,7 @@ impl Game {
             if state.impact > self.damage.worst {
                 self.damage.worst = state.impact;
                 self.damage.angle = state.impact_at.x.atan2(-state.impact_at.z);
-                self.damage.pull = state.impact_at.x.signum();
+                self.damage.pull = steering_pull(state.impact_at, self.def.body.size[0]);
             }
             if before < 0.5 && self.damage.amount >= 0.5 {
                 self.banner("HEAVY DAMAGE", 2.0, [1.0, 0.3, 0.25, 1.0]);
@@ -2585,7 +2597,7 @@ impl Game {
     /// Run the demo drive and save the picture.
     fn run_demo(&mut self, d: Demo) {
         if let Some(v) = d.damage {
-            self.damage = Damage { amount: v.x, angle: v.y, worst: 99.0, pull: v.y.signum(), stuck: 0.0 };
+            self.damage = Damage { amount: v.x, angle: v.y, worst: 99.0, pull: if v.y.abs() > 0.3 { v.y.signum() } else { 0.0 }, stuck: 0.0 };
         }
         if let Some(r) = self.renderer.as_mut() {
             r.set_controls_visible(false);
@@ -2995,4 +3007,20 @@ fn main() {
     el.set_control_flow(ControlFlow::Poll);
     let mut game = Game::new(def, &path, chosen, demo);
     el.run_app(&mut game).expect("run");
+}
+
+#[cfg(test)]
+mod pull_tests {
+    use super::*;
+
+    #[test]
+    fn only_front_corner_hits_bend_the_steering() {
+        let w = 1.8;
+        assert_eq!(steering_pull(Vec3::new(0.85, 0.0, -1.9), w), 1.0);
+        assert_eq!(steering_pull(Vec3::new(-0.85, 0.2, -1.2), w), -1.0);
+        // head-on, landing flat on the floor, rear corner: steering stays true
+        assert_eq!(steering_pull(Vec3::new(0.0, 0.0, -2.2), w), 0.0);
+        assert_eq!(steering_pull(Vec3::new(0.1, -0.4, 0.3), w), 0.0);
+        assert_eq!(steering_pull(Vec3::new(0.85, 0.0, 1.9), w), 0.0);
+    }
 }
