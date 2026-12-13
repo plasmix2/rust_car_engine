@@ -59,7 +59,7 @@ const MAX_BLOOM: usize = 6;
 const HUD_MSAA: u32 = 4;
 const MAX_DUST: usize = 700;
 /// Most puffs of a nuclear blast drawn at once.
-const MAX_BLAST: usize = 2600;
+const MAX_BLAST: usize = 4200;
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -103,6 +103,14 @@ struct Globals {
     blast_l: [f32; 4],
     /// cutscene: lens fringing, film grain, warhead armed, fade to black
     cine: [f32; 4],
+    /// the warp's middle on screen (uv), the hole's radius there (fraction of the screen's height), light bent
+    warp_a: [f32; 4],
+    /// the warp bubble's radius on screen, how hard it bends, the twist, the smear inwards
+    warp_b: [f32; 4],
+    /// tint colour, how much
+    tint: [f32; 4],
+    /// x: the picture drawn into the hole 0..1
+    warp_c: [f32; 4],
 }
 
 /// Decals drawn on one car at a time.
@@ -246,6 +254,20 @@ pub struct NukeFx {
     pub haze_clear: f32,
     /// our own car is gone
     pub hide_car: bool,
+    /// the picture bent round `fire`: the black hole's horizon radius (m) and how much light it bends 0..1
+    pub hole_r: f32,
+    pub lens: f32,
+    /// the warp bubble: its radius (m) round `fire` and how hard its edge bends the picture
+    pub bubble_r: f32,
+    pub ripple: f32,
+    /// the picture twisted round `fire` (radians at the middle), and smeared in towards it
+    pub swirl: f32,
+    pub pull_blur: f32,
+    /// the whole picture drawn into the hole 0..1
+    pub consume: f32,
+    /// the whole picture tinted: colour to multiply by and how much
+    pub tint: Vec3,
+    pub tint_k: f32,
 }
 
 #[repr(C)]
@@ -259,8 +281,10 @@ struct BlastVert {
     alb: [f32; 4],
     /// emitted light, how open to the sky
     emit: [f32; 4],
+    /// x: how many times longer than wide (1 = round)
+    ext: [f32; 4],
 }
-const BLAST_ATTRS: [wgpu::VertexAttribute; 5] = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x4, 2 => Float32x4, 3 => Float32x4, 4 => Float32x4];
+const BLAST_ATTRS: [wgpu::VertexAttribute; 6] = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x4, 2 => Float32x4, 3 => Float32x4, 4 => Float32x4, 5 => Float32x4];
 
 /// How broken one window is.
 #[derive(Clone, Copy, Default)]
@@ -1819,7 +1843,9 @@ impl Renderer {
         let r = f.cross(Vec3::Y).normalize_or_zero();
         let u = r.cross(f);
         let mut order: Vec<&blast::Puff> = self.blast.iter().filter(|p| (p.pos - cam.eye).dot(f) > -p.size).collect();
-        order.sort_by(|a, b| b.pos.distance_squared(cam.eye).total_cmp(&a.pos.distance_squared(cam.eye)));
+        // the hole is drawn over the glow round its own middle, but under the disc in front of it
+        let key = |p: &blast::Puff| p.pos.distance(cam.eye) - if p.kind == blast::Kind::Solid { p.size } else { 0.0 };
+        order.sort_by(|a, b| key(b).total_cmp(&key(a)));
         order.truncate(MAX_BLAST);
         let mut out = Vec::with_capacity(order.len() * 6);
         for p in order {
@@ -1829,10 +1855,27 @@ impl Renderer {
             let ctr = [p.pos.x, p.pos.y, p.pos.z, p.size];
             let alb = [p.alb.x, p.alb.y, p.alb.z, p.alpha * near];
             let emit = [p.emit.x * near, p.emit.y * near, p.emit.z * near, p.open];
-            let glow = if p.glow { 1.0 } else { 0.0 };
+            let kind = match p.kind {
+                blast::Kind::Smoke => 0.0,
+                blast::Kind::Glow => 1.0,
+                blast::Kind::Solid => 2.0,
+            };
+            let half = p.stretch.length();
+            if half > 0.01 {
+                // a capsule: long along its axis, turned to face us across it
+                let ax = p.stretch / half;
+                let across = ax.cross(p.pos - cam.eye).normalize_or(r);
+                let len = half + p.size;
+                let ext = [len / p.size, 0.0, 0.0, 0.0];
+                for (x, y) in [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] {
+                    let q = across * x * p.size + ax * y * len;
+                    out.push(BlastVert { pos: (p.pos + q).to_array(), ctr, uv: [x, y, p.seed, kind], alb, emit, ext });
+                }
+                continue;
+            }
             for (x, y) in [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] {
                 let q = (r * (x * cs - y * sn) + u * (x * sn + y * cs)) * p.size;
-                out.push(BlastVert { pos: (p.pos + q).to_array(), ctr, uv: [x, y, p.seed, glow], alb, emit });
+                out.push(BlastVert { pos: (p.pos + q).to_array(), ctr, uv: [x, y, p.seed, kind], alb, emit, ext: [1.0, 0.0, 0.0, 0.0] });
             }
         }
         out
@@ -1885,6 +1928,19 @@ impl Renderer {
         let lamp_dir = s.rot * Vec3::new(0.0, -0.075, -1.0).normalize();
         let kb = 1.0 - (-self.last_dt * 9.0).exp();
         self.ui_blur[0] += (self.ui_blur[1] - self.ui_blur[0]) * kb;
+        // the warp in screen terms: where the middle of it is, and how big the hole and the bubble look
+        let (warp_a, warp_b) = {
+            let n = &fx.nuke;
+            let cp = vp * n.fire.extend(1.0);
+            let d = n.fire.distance(cam.eye).max(1.0);
+            let k = 1.0 / (2.0 * d * (cam.fov_y_deg.to_radians() * 0.5).tan());
+            if cp.w > 1.0 && (n.lens > 0.0 || n.ripple > 0.0 || n.swirl > 0.0 || n.pull_blur > 0.0 || n.consume > 0.0) {
+                let uv = [cp.x / cp.w * 0.5 + 0.5, 0.5 - cp.y / cp.w * 0.5];
+                ([uv[0], uv[1], n.hole_r * k, n.lens], [n.bubble_r * k, n.ripple, n.swirl, n.pull_blur])
+            } else {
+                ([0.5, 0.5, 0.0, 0.0], [0.0; 4])
+            }
+        };
         let globals = Globals {
             view_proj: vp.to_cols_array_2d(),
             inv_view_proj: sky_basis(cam, w / h).to_cols_array_2d(),
@@ -1917,6 +1973,10 @@ impl Renderer {
             blast_o: fx.nuke.fire.extend(fx.nuke.fire_r).to_array(),
             blast_l: fx.nuke.light_1km.extend(fx.nuke.haze_clear).to_array(),
             cine: [fx.nuke.fringe, fx.nuke.grain, fx.nuke.armed, fx.nuke.fade],
+            warp_a,
+            warp_b,
+            tint: fx.nuke.tint.extend(fx.nuke.tint_k).to_array(),
+            warp_c: [fx.nuke.consume, 0.0, 0.0, 0.0],
         };
         let globals = if in_garage {
             // indoors: no weather, no fog, no sky; even light from above and a dark floor below

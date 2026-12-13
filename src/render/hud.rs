@@ -400,6 +400,11 @@ pub struct CineHud {
     pub caption_a: f32,
     /// show "ENTER  SKIP"
     pub skip: bool,
+    /// the blinking line in the top bar, and how much of it shows
+    pub alert: String,
+    pub alert_a: f32,
+    /// colour of the glow behind the title
+    pub accent: [f32; 3],
 }
 
 pub struct MenuRow {
@@ -768,11 +773,12 @@ impl Hud {
             // spaced-out capitals, a hot glow behind them, a thin rule and the line underneath
             let spaced: String = c.title.chars().flat_map(|ch| [ch, ' ']).collect::<String>().trim_end().to_string();
             let y = h * 0.46;
-            b.disc_g(w * 0.5, y, 480.0 * u * c.title_scale, [1.0, 0.40, 0.06, 0.10 * a], [1.0, 0.40, 0.06, 0.0]);
+            let [ar, ag, ab] = c.accent;
+            b.disc_g(w * 0.5, y, 480.0 * u * c.title_scale, [ar, ag, ab, 0.10 * a], [ar, ag, ab, 0.0]);
             b.text(w * 0.5 + 4.0 * u, y + 4.0 * u, px, &spaced, [0.0, 0.0, 0.0, 0.55 * a], Align::Center, false, 0.18);
             b.text(w * 0.5, y, px, &spaced, [1.0, 0.96, 0.90, a], Align::Center, false, 0.18);
             let lw = 560.0 * u;
-            b.rect(w * 0.5 - lw * 0.5, y + px * 0.55, lw, 2.0 * u, [1.0, 0.45, 0.08, 0.9 * a]);
+            b.rect(w * 0.5 - lw * 0.5, y + px * 0.55, lw, 2.0 * u, [ar, ag, ab, 0.9 * a]);
             st(b, w * 0.5, y + px * 0.55 + 42.0 * u, 30.0 * u, &c.sub, [0.92, 0.93, 0.95, 0.9 * a], Align::Center, false, 0.08, u);
         }
         if c.countdown_a > 0.0 {
@@ -785,9 +791,9 @@ impl Hud {
             b.rect(0.0, 0.0, w, bar, [0.0, 0.0, 0.0, 1.0]);
             b.rect(0.0, h - bar, w, bar, [0.0, 0.0, 0.0, 1.0]);
         }
-        if c.countdown_a > 0.0 {
+        if c.alert_a > 0.0 && !c.alert.is_empty() {
             let blink = if (time * 6.0).fract() < 0.5 { 1.0 } else { 0.35 };
-            st(b, w * 0.5, bar * 0.5, 26.0 * u, "WARHEAD ARMED", [red[0], red[1], red[2], c.countdown_a * blink], Align::Center, false, 0.12, u);
+            st(b, w * 0.5, bar * 0.5, 26.0 * u, &c.alert, [red[0], red[1], red[2], c.alert_a * blink], Align::Center, false, 0.12, u);
         }
         if c.caption_a > 0.0 && !c.caption.is_empty() {
             b.text(64.0 * u, h - bar * 0.5, 18.0 * u, &c.caption, [0.85, 0.87, 0.9, 0.8 * c.caption_a], Align::Left, true, 0.0);

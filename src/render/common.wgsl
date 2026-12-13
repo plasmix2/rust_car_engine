@@ -28,6 +28,10 @@ struct Globals {
     blast_o: vec4<f32>, // the fireball's centre, w: its radius
     blast_l: vec4<f32>, // the fireball's light 1 km away (rgb), w: how much of the distance haze to clear 0..1
     cine: vec4<f32>,    // cutscene: x lens fringing, y film grain, z warhead armed 0..1, w fade to black
+    warp_a: vec4<f32>,  // the warp's middle on screen (uv), the black hole's radius (fraction of screen height), light bent 0..1
+    warp_b: vec4<f32>,  // the warp bubble's radius on screen, how hard it bends, twist (radians), smear inwards
+    tint: vec4<f32>,    // the picture tinted: colour to multiply by, how much
+    warp_c: vec4<f32>,  // x: the picture drawn into the black hole 0..1
 };
 @group(0) @binding(0) var<uniform> g: Globals;
 @group(0) @binding(1) var sky_tex: texture_2d<f32>;
