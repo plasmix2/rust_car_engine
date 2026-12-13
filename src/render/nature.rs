@@ -601,6 +601,31 @@ pub fn build_plants(w: &World) -> Vec<Species> {
             }
         }
     }
+    // by the sea: marram grass in clumps on the dunes above the beach, and a thicker verge
+    if w.coast.is_some() {
+        let sea = w.sea_level();
+        for i in (0..n).step_by(2) {
+            let (a, b) = (w.centerline[i], w.centerline[(i + 1) % n]);
+            let dir = (b - a).normalize();
+            let side = Vec3::new(-dir.z, 0.0, dir.x).normalize();
+            for _ in 0..260 {
+                let off = (ROAD_HALF_WIDTH + 1.0 + 70.0 * rng.f().powf(1.3)) * if rng.f() < 0.5 { -1.0 } else { 1.0 };
+                let p = a + side * off + dir * rng.r(0.0, 4.0);
+                let gi = ((p.x + HALF_EXTENT) / CELL).round().clamp(0.0, (N - 1) as f32) as usize;
+                let gj = ((p.z + HALF_EXTENT) / CELL).round().clamp(0.0, (N - 1) as f32) as usize;
+                let y = w.height(p.x, p.z);
+                let clump = crate::world::fbm(p.x * 0.12, p.z * 0.12, 91, 2);
+                if w.road_dist_grid()[gj * N + gi] < ROAD_HALF_WIDTH + 1.2 || y < sea + 1.4 || clump < 0.42 {
+                    continue;
+                }
+                let dune = 1.0 - ((y - sea - 1.4) / 3.0).clamp(0.0, 1.0);
+                let b = rng.r(0.8, 1.15);
+                // pale and straw-coloured on the sand, greener inland
+                let tint = [b * (1.0 + 0.75 * dune), b * (1.0 + 0.45 * dune), b * (1.0 - 0.1 * dune)];
+                tufts.push(PlantInst { pos: [p.x, y, p.z], scale: rng.r(0.7, 1.35) * (0.7 + clump), yaw: rng.r(0.0, 6.28), tint });
+            }
+        }
+    }
     for (p, scale, yaw) in &w.rocks {
         let g = rng.r(0.8, 1.2);
         rocks.push(PlantInst { pos: p.to_array(), scale: *scale, yaw: *yaw, tint: [g, g, g] });
@@ -1028,7 +1053,6 @@ fn build_sea(mb: &mut MeshBuilder, w: &World) {
     for k in 0..segs {
         let a0 = k as f32 / segs as f32 * std::f32::consts::TAU;
         let a1 = (k + 1) as f32 / segs as f32 * std::f32::consts::TAU;
-        let am = (a0 + a1) * 0.5;
         let at = |a: f32, r: f32| Vec3::new(a.cos() * r, y, a.sin() * r);
         let (lo, hi) = (998.0, 30_000.0);
         mb.quad_c([at(a0 - 0.002, lo), at(a1 + 0.002, lo), at(a1 + 0.002, hi), at(a0 - 0.002, hi)], [Vec3::Y; 4], [[40.0, 0.0, 0.0]; 4], M_SEA);
