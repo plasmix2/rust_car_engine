@@ -627,6 +627,8 @@ impl World {
             rivers: Vec::new(),
             bridges: Vec::new(),
             tunnels: Vec::new(),
+            guardrails: Vec::new(),
+            rail_solid: Default::default(),
             water: Vec::new(),
             jumps: Vec::new(),
             wet: 0.0,

@@ -292,6 +292,8 @@ struct Demo {
     music: bool,
     /// prize money to show
     money: u32,
+    /// open the console and run this command
+    console: Option<String>,
 }
 
 fn smoothstep(a: f32, b: f32, x: f32) -> f32 {
@@ -450,6 +452,9 @@ struct Game {
     last_owned: usize,
     /// metres driven in free roam towards the next payout
     roam_m: f32,
+    /// the command console (backquote key): what is being typed while open, and recent replies
+    console: Option<String>,
+    console_log: Vec<String>,
 }
 
 /// Name and details from a car's name, e.g. "Apex Coupe (RWD, 1350 kg)" -> ("Apex Coupe", "RWD, 1350 kg").
@@ -699,6 +704,8 @@ impl Game {
             owned: Default::default(),
             last_owned: car_idx,
             roam_m: 0.0,
+            console: None,
+            console_log: Vec::new(),
         };
         g.tod = sd.tod;
         g.rain_on = sd.rain;
@@ -751,6 +758,11 @@ impl Game {
             }
             g.mouse = d.mouse;
             g.money = d.money;
+            if let Some(c) = &d.console {
+                let reply = g.run_command(c);
+                g.console_log = vec![format!("> {c}"), reply];
+                g.console = Some(String::new());
+            }
             g.server = d.server.clone();
             g.camera = d.camera;
             if d.stage.is_none() {
@@ -1382,6 +1394,84 @@ impl Game {
         self.last_owned = i;
         self.sfx(Sfx::NewRecord);
         self.save_settings();
+    }
+
+    /// Keys for the command console: backquote (or F8) opens and closes it. Returns true if used up.
+    fn console_key(&mut self, code: KeyCode, text: Option<&str>) -> bool {
+        if matches!(code, KeyCode::Backquote | KeyCode::F8) {
+            self.console = if self.console.is_some() { None } else { Some(String::new()) };
+            self.keys = Keys::default();
+            self.sfx(Sfx::UiTick);
+            return true;
+        }
+        let Some(line) = self.console.as_mut() else { return false };
+        match code {
+            KeyCode::Escape => self.console = None,
+            KeyCode::Backspace => {
+                line.pop();
+            }
+            KeyCode::Enter | KeyCode::NumpadEnter => {
+                let cmd = std::mem::take(line);
+                if !cmd.trim().is_empty() {
+                    let reply = self.run_command(&cmd);
+                    self.console_log.push(format!("> {cmd}"));
+                    self.console_log.push(reply);
+                    let n = self.console_log.len();
+                    if n > 8 {
+                        self.console_log.drain(..n - 8);
+                    }
+                }
+            }
+            _ => {
+                for ch in text.unwrap_or("").chars().filter(|c| !c.is_control() && *c != '`') {
+                    if line.chars().count() < 60 {
+                        line.push(ch);
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    /// Run one console command; returns what to print.
+    fn run_command(&mut self, cmd: &str) -> String {
+        let words: Vec<&str> = cmd.split_whitespace().collect();
+        let num = |s: &str| s.replace([',', '$', '_'], "").parse::<i64>().ok();
+        let fm = render::hud::fmt_money;
+        match words.as_slice() {
+            ["money"] => format!("You have {}", fm(self.money)),
+            ["money", "set", n] | ["setmoney", n] => match num(n) {
+                Some(v) => {
+                    self.money = v.clamp(0, u32::MAX as i64) as u32;
+                    self.save_settings();
+                    format!("Money set to {}", fm(self.money))
+                }
+                None => "Usage: money set 50000".into(),
+            },
+            ["money", n] | ["give", n] | ["give", "money", n] => match num(n) {
+                Some(v) => {
+                    self.money = (self.money as i64 + v).clamp(0, u32::MAX as i64) as u32;
+                    self.save_settings();
+                    format!("{} {}. You have {}", if v < 0 { "Took" } else { "Added" }, fm(v.unsigned_abs().min(u32::MAX as u64) as u32), fm(self.money))
+                }
+                None => "Usage: money 50000".into(),
+            },
+            ["unlock"] | ["unlock", "all"] => {
+                for (p, _) in &self.cars {
+                    if let Some(st) = std::path::Path::new(p).file_stem() {
+                        self.owned.insert(st.to_string_lossy().into_owned());
+                    }
+                }
+                self.save_settings();
+                "Every car is yours".into()
+            }
+            ["help"] | ["?"] => "Commands: money, money 50000, money set 50000, unlock, clear".into(),
+            ["clear"] => {
+                self.console_log.clear();
+                String::new()
+            }
+            _ => format!("Unknown command '{}'. Type help", words.first().unwrap_or(&"")),
+        }
     }
 
     /// Pay out prize money and say so.
@@ -2632,6 +2722,7 @@ impl Game {
             h.front = front;
             h.tab = tab;
             h.money = tab.map(|_| render::hud::fmt_money(self.money));
+            h.console = self.console.clone().map(|line| (line, self.console_log.clone()));
             h.update = upd;
         }
         self.mouse_hover();
@@ -2940,6 +3031,13 @@ impl ApplicationHandler for Game {
             WindowEvent::KeyboardInput { event, .. } => {
                 let down = event.state == ElementState::Pressed;
                 let PhysicalKey::Code(code) = event.physical_key else { return };
+                // the console takes every key while it is open
+                if down && self.console_key(code, event.text.as_deref()) {
+                    return;
+                }
+                if self.console.is_some() {
+                    return;
+                }
                 // multiplayer screen: letters type the room code (or the name), not driving keys
                 if down && self.net_key(code, event.text.as_deref()) {
                     return;
@@ -3056,7 +3154,7 @@ fn main() {
             car = Some(a);
             continue;
         }
-        let d = demo.get_or_insert(Demo { money: 0, secs: 12.0, shot: "shot.png".into(), tod: 0, rain: false, camera: 0, speed: 24.0, weave: 0.0, look: Vec2::ZERO, menu: false, wander: 0.0, quality: None, hud: None, free: false, screen: None, at: None, stage: None, car: None, paint: None, mouse: None, damage: None, tune: None, detail: None, map: None, waypoint: None, music: false, net: None, server: None });
+        let d = demo.get_or_insert(Demo { money: 0, console: None, secs: 12.0, shot: "shot.png".into(), tod: 0, rain: false, camera: 0, speed: 24.0, weave: 0.0, look: Vec2::ZERO, menu: false, wander: 0.0, quality: None, hud: None, free: false, screen: None, at: None, stage: None, car: None, paint: None, mouse: None, damage: None, tune: None, detail: None, map: None, waypoint: None, music: false, net: None, server: None });
         let mut num = || it.next().and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.0);
         match a.as_str() {
             "--secs" => d.secs = num(),
@@ -3099,6 +3197,7 @@ fn main() {
             "--waypoint" => d.waypoint = Some(num()),
             "--music" => d.music = true,
             "--money" => d.money = num() as u32,
+            "--console" => d.console = it.next(),
             _ => {}
         }
     }
