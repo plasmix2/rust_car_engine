@@ -373,6 +373,10 @@ pub struct Renderer {
     garage_props: GpuMesh,
     garage_inst: wgpu::Buffer,
     garage: bool,
+    /// drawing a car picture: no menus or HUD on top
+    no_hud: bool,
+    /// stage pictures, car pictures and decal icons for the menus (see `pics`)
+    pics_tex: wgpu::Texture,
     /// frosted blur of the scene behind menus: current amount and where it is heading (0..1)
     ui_blur: [f32; 2],
 }
@@ -622,7 +626,7 @@ impl Renderer {
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
                 format: wgpu::TextureFormat::Rgba8Unorm,
-                usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
                 view_formats: &[],
             },
             wgpu::util::TextureDataOrder::LayerMajor,
@@ -959,6 +963,8 @@ impl Renderer {
             garage_props,
             garage_inst,
             garage: false,
+            no_hud: false,
+            pics_tex,
             fps: 60.0,
             last_dt: 1.0 / 60.0,
             ui_blur: [0.0; 2],
@@ -1032,6 +1038,52 @@ impl Renderer {
     /// [`garage::ORIGIN`]).
     pub fn set_garage(&mut self, on: bool) {
         self.garage = on;
+    }
+
+    /// Draw the car `s` in the garage, seen from `cam`, as menu picture `slot` (see `pics`).
+    pub fn draw_thumb(&mut self, slot: usize, s: &VehicleState, cam: &Camera) {
+        let (tw, th) = (pics::THUMB_W, pics::THUMB_H);
+        let saved = (self.config.width, self.config.height, self.ui_blur, self.garage, self.scale);
+        // drawn at twice the size and shrunk, for smooth edges whatever the preset
+        self.config.width = tw * 2;
+        self.config.height = th * 2;
+        self.ui_blur = [0.0; 2];
+        self.garage = true;
+        self.no_hud = true;
+        self.scale = 1.0;
+        self.rebuild_targets();
+        let (_, _, px) = self.capture(s, cam);
+        (self.config.width, self.config.height, self.ui_blur, self.garage, self.scale) = saved;
+        self.no_hud = false;
+        self.rebuild_targets();
+        let mut out = vec![0u8; (tw * th * 4) as usize];
+        let src_w = (tw * 2) as usize;
+        for y in 0..th as usize {
+            for x in 0..tw as usize {
+                for c in 0..3 {
+                    let at = |dx: usize, dy: usize| px[((2 * y + dy) * src_w + 2 * x + dx) * 4 + c] as u32;
+                    out[(y * tw as usize + x) * 4 + c] = ((at(0, 0) + at(1, 0) + at(0, 1) + at(1, 1) + 2) / 4) as u8;
+                }
+                out[(y * tw as usize + x) * 4 + 3] = 255;
+            }
+        }
+        let (x, y) = pics::thumb_at(slot);
+        self.put_pic(x, y, tw, th, &out);
+    }
+
+    /// A decal's picture as menu icon `slot`: ICON x ICON RGBA, see-through parts on the dark of the menus.
+    pub fn set_icon(&mut self, slot: usize, rgba: &[u8]) {
+        let (x, y) = pics::icon_at(slot);
+        self.put_pic(x, y, pics::ICON, pics::ICON, rgba);
+    }
+
+    fn put_pic(&self, x: u32, y: u32, w: u32, h: u32, rgba: &[u8]) {
+        self.queue.write_texture(
+            wgpu::TexelCopyTextureInfo { texture: &self.pics_tex, mip_level: 0, origin: wgpu::Origin3d { x, y, z: 0 }, aspect: wgpu::TextureAspect::All },
+            rgba,
+            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(w * 4), rows_per_image: None },
+            wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+        );
     }
 
     fn rebuild_targets(&mut self) {
@@ -1728,7 +1780,11 @@ impl Renderer {
         self.hud.quality.clear();
         let (qn, pct) = (self.preset.name().to_uppercase(), self.render_percent());
         let _ = std::fmt::Write::write_fmt(&mut self.hud.quality, format_args!("{qn}  {pct}%"));
-        self.hud.build(s, now_dt, w, h, self.fps);
+        if self.no_hud {
+            self.hud.b.verts.clear();
+        } else {
+            self.hud.build(s, now_dt, w, h, self.fps);
+        }
         for u in self.hud.b.take_uploads() {
             self.queue.write_texture(
                 wgpu::TexelCopyTextureInfo { texture: &self.atlas_tex, mip_level: 0, origin: wgpu::Origin3d { x: u.x, y: u.y, z: 0 }, aspect: wgpu::TextureAspect::All },

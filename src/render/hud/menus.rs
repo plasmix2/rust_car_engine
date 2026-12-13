@@ -983,27 +983,29 @@ pub(super) fn garage(ui: &mut Ui, cars: &[CarCard], money: u32, sel: usize, pain
     let stat_rows = cars.get(sel).map_or(0, |c| c.stats.len().div_ceil(2));
     let stats_y = paint_y - r0 - 52.0 * u - stat_rows as f32 * 50.0 * u;
     let list_top = 230.0 * u;
-    let list_bot = stats_y - 28.0 * u;
-    let rh = 66.0 * u;
-    let row_h = rh - 8.0 * u;
-
-    // ---- car list
+    let list_bot = stats_y - 72.0 * u;
+    // ---- the cars, as pictures three to a row
     section(ui.b, x0, 200.0 * u, "CAR", row == 0, u);
     let n = cars.len();
+    let gap = 12.0 * u;
+    let cw = (pw - 2.0 * gap) / 3.0;
+    let ph = cw * crate::render::pics::THUMB_H as f32 / crate::render::pics::THUMB_W as f32;
+    let rh = ph + gap;
+    let rows = n.div_ceil(3);
     let view = (list_bot - list_top).max(rh);
-    let max_scroll = (n as f32 * rh - view + 10.0 * u).max(0.0);
+    let max_scroll = (rows as f32 * rh - gap - view).max(0.0);
     // scroll target and position live in the anim map (in pixels at u = 1)
     let (k_pos, k_tgt, k_sel) = (Hit::Car(250), Hit::Car(251), Hit::Car(252));
     let mut tgt = *ui.anim.get(&k_tgt).unwrap_or(&0.0) * u;
-    tgt -= ui.wheel * rh * 0.75;
+    tgt -= ui.wheel * rh * 0.5;
     // the keyboard or a pad moved the selection: bring it into view
     let last_sel = ui.anim.insert(k_sel, sel as f32);
     if last_sel != Some(sel as f32) {
-        let sy = sel as f32 * rh;
+        let sy = (sel / 3) as f32 * rh;
         if sy < tgt {
             tgt = sy;
-        } else if sy + row_h > tgt + view {
-            tgt = sy + row_h - view;
+        } else if sy + ph > tgt + view {
+            tgt = sy + ph - view;
         }
     }
     let tgt = tgt.clamp(0.0, max_scroll);
@@ -1015,12 +1017,13 @@ pub(super) fn garage(ui: &mut Ui, cars: &[CarCard], money: u32, sel: usize, pain
         *p * u
     };
     for (i, c) in cars.iter().enumerate() {
-        let y = list_top + i as f32 * rh - pos;
-        // rows fade out as they slide past the top or bottom of the list
-        let a = ((y - list_top) / (row_h * 0.5) + 1.0).min((list_bot - (y + row_h)) / (row_h * 0.5) + 1.0).clamp(0.0, 1.0);
+        let x = x0 + (i % 3) as f32 * (cw + gap);
+        let y = list_top + (i / 3) as f32 * rh - pos;
+        // cards fade out as they slide past the top or bottom of the list
+        let a = ((y - list_top) / (ph * 0.35) + 1.0).min((list_bot - (y + ph)) / (ph * 0.35) + 1.0).clamp(0.0, 1.0);
         let id = Hit::Car(i as u8);
         if a > 0.6 {
-            ui.hit(x0, y, pw, row_h, id);
+            ui.hit(x, y, cw, ph, id);
         }
         let hv = ui.ease(id, ui.hovered(id) && i != sel, 14.0);
         let on = ui.ease(Hit::Car(100 + i as u8), i == sel, 12.0);
@@ -1028,33 +1031,36 @@ pub(super) fn garage(ui: &mut Ui, cars: &[CarCard], money: u32, sel: usize, pain
             continue;
         }
         let b = &mut *ui.b;
-        let lift = 6.0 * u * hv;
-        b.rrect_g(x0 + lift, y, pw - lift, row_h, 6.0 * u, [1.0, 1.0, 1.0, (0.07 + 0.07 * hv) * a], [1.0, 1.0, 1.0, (0.03 + 0.05 * hv) * a]);
+        // a glowing frame round the picked car, growing in
         if on > 0.01 {
-            let ww = pw * (0.3 + 0.7 * on);
-            b.rrect_g(x0, y, ww, row_h, 6.0 * u, alpha(ACC, on * a), alpha(ORANGE, on * a));
+            let e = 3.0 * u * on;
+            b.rrect_g(x - e, y - e, cw + 2.0 * e, ph + 2.0 * e, 7.0 * u, alpha(ACC, on * a), alpha(ORANGE, on * a));
         }
-        let tc = alpha(mix(TEXT, DARK, on), a);
+        b.rrect(x, y, cw, ph, 5.0 * u, [0.0, 0.0, 0.0, 0.6 * a]);
+        // the car itself, lit up a touch on hover; a little zoom on the picked one
+        let z = 0.04 * (1.0 - on.max(hv));
+        let (uv0, uv1) = crate::render::pics::thumb_uv(i);
+        let (du, dv) = ((uv1[0] - uv0[0]) * z * 0.5, (uv1[1] - uv0[1]) * z * 0.5);
+        let lit = 0.72 + 0.28 * on.max(hv);
+        b.pic([[x, y], [x + cw, y], [x + cw, y + ph], [x, y + ph]], [uv0[0] + du, uv0[1] + dv], [uv1[0] - du, uv1[1] - dv], [lit, lit, lit, a]);
+        // name along the bottom, on a dark band (orange on the picked car)
+        let band = 24.0 * u;
+        let by = y + ph - band;
+        b.quad([[x, by - band * 0.6], [x + cw, by - band * 0.6], [x + cw, y + ph], [x, y + ph]], [[0.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.75 * a], [0.0, 0.0, 0.0, 0.75 * a]]);
+        if on > 0.01 {
+            b.rect(x, y + ph - 4.0 * u, cw * on, 4.0 * u, alpha(ACC, on * a));
+        }
+        let name = c.name.to_uppercase();
+        let short = name.strip_prefix("APEX ").unwrap_or(&name).to_string();
         b.slant = 0.21;
-        b.text(x0 + 24.0 * u + lift, y + 22.0 * u, 25.0 * u, &c.name, tc, Align::Left, false, 0.08);
+        b.text(x + 10.0 * u, y + ph - 14.0 * u, 15.0 * u, &short, alpha(mix(TEXT, WHITE, on), a), Align::Left, false, 0.08);
         b.slant = 0.0;
-        b.text(x0 + 26.0 * u + lift, y + 44.0 * u, 15.0 * u, &c.sub, alpha(mix(DIM, [0.15, 0.12, 0.05, 1.0], on), a), Align::Left, false, 0.0);
         if let Some(p) = c.price {
-            // a price tag on cars for sale (left of the arrows when picked)
-            let tx = x0 + pw - if on > 0.5 && row == 0 { 86.0 } else { 22.0 } * u;
+            // for sale: a price tag in the corner
             let tag = super::fmt_money(p);
-            let tw = b.text_width_b(&tag, 18.0 * u, false, 0.08) + 20.0 * u;
-            b.rrect(tx - tw, y + row_h * 0.5 - 15.0 * u, tw, 30.0 * u, 6.0 * u, alpha(if on > 0.5 { DARK } else { [0.0, 0.0, 0.0, 0.45] }, a));
-            b.text(tx - tw * 0.5, y + row_h * 0.5, 18.0 * u, &tag, alpha([1.0, 0.82, 0.25, 1.0], a), Align::Center, false, 0.08);
-        }
-        if on > 0.5 && row == 0 {
-            let ax = x0 + pw - 30.0 * u;
-            let ay = y + row_h * 0.5;
-            for (dx, dir) in [(-34.0f32, -1.0f32), (0.0, 1.0)] {
-                let cx = ax + dx * u;
-                let sz = 8.0 * u;
-                b.tri([[cx - sz * 0.6 * dir, ay - sz], [cx + sz * 0.8 * dir, ay], [cx - sz * 0.6 * dir, ay + sz]], [alpha(DARK, a); 3]);
-            }
+            let tw = b.text_width_b(&tag, 15.0 * u, false, 0.08) + 16.0 * u;
+            b.rrect(x + cw - tw - 8.0 * u, y + 8.0 * u, tw, 24.0 * u, 5.0 * u, alpha(DARK, 0.85 * a));
+            b.text(x + cw - 8.0 * u - tw * 0.5, y + 20.0 * u, 15.0 * u, &tag, alpha([1.0, 0.82, 0.25, 1.0], a), Align::Center, false, 0.08);
         }
     }
     // scroll bar, only when the list does not fit
@@ -1062,9 +1068,19 @@ pub(super) fn garage(ui: &mut Ui, cars: &[CarCard], money: u32, sel: usize, pain
         let b = &mut *ui.b;
         let tx = x0 + pw + 12.0 * u;
         b.rrect(tx, list_top, 4.0 * u, view, 2.0 * u, [1.0, 1.0, 1.0, 0.10]);
-        let th = (view * view / (n as f32 * rh)).max(30.0 * u);
+        let th = (view * view / (rows as f32 * rh)).max(30.0 * u);
         let ty = list_top + (view - th) * (pos / max_scroll).clamp(0.0, 1.0);
         b.rrect_g(tx, ty, 4.0 * u, th, 2.0 * u, ACC, ORANGE);
+    }
+    // the picked car's name, and what it is
+    if let Some(c) = cars.get(sel) {
+        let b = &mut *ui.b;
+        let ny = stats_y - 50.0 * u;
+        b.slant = 0.21;
+        b.text(x0, ny, 26.0 * u, &c.name.to_uppercase(), TEXT, Align::Left, false, 0.08);
+        b.slant = 0.0;
+        let nw = b.text_width_b(&c.name.to_uppercase(), 26.0 * u, false, 0.08);
+        b.text(x0 + nw + 16.0 * u, ny + 2.0 * u, 15.0 * u, &c.sub, DIM, Align::Left, false, 0.0);
     }
 
     // ---- stats of the chosen car, two to a row, bars growing in when it changes

@@ -372,6 +372,8 @@ struct Game {
     show_knob: Option<usize>,
     /// a press in the garage away from the menus, which turns the view if dragged: (start, last)
     garage_drag: Option<(Vec2, Vec2)>,
+    /// when to draw the car pictures again (after the paint or a setup changed)
+    thumbs_due: Option<f32>,
     stage: Stage,
     audio: Option<audio::AudioEngine>,
     window: Option<Arc<Window>>,
@@ -644,6 +646,7 @@ impl Game {
             def,
             world,
             show_knob: None,
+            thumbs_due: None,
             garage_drag: None,
             vehicle,
             stage,
@@ -1338,7 +1341,26 @@ impl Game {
         r.set_paint(PAINTS[self.paint].1);
         r.hud_mut().track = self.world.centerline.iter().step_by(2).map(|p| [p.x, p.z]).collect();
         self.renderer = Some(r);
+        self.draw_thumbs();
         self.last = Instant::now();
+    }
+
+    /// Draw the picture of every car for the garage list, in the paint picked.
+    fn draw_thumbs(&mut self) {
+        let Some(r) = self.renderer.as_mut() else { return };
+        let damage = r.damage;
+        r.damage = [0.0; 2];
+        for (i, (path, base)) in self.cars.iter().enumerate().take(render::pics::THUMB_SLOTS) {
+            let key = std::path::Path::new(path).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+            let def = tuning::apply(base, &self.tunes.get(&key).cloned().unwrap_or_default());
+            let s = showroom::Showroom::new(&def).state();
+            r.set_car(&def);
+            r.set_paint(PAINTS[self.paint].1);
+            r.draw_thumb(i, &s, &showroom::thumb_camera(&def, &s));
+        }
+        r.set_car(&self.def);
+        r.set_paint(PAINTS[self.paint].1);
+        r.damage = damage;
     }
 
     /// Key for the current car's setup.
@@ -1368,6 +1390,7 @@ impl Game {
         self.vehicle.place(st.pos, st.rot);
         self.last_wheels = None;
         self.showroom.retune(&self.def);
+        self.thumbs_due = Some(self.clock + 0.4);
         self.sfx(Sfx::UiTick);
         self.save_settings();
     }
@@ -1515,6 +1538,7 @@ impl Game {
         if let Some(r) = self.renderer.as_mut() {
             r.set_paint(PAINTS[self.paint].1);
         }
+        self.thumbs_due = Some(self.clock + 0.4);
         self.sfx(Sfx::UiTick);
         self.save_settings();
     }
@@ -2245,6 +2269,10 @@ impl Game {
     }
 
     fn frame(&mut self) {
+        if self.thumbs_due.is_some_and(|t| self.clock > t) {
+            self.thumbs_due = None;
+            self.draw_thumbs();
+        }
         let now = Instant::now();
         let dt = (now - self.last).as_secs_f32().min(0.05);
         self.last = now;

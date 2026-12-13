@@ -51,7 +51,7 @@ pub fn knob_view(knob: usize) -> View {
     View { yaw, pitch, dist }
 }
 
-const FREE: View = View { yaw: 0.6, pitch: 0.17, dist: 7.0 };
+const FREE: View = View { yaw: 0.6, pitch: 0.17, dist: 7.6 };
 
 pub struct Showroom {
     pub car: sim::Vehicle,
@@ -161,6 +161,16 @@ impl Showroom {
         let shift = v.dist * 0.24;
         Camera { eye, target: focus - right * shift, fov_y_deg: 46.0 }
     }
+}
+
+/// The camera for a car's menu picture: a front three-quarter view that fits the whole car.
+pub fn thumb_camera(def: &CarDef, s: &VehicleState) -> Camera {
+    let (yaw, pitch) = (-2.3f32, 0.2f32);
+    let len = def.body.size[2].max(def.body.size[0] * 2.0);
+    let dist = len * 0.95 + 0.7;
+    let centre = s.pos + s.rot * Vec3::new(0.0, 0.0, -def.body.cg_to_front_axle + def.body.wheelbase * 0.5) + Vec3::Y * 0.05;
+    let dir = Vec3::new(yaw.sin() * pitch.cos(), pitch.sin(), yaw.cos() * pitch.cos());
+    Camera { eye: centre + dir * dist, target: centre, fov_y_deg: 40.0 }
 }
 
 #[cfg(test)]
