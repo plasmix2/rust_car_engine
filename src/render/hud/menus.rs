@@ -71,6 +71,8 @@ pub struct CarCard {
     pub sub: String,
     /// (label, 0..1, value text)
     pub stats: Vec<(String, f32, String)>,
+    /// for sale at this price; None once owned
+    pub price: Option<u32>,
 }
 
 /// Paint swatch: colour shown and its name.
@@ -87,6 +89,8 @@ pub(super) struct Ui<'a> {
     pub clocks: &'a mut HashMap<Hit, f32>,
     /// sliding underline under the tabs: (x, width)
     pub tab_slide: &'a mut [f32; 2],
+    /// prize money, drawn under the tabs
+    pub money: Option<&'a str>,
     pub hover: Option<Hit>,
     /// mouse wheel notches since the last frame (up is positive), for lists that scroll
     pub wheel: f32,
@@ -161,6 +165,21 @@ impl Ui<'_> {
         let total: f32 = widths.iter().sum::<f32>() + gap * (TABS.len() - 1) as f32;
         let mut x = self.w - 90.0 * u - 40.0 * u - total;
         let y = 92.0 * u;
+        // the bank balance sits left of the tabs
+        let right = x - 54.0 * u - 34.0 * u;
+        if let Some(m) = self.money {
+            // the bank balance, in a pill under the tabs with a coin beside it
+            let px = 22.0 * u;
+            let tw = self.b.text_width_b(m, px, false, 0.08);
+            let (ph, pw) = (42.0 * u, tw + 74.0 * u);
+            let (x, y) = (right - pw, 92.0 * u - ph * 0.5);
+            self.b.rrect(x, y, pw, ph, ph * 0.5, [0.0, 0.0, 0.02, 0.55]);
+            self.b.rrect_g(x + 7.0 * u, y + 7.0 * u, ph - 14.0 * u, ph - 14.0 * u, (ph - 14.0 * u) * 0.5, [1.0, 0.82, 0.25, 1.0], ORANGE);
+            self.b.ring(x + ph * 0.5, y + ph * 0.5, 7.0 * u, 9.0 * u, [0.55, 0.28, 0.02, 0.9]);
+            self.b.slant = 0.21;
+            self.b.text(x + ph + 10.0 * u, y + ph * 0.5, px, m, TEXT, Align::Left, false, 0.08);
+            self.b.slant = 0.0;
+        }
         // Q / E chips either side, like shoulder buttons
         key_chip(self.b, x - 54.0 * u, y, "Q", 18.0 * u, u, 0.55);
         key_chip(self.b, self.w - 90.0 * u - 22.0 * u, y, "E", 18.0 * u, u, 0.55);
@@ -944,7 +963,7 @@ fn stage_detail(ui: &mut Ui, cards: &[StageCard], sel: usize, current: usize, pi
     ui.hints(h - 60.0 * u, &[("A D", "Pictures", None), ("W S", "Other stages", None), ("Enter", "Drive", Some(Hit::Confirm)), ("Esc", "Back", Some(Hit::Back))]);
 }
 
-pub(super) fn garage(ui: &mut Ui, cars: &[CarCard], sel: usize, paints: &[Paint], paint: usize, row: u8) {
+pub(super) fn garage(ui: &mut Ui, cars: &[CarCard], money: u32, sel: usize, paints: &[Paint], paint: usize, row: u8) {
     let (h, u, t) = (ui.h, ui.u, ui.t);
     // keep the right of the screen clear for the car itself
     let w = ui.w;
@@ -1020,6 +1039,14 @@ pub(super) fn garage(ui: &mut Ui, cars: &[CarCard], sel: usize, paints: &[Paint]
         b.text(x0 + 24.0 * u + lift, y + 22.0 * u, 25.0 * u, &c.name, tc, Align::Left, false, 0.08);
         b.slant = 0.0;
         b.text(x0 + 26.0 * u + lift, y + 44.0 * u, 15.0 * u, &c.sub, alpha(mix(DIM, [0.15, 0.12, 0.05, 1.0], on), a), Align::Left, false, 0.0);
+        if let Some(p) = c.price {
+            // a price tag on cars for sale (left of the arrows when picked)
+            let tx = x0 + pw - if on > 0.5 && row == 0 { 86.0 } else { 22.0 } * u;
+            let tag = super::fmt_money(p);
+            let tw = b.text_width_b(&tag, 18.0 * u, false, 0.08) + 20.0 * u;
+            b.rrect(tx - tw, y + row_h * 0.5 - 15.0 * u, tw, 30.0 * u, 6.0 * u, alpha(if on > 0.5 { DARK } else { [0.0, 0.0, 0.0, 0.45] }, a));
+            b.text(tx - tw * 0.5, y + row_h * 0.5, 18.0 * u, &tag, alpha([1.0, 0.82, 0.25, 1.0], a), Align::Center, false, 0.08);
+        }
         if on > 0.5 && row == 0 {
             let ax = x0 + pw - 30.0 * u;
             let ay = y + row_h * 0.5;
@@ -1084,7 +1111,8 @@ pub(super) fn garage(ui: &mut Ui, cars: &[CarCard], sel: usize, paints: &[Paint]
 
     // ---- the way into the setup screen
     let y = setup_y;
-    section(ui.b, x0, y - 26.0 * u, "SETUP", row == 2, u);
+    let for_sale = cars.get(sel).and_then(|c| c.price);
+    section(ui.b, x0, y - 26.0 * u, if for_sale.is_some() { "SHOP" } else { "SETUP" }, row == 2, u);
     ui.hit(x0, y, bw, bh, Hit::TuneOpen);
     let hv = ui.ease(Hit::TuneOpen, ui.hovered(Hit::TuneOpen), 14.0);
     let on = ui.ease(Hit::Tune(200), row == 2, 12.0).max(hv);
@@ -1094,19 +1122,32 @@ pub(super) fn garage(ui: &mut Ui, cars: &[CarCard], sel: usize, paints: &[Paint]
         let ww = bw * (0.3 + 0.7 * on);
         b.rrect_g(x0, y, ww, bh, 6.0 * u, alpha(ACC, on), alpha(ORANGE, on));
     }
-    // a little spanner: handle and open jaw
     let (ix, iy) = (x0 + 34.0 * u, y + bh * 0.5);
     let ic = mix(TEXT, DARK, on);
-    b.stroke([ix - 10.0 * u, iy + 10.0 * u], [ix + 4.0 * u, iy - 4.0 * u], 5.0 * u, 5.0 * u, ic);
-    b.ring(ix + 6.0 * u, iy - 6.0 * u, 4.0 * u, 8.0 * u, ic);
-    b.slant = 0.21;
-    b.text(x0 + 60.0 * u, iy, 24.0 * u, "TUNE CAR", ic, Align::Left, false, 0.08);
-    b.slant = 0.0;
-    if max_scroll > 0.5 {
-        ui.hints(h - 60.0 * u, &[("W S", "Car / paint / setup", None), ("A D", "Change", None), ("Wheel", "Scroll cars", None), ("Q E", "Tabs", None), ("Esc", "Back", Some(Hit::Back))]);
+    if let Some(p) = for_sale {
+        // a coin, and the price or how much more is needed
+        b.ring(ix, iy, 7.0 * u, 11.0 * u, ic);
+        let label = if money >= p { format!("BUY  {}", super::fmt_money(p)) } else { format!("NEED {} MORE", super::fmt_money(p - money)) };
+        b.slant = 0.21;
+        b.text(x0 + 60.0 * u, iy, 24.0 * u, &label, if money >= p { ic } else { alpha(ic, 0.6) }, Align::Left, false, 0.08);
+        b.slant = 0.0;
     } else {
-        ui.hints(h - 60.0 * u, &[("W S", "Car / paint / setup", None), ("A D", "Change", None), ("Q E", "Tabs", None), ("Esc", "Back", Some(Hit::Back))]);
+        // a little spanner: handle and open jaw
+        b.stroke([ix - 10.0 * u, iy + 10.0 * u], [ix + 4.0 * u, iy - 4.0 * u], 5.0 * u, 5.0 * u, ic);
+        b.ring(ix + 6.0 * u, iy - 6.0 * u, 4.0 * u, 8.0 * u, ic);
+        b.slant = 0.21;
+        b.text(x0 + 60.0 * u, iy, 24.0 * u, "TUNE CAR", ic, Align::Left, false, 0.08);
+        b.slant = 0.0;
     }
+    let mut hints = vec![("W S", "Car / paint / setup", None), ("A D", "Change", None)];
+    if for_sale.is_some() {
+        hints.push(("Enter", "Buy", Some(Hit::TuneOpen)));
+    }
+    if max_scroll > 0.5 {
+        hints.push(("Wheel", "Scroll cars", None));
+    }
+    hints.extend([("Q E", "Tabs", None), ("Esc", "Back", Some(Hit::Back))]);
+    ui.hints(h - 60.0 * u, &hints);
 }
 
 /// A paint swatch as a glossy ball: lit from the upper left, darker towards the rim, with a

@@ -25,6 +25,8 @@ mod nature;
 pub mod pics;
 #[path = "render/truck.rs"]
 mod truck;
+#[path = "render/supercar.rs"]
+mod supercar;
 
 use geom::{Instance, MeshBuilder, Vertex};
 
