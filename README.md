@@ -8,8 +8,10 @@ A rally driving game for Windows written in Rust with wgpu. The physics, graphic
 
 - Title screen, main menu, pause and settings menus in a Forza Horizon style, with animated icons,
   gradients and full mouse support
-- Ten stages to pick from (pine forest, ridge, sunset tarmac, midnight woods, storm, frozen pass,
-  ocean road, island loop, horseshoe canyon, serpent valley)
+- Eleven stages to pick from (pine forest, ridge, sunset tarmac, midnight woods, storm, frozen pass,
+  ocean road, island loop, horseshoe canyon, serpent valley, rock garden)
+- **Rock Garden**: a suspension test, moguls, whoops, washboard, potholes and loose rocks all the
+  way round
 - Garage: five cars to choose from, each with its own paint: the RS Rally hatch, a road coupe, a
   front-drive hot hatch, a V8 4x4 pickup truck and a desert raid truck
 - Stages that look and drive differently: rolling hills, sharp mountain ridges with big drops,
@@ -37,7 +39,10 @@ A rally driving game for Windows written in Rust with wgpu. The physics, graphic
 - Car physics at 1000 steps per second: tyre slip, suspension, turbo, differentials, gearbox, driving assists
 - Tyres dig real ruts, which stay there and affect the car. Gravel only marks lightly, mud ruts
   deeply, and snow the deepest of all
-- 2.6 km stages with jumps, solid trees and boulders. Clip a boulder at speed and the car can roll
+- 2.6 km stages with jumps, solid trees and boulders. Clip a boulder at speed and the car can roll.
+  Small stones are driven over: the wheel rides up them on its suspension instead of stopping the car
+- Mid-air adjusting: after take-off, a fresh press of W / S tips the nose down / up, A / D turn the
+  car and Space + A / D roll it (a pedal already held at take-off does nothing)
 - Rain with puddles and lightning; morning, midday, sunset and night
 - Lap timer, splits, saved best lap with a ghost car, and spoken pace notes
 - Stage map (M): painted terrain, rivers, bridges, the road coloured by surface, jumps and corners,

@@ -489,9 +489,43 @@ fn broadleaf(hi: bool) -> MeshBuilder {
     mb
 }
 
+/// A roadside boulder: a squat, lumpy stone with a few flat-cut faces (split rock, not a pebble),
+/// grey-green lichen on its top, darker and damp at its foot, and a couple of chips beside it. It
+/// fills about the same space as the old round one, which is what the car can hit.
 fn rock() -> MeshBuilder {
     let mut mb = MeshBuilder::default();
-    blob(&mut mb, Vec3::new(0.0, 0.18, 0.0), Vec3::new(0.62, 0.42, 0.5), 1, [0.21, 0.20, 0.185], 3.3, 0.22, P_ROCK);
+    let base = [0.21, 0.20, 0.185];
+    let lichen = [0.24, 0.25, 0.19];
+    let mut stone = |mb: &mut MeshBuilder, c: Vec3, r: Vec3, seed: f32, cuts: &[(Vec3, f32)]| {
+        for t in icosphere(1) {
+            let p = t.map(|v| {
+                let mut q = v * (1.0 + lump(v, 0.3, seed));
+                // flat split faces: anything past a cutting plane is pushed back onto it
+                for &(n, d) in cuts {
+                    let k = q.dot(n) - d;
+                    if k > 0.0 {
+                        q -= n * k;
+                    }
+                }
+                c + q * r
+            });
+            let n = (p[1] - p[0]).cross(p[2] - p[0]).normalize_or_zero();
+            let mid = (t[0] + t[1] + t[2]) / 3.0;
+            let n = if n.dot(mid) < 0.0 { -n } else { n };
+            let up = n.y.max(0.0);
+            let tone = 0.86 + 0.28 * (lump(mid * 1.7, 0.5, seed * 3.1) + 0.5).clamp(0.0, 1.0);
+            let col = |v: Vec3| {
+                let foot = (1.0 - (v.y + 0.6).clamp(0.0, 1.0)) * 0.35;
+                let c = [base[0] + (lichen[0] - base[0]) * up * up, base[1] + (lichen[1] - base[1]) * up * up, base[2] + (lichen[2] - base[2]) * up * up];
+                scale3(c, tone * (1.0 - foot))
+            };
+            tri(mb, p, mid, t.map(col), P_ROCK);
+        }
+    };
+    let cuts = [(Vec3::new(0.15, 1.0, 0.1).normalize(), 0.84), (Vec3::new(0.9, 0.35, -0.3).normalize(), 0.62), (Vec3::new(-0.5, 0.25, 0.85).normalize(), 0.66), (Vec3::new(-0.6, 0.5, -0.6).normalize(), 0.7)];
+    stone(&mut mb, Vec3::new(0.0, 0.18, 0.0), Vec3::new(0.64, 0.46, 0.52), 3.3, &cuts);
+    stone(&mut mb, Vec3::new(0.62, 0.02, 0.38), Vec3::new(0.2, 0.13, 0.17), 7.7, &[(Vec3::Y, 0.6)]);
+    stone(&mut mb, Vec3::new(-0.48, 0.0, -0.46), Vec3::new(0.15, 0.1, 0.13), 5.1, &[(Vec3::new(0.3, 1.0, 0.0).normalize(), 0.5)]);
     mb
 }
 
@@ -643,21 +677,75 @@ pub fn build_plants(w: &World) -> Vec<Species> {
 }
 
 // ------------------------------------------------------------------------------------------ stage dressing
-/// Start gate, built in its own local space (road runs along Z).
+/// Start gate, built in its own local space (road runs along Z): a lattice tower each side on a
+/// ballast block, a truss across the top carrying a chequered banner both ways, a timing clock and
+/// a pair of flags.
 pub fn build_gate() -> MeshBuilder {
     let mut mb = MeshBuilder::default();
     let hw = ROAD_HALF_WIDTH + 1.3;
+    let red = [0.62, 0.05, 0.03];
+    let dark = [0.05, 0.05, 0.055];
+    let (h, a) = (5.6f32, 0.22f32); // tower height, half its width
     for s in [-1.0f32, 1.0] {
-        mb.add_box(Vec3::new(s * hw, 2.2, 0.0), Vec3::new(0.22, 3.2, 0.22), Quat::IDENTITY, [0.05, 0.05, 0.055], M_PROP);
-        mb.add_box(Vec3::new(s * hw, 1.2, 0.0), Vec3::new(0.30, 1.0, 0.30), Quat::IDENTITY, [0.62, 0.05, 0.03], M_PROP);
-    }
-    mb.add_box(Vec3::new(0.0, 5.0, 0.0), Vec3::new(hw + 0.3, 0.5, 0.18), Quat::IDENTITY, [0.62, 0.05, 0.03], M_PROP);
-    for row in 0..2 {
-        for k in 0..18 {
-            let c = if (k + row) % 2 == 0 { [0.8; 3] } else { [0.02; 3] };
-            let x = (k as f32 - 8.5) * 0.5;
-            mb.add_box(Vec3::new(x, 4.87 + row as f32 * 0.26, 0.0), Vec3::new(0.25, 0.13, 0.2), Quat::IDENTITY, c, M_PROP);
+        let x = s * hw;
+        // ballast block, with hazard stripes on the road side
+        mb.add_box(Vec3::new(x, 0.3, 0.0), Vec3::new(0.45, 0.4, 0.55), Quat::IDENTITY, [0.36, 0.35, 0.33], M_PROP);
+        for k in 0..3 {
+            let z = (k as f32 - 1.0) * 0.36;
+            mb.add_box(Vec3::new(x - s * 0.455, 0.3, z), Vec3::new(0.01, 0.3, 0.08), Quat::from_rotation_x(0.6), [0.85, 0.62, 0.05], M_PROP);
         }
+        // four corner tubes and zig-zag bracing on each face
+        for (cx, cz) in [(-1.0f32, -1.0f32), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] {
+            mb.beam(Vec3::new(x + cx * a, 0.7, cz * a), Vec3::new(x + cx * a, h, cz * a), 0.035, red, M_PROP);
+        }
+        let rows = 7;
+        for r in 0..rows {
+            let (y0, y1) = (0.7 + (h - 0.7) * r as f32 / rows as f32, 0.7 + (h - 0.7) * (r + 1) as f32 / rows as f32);
+            let flip = if r % 2 == 0 { 1.0 } else { -1.0 };
+            for (p, q) in [((-1.0f32, -1.0f32), (1.0f32, -1.0f32)), ((1.0, -1.0), (1.0, 1.0)), ((1.0, 1.0), (-1.0, 1.0)), ((-1.0, 1.0), (-1.0, -1.0))] {
+                let (pa, pb) = if flip > 0.0 { (p, q) } else { (q, p) };
+                mb.beam(Vec3::new(x + pa.0 * a, y0, pa.1 * a), Vec3::new(x + pb.0 * a, y1, pb.1 * a), 0.018, shade(red, 0.85), M_PROP);
+            }
+        }
+        mb.add_box(Vec3::new(x, h + 0.04, 0.0), Vec3::new(a + 0.05, 0.04, a + 0.05), Quat::IDENTITY, dark, M_PROP);
+        // a flag on a short pole on top of each tower
+        mb.beam(Vec3::new(x, h, 0.0), Vec3::new(x, h + 1.6, 0.0), 0.02, [0.7; 3], M_PROP);
+        for k in 0..4 {
+            for j in 0..3 {
+                let c = if (k + j) % 2 == 0 { [0.85; 3] } else { [0.02; 3] };
+                mb.add_box(Vec3::new(x - s * (0.12 + k as f32 * 0.16), h + 1.5 - j as f32 * 0.14, 0.0), Vec3::new(0.08, 0.07, 0.008), Quat::IDENTITY, c, M_PROP);
+            }
+        }
+    }
+    // the truss across: top and bottom chords front and back, with diagonals
+    let (yb, yt) = (h - 0.95, h);
+    for z in [-a, a] {
+        mb.beam(Vec3::new(-hw, yb, z), Vec3::new(hw, yb, z), 0.04, red, M_PROP);
+        mb.beam(Vec3::new(-hw, yt, z), Vec3::new(hw, yt, z), 0.04, red, M_PROP);
+    }
+    let bays = 12;
+    for k in 0..bays {
+        let (x0, x1) = (-hw + 2.0 * hw * k as f32 / bays as f32, -hw + 2.0 * hw * (k + 1) as f32 / bays as f32);
+        mb.beam(Vec3::new(x0, yb, 0.0), Vec3::new(x1, yt, 0.0), 0.02, shade(red, 0.85), M_PROP);
+        mb.beam(Vec3::new(x0, yt, -a), Vec3::new(x0, yt, a), 0.02, shade(red, 0.85), M_PROP);
+    }
+    // chequered banners hung on both faces of the truss
+    for (z, k0) in [(-a - 0.03, 0usize), (a + 0.03, 1)] {
+        for row in 0..2 {
+            for k in 0..20 {
+                let c = if (k + row + k0) % 2 == 0 { [0.82; 3] } else { [0.02; 3] };
+                let x = (k as f32 - 9.5) * 0.36;
+                mb.add_box(Vec3::new(x, yb + 0.28 + row as f32 * 0.36, z), Vec3::new(0.18, 0.18, 0.012), Quat::IDENTITY, c, M_PROP);
+            }
+        }
+        // a red band under the chequers
+        mb.add_box(Vec3::new(0.0, yb + 0.03, z), Vec3::new(3.6, 0.08, 0.012), Quat::IDENTITY, red, M_PROP);
+    }
+    // timing clock on the left tower, facing the road
+    let x = -hw + a + 0.1;
+    mb.add_box(Vec3::new(x + 0.12, 3.2, 0.0), Vec3::new(0.1, 0.32, 0.55), Quat::IDENTITY, dark, M_PROP);
+    for k in 0..4 {
+        mb.add_box(Vec3::new(x + 0.225, 3.2, (k as f32 - 1.5) * 0.24), Vec3::new(0.005, 0.18, 0.08), Quat::IDENTITY, [1.0, 0.55, 0.08], M_PROP);
     }
     mb
 }
@@ -679,8 +767,9 @@ pub fn stage_instances(w: &World) -> (Vec<Instance>, Vec<Instance>) {
         let s = if turn > 0.06 { -1.0 } else if turn < -0.06 { 1.0 } else if i % 24 == 0 { 1.0 } else { continue };
         let q = p + side * (s * (ROAD_HALF_WIDTH + 1.0));
         let yaw = (-d.x).atan2(-d.z);
-        // bridges have railings instead, and tunnels walls
-        if w.deck_height(p.x, p.z).is_some() || w.river_dist(q.x, q.z) < 24.0 || w.tunnels.iter().any(|t| (i + n + 6 - t.start) % n < t.len + 12) {
+        // bridges have railings instead, tunnels walls, and drops guardrails
+        let railed = w.guardrails.iter().any(|g| g.pts.iter().any(|r| (r.x - q.x).powi(2) + (r.z - q.z).powi(2) < 9.0));
+        if railed || w.deck_height(p.x, p.z).is_some() || w.river_dist(q.x, q.z) < 24.0 || w.tunnels.iter().any(|t| (i + n + 6 - t.start) % n < t.len + 12) {
             continue;
         }
         posts.push(Instance::new(Mat4::from_rotation_translation(Quat::from_rotation_y(yaw), Vec3::new(q.x, w.height(q.x, q.z) - 0.1, q.z)), white));
@@ -697,19 +786,19 @@ pub const M_LINING: f32 = 14.0;
 
 /// The game's palette for built things: warm concrete and stone, rust-orange steel, red and white
 /// markers, timber.
-const CONCRETE: [f32; 3] = [0.30, 0.285, 0.26];
-const STONE: [f32; 3] = [0.21, 0.20, 0.185];
-const STEEL: [f32; 3] = [0.45, 0.12, 0.04];
-const MARK_RED: [f32; 3] = [0.62, 0.05, 0.03];
-const MARK_WHITE: [f32; 3] = [0.80, 0.80, 0.78];
-const TIMBER: [[f32; 3]; 2] = [[0.20, 0.12, 0.06], [0.16, 0.095, 0.048]];
+pub(super) const CONCRETE: [f32; 3] = [0.30, 0.285, 0.26];
+pub(super) const STONE: [f32; 3] = [0.21, 0.20, 0.185];
+pub(super) const STEEL: [f32; 3] = [0.45, 0.12, 0.04];
+pub(super) const MARK_RED: [f32; 3] = [0.62, 0.05, 0.03];
+pub(super) const MARK_WHITE: [f32; 3] = [0.80, 0.80, 0.78];
+pub(super) const TIMBER: [[f32; 3]; 2] = [[0.20, 0.12, 0.06], [0.16, 0.095, 0.048]];
 
-fn shade(c: [f32; 3], k: f32) -> [f32; 3] {
+pub(super) fn shade(c: [f32; 3], k: f32) -> [f32; 3] {
     [c[0] * k, c[1] * k, c[2] * k]
 }
 
 /// A flat-shaded triangle, its normal turned towards `out`.
-fn facet(mb: &mut MeshBuilder, a: Vec3, b: Vec3, c: Vec3, out: Vec3, col: [f32; 3]) {
+pub(super) fn facet(mb: &mut MeshBuilder, a: Vec3, b: Vec3, c: Vec3, out: Vec3, col: [f32; 3]) {
     let mut n = (b - a).cross(c - a).normalize_or_zero();
     if n.dot(out) < 0.0 {
         n = -n;
@@ -719,7 +808,7 @@ fn facet(mb: &mut MeshBuilder, a: Vec3, b: Vec3, c: Vec3, out: Vec3, col: [f32; 
 
 /// A flat-shaded block that narrows towards the top: `bot` and `top` are the half sizes (across,
 /// along) of its foot and head, `a` and `b` the centres of the foot and the head.
-fn tapered(mb: &mut MeshBuilder, a: Vec3, b: Vec3, bot: Vec2, top: Vec2, across: Vec3, col: [f32; 3]) {
+pub(super) fn tapered(mb: &mut MeshBuilder, a: Vec3, b: Vec3, bot: Vec2, top: Vec2, across: Vec3, col: [f32; 3]) {
     let along = across.cross(Vec3::Y).normalize_or_zero();
     let ring = |c: Vec3, h: Vec2| [c - across * h.x - along * h.y, c + across * h.x - along * h.y, c + across * h.x + along * h.y, c - across * h.x + along * h.y];
     let (lo, hi) = (ring(a, bot), ring(b, top));
@@ -926,79 +1015,14 @@ fn build_tunnel(mb: &mut MeshBuilder, t: &crate::world::Tunnel, snow: bool) {
     }
 }
 
-/// Bridges, tunnels and rivers, in world space.
+/// Bridges, guardrails, tunnels and rivers, in world space.
 pub fn build_structures(w: &World) -> MeshBuilder {
-    use crate::world::DECK_HALF;
     let mut mb = MeshBuilder::default();
-    let up = Vec3::Y;
     for b in &w.bridges {
-        let d = &b.deck;
-        let side = |i: usize| {
-            let f = (d[(i + 1).min(d.len() - 1)] - d[i.saturating_sub(1)]) * Vec3::new(1.0, 0.0, 1.0);
-            Vec3::new(-f.z, 0.0, f.x).normalize_or_zero()
-        };
-        let (top, girder) = (0.06, 1.0);
-        for i in 0..d.len() - 1 {
-            let (a, c) = (d[i], d[i + 1]);
-            let (sa, sc) = (side(i), side(i + 1));
-            let f = (c - a).normalize_or_zero();
-            // timber deck, planks laid across, two tones
-            for k in 0..5 {
-                let (t0, t1) = (k as f32 / 5.0, (k + 1) as f32 / 5.0);
-                let (p0, p1) = (a.lerp(c, t0), a.lerp(c, t1));
-                let (s0, s1) = (sa.lerp(sc, t0) * DECK_HALF, sa.lerp(sc, t1) * DECK_HALF);
-                mb.quad([p0 - s0 + up * top, p1 - s1 + up * top, p1 + s1 + up * top, p0 + s0 + up * top], [up; 4], TIMBER[(i * 5 + k) % 2], M_PROP);
-            }
-            mb.quad([a - sa * DECK_HALF - up * 0.3, c - sc * DECK_HALF - up * 0.3, c + sc * DECK_HALF - up * 0.3, a + sa * DECK_HALF - up * 0.3], [-up; 4], shade(TIMBER[1], 0.6), M_PROP);
-            for s in [-1.0f32, 1.0] {
-                let (ea, ec) = (a + sa * s * DECK_HALF, c + sc * s * DECK_HALF);
-                let n = sa * s;
-                // a deep plate girder along each side, rust-orange like the railings
-                let lo = up * (top - girder);
-                mb.quad([ea + up * (top + 0.25), ec + up * (top + 0.25), ec + lo, ea + lo], [n; 4], STEEL, M_PROP);
-                mb.quad([ea + lo, ec + lo, ec + lo - n * 0.5, ea + lo - n * 0.5], [-up; 4], shade(STEEL, 0.5), M_PROP);
-                mb.quad([ea + up * (top + 0.25), ec + up * (top + 0.25), ec + up * (top + 0.25) - n * 0.3, ea + up * (top + 0.25) - n * 0.3], [up; 4], shade(STEEL, 1.1), M_PROP);
-                // stiffeners on the girder every 2 m
-                mb.add_box(ea + n * 0.06 + up * (top + 0.25 - girder * 0.5 - 0.12), Vec3::new(0.06, girder * 0.5 + 0.12, 0.08), Quat::from_rotation_arc(Vec3::Z, f), shade(STEEL, 0.85), M_PROP);
-                // railing: chunky posts with white caps and a thick top rail
-                let pa = ea - n * 0.15 + up * (top + 0.25);
-                let pc = ec - sc * s * 0.15 + up * (top + 0.25);
-                mb.add_box(pa + up * 0.5, Vec3::new(0.09, 0.5, 0.09), Quat::from_rotation_arc(Vec3::Z, f), STEEL, M_PROP);
-                mb.add_box(pa + up * 1.04, Vec3::new(0.11, 0.05, 0.11), Quat::from_rotation_arc(Vec3::Z, f), MARK_WHITE, M_PROP);
-                mb.beam(pa + up * 0.9, pc + up * 0.9, 0.07, STEEL, M_PROP);
-                mb.beam(pa + up * 0.45, pc + up * 0.45, 0.045, shade(STEEL, 0.9), M_PROP);
-                if i + 2 == d.len() {
-                    mb.add_box(pc + up * 0.5, Vec3::new(0.09, 0.5, 0.09), Quat::from_rotation_arc(Vec3::Z, f), STEEL, M_PROP);
-                    mb.add_box(pc + up * 1.04, Vec3::new(0.11, 0.05, 0.11), Quat::from_rotation_arc(Vec3::Z, f), MARK_WHITE, M_PROP);
-                }
-            }
-            // stone piers every 10 m from the river bed, tapering, with a cap under the girders
-            if i % 5 == 2 && i + 3 < d.len() {
-                let bed = w.height(a.x, a.z);
-                let foot = a - up * (a.y - bed + 1.5);
-                let head = a + up * (top - girder - 0.35);
-                if head.y - bed > 1.0 {
-                    tapered(&mut mb, foot, head, Vec2::new(DECK_HALF - 0.4, 1.3), Vec2::new(DECK_HALF - 1.0, 0.75), sa, STONE);
-                    tapered(&mut mb, head, head + up * 0.35, Vec2::new(DECK_HALF + 0.2, 0.95), Vec2::new(DECK_HALF + 0.2, 0.95), sa, CONCRETE);
-                }
-            }
-        }
-        // abutments: stone blocks under each end, and a red and white marker board at the start
-        for (k, dir) in [(0usize, 1.0f32), (d.len() - 1, -1.0)] {
-            let a = d[k];
-            let s = side(k);
-            let g = w.height(a.x, a.z).min(a.y - 1.2);
-            tapered(&mut mb, Vec3::new(a.x, g - 1.0, a.z), a + up * (top - girder - 0.05), Vec2::new(DECK_HALF + 0.6, 1.6), Vec2::new(DECK_HALF + 0.3, 1.1), s, STONE);
-            let f = (d[(k as i32 + dir as i32) as usize] - a).normalize_or_zero() * dir;
-            for sg in [-1.0f32, 1.0] {
-                let q = a + s * sg * (DECK_HALF + 0.9) - f * 1.2;
-                let base = Vec3::new(q.x, w.height(q.x, q.z), q.z);
-                for j in 0..4 {
-                    let c = if j % 2 == 0 { MARK_RED } else { MARK_WHITE };
-                    mb.add_box(base + up * (0.3 + j as f32 * 0.3), Vec3::new(0.14, 0.15, 0.14), Quat::from_rotation_arc(Vec3::Z, f), c, M_PROP);
-                }
-            }
-        }
+        super::bridges::build_bridge(&mut mb, w, b);
+    }
+    for g in &w.guardrails {
+        super::bridges::build_guardrail(&mut mb, w, g);
     }
     for t in &w.tunnels {
         build_tunnel(&mut mb, t, w.snow);
