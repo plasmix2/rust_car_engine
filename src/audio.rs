@@ -325,6 +325,12 @@ impl Mixer {
     }
 
     /// Recorded sound effects to use in place of the synthesised ones they cover.
+    /// A different car: its engine, built off the audio thread (see [`CarSound`]).
+    fn swap_car(&mut self, c: CarSound) {
+        self.eng = c.eng;
+        self.g.exhaust = c.exhaust;
+        self.g.intake = c.intake;
+    }
     pub fn set_recordings(&mut self, b: samples::Bank) {
         self.rec = samples::Player::new(b, self.sr);
     }
@@ -570,7 +576,24 @@ impl Mixer {
 // Lock-free mailbox between the threads
 // ---------------------------------------------------------------------------------------------
 const RING: usize = 128;
+/// The parts of the sound that belong to one car. Built on a worker thread and handed to the
+/// running stream, so changing cars never stops the audio device (on Windows, tearing the stream
+/// down and opening a new one blocked the game for a long moment).
+struct CarSound {
+    eng: engine::Engine,
+    exhaust: f32,
+    intake: f32,
+}
+impl CarSound {
+    fn new(car: &CarDef, sr: f32) -> Self {
+        let eg = sane(car.audio.engine_gain, 1.0).clamp(0.0, 4.0);
+        CarSound { eng: engine::Engine::new(engine::Tuning::from_car(car), sr), exhaust: db(MIX.exhaust) * eg, intake: db(MIX.intake) * eg }
+    }
+}
+
 struct Shared {
+    /// a new car's sound, waiting for the audio thread to pick it up
+    swap: std::sync::Mutex<Option<CarSound>>,
     params: [AtomicU32; Params::N],
     slots: [AtomicU64; RING],
     head: AtomicUsize,  // written by the game thread
@@ -580,6 +603,7 @@ struct Shared {
 impl Shared {
     fn new() -> Self {
         Shared {
+            swap: std::sync::Mutex::new(None),
             params: [const { AtomicU32::new(0) }; Params::N],
             slots: [const { AtomicU64::new(0) }; RING],
             head: AtomicUsize::new(0),
@@ -634,6 +658,7 @@ pub struct AudioEngine {
     horn: bool,
     master: f32,
     paused: bool,
+    sr: f32,
     _stream: cpal::Stream,
 }
 
@@ -646,6 +671,10 @@ where
     device.build_output_stream(
         cfg,
         move |data: &mut [T], _: &cpal::OutputCallbackInfo| {
+            // never wait on the game thread here: if it holds the lock, pick the car up next time
+            if let Some(c) = shared.swap.try_lock().ok().and_then(|mut s| s.take()) {
+                mixer.swap_car(c);
+            }
             for chunk in data.chunks_mut(256 * ch) {
                 mixer.set_params(&shared.load());
                 while let Some(e) = shared.pop() {
@@ -714,7 +743,21 @@ impl AudioEngine {
         if let Err(e) = stream.play() {
             return fail(format!("failed to start stream: {e}"));
         }
-        Some(AudioEngine { shared, director: Director::new(car), last: None, params, horn: false, master: 1.0, paused: false, _stream: stream })
+        Some(AudioEngine { shared, director: Director::new(car), last: None, params, horn: false, master: 1.0, paused: false, sr, _stream: stream })
+    }
+
+    /// Switch to another car's sound without touching the audio device: its engine is built on a
+    /// worker thread and the stream swaps it in between two buffers.
+    pub fn set_car(&mut self, car: &CarDef) {
+        self.director = Director::new(car);
+        self.params.rpm = car.engine.idle_rpm;
+        let (car, sr, shared) = (car.clone(), self.sr, self.shared.clone());
+        let _ = std::thread::Builder::new().name("car sound".into()).spawn(move || {
+            let c = CarSound::new(&car, sr);
+            if let Ok(mut s) = shared.swap.lock() {
+                *s = Some(c);
+            }
+        });
     }
 
     /// Once per frame.

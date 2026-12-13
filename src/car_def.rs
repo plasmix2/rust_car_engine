@@ -111,6 +111,9 @@ pub struct Suspension {
     pub travel: f32,               // m total travel
     pub anti_roll_front: f32,      // N*m/rad
     pub anti_roll_rear: f32,
+    /// m the body sits above its usual height on the wheels (the garage's ride height setting)
+    #[serde(default)]
+    pub ride_height: f32,
 }
 
 #[derive(Deserialize, Clone, Debug)]

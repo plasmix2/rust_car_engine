@@ -13,7 +13,7 @@ use crate::common::VehicleState;
 
 #[path = "hud/menus.rs"]
 mod menus;
-pub use menus::{CarCard, Hit, MusicHud, Paint, StageCard};
+pub use menus::{CarCard, DecalHud, Hit, MusicHud, Paint, StageCard};
 #[path = "hud/map.rs"]
 mod mapui;
 pub use mapui::MapFrame;
@@ -484,7 +484,7 @@ pub enum Front {
     Home { tiles: Vec<Tile>, sel: usize, sub: String },
     Stages { cards: Vec<StageCard>, sel: usize, current: usize, detail: Option<usize> },
     /// `row`: 0 car list, 1 paint, 2 the tune button; `tune` while the setup screen is open
-    Garage { cars: Vec<CarCard>, money: u32, sel: usize, paints: Vec<Paint>, paint: usize, row: u8, tune: Option<TuneHud> },
+    Garage { cars: Vec<CarCard>, money: u32, sel: usize, paints: Vec<Paint>, paint: usize, row: u8, tune: Option<TuneHud>, decals: menus::DecalHud },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -1167,9 +1167,9 @@ impl Hud {
                 Some(Front::Online(o)) => menus::online::draw(&mut ui, o),
                 Some(Front::Home { tiles, sel, sub }) => menus::home(&mut ui, tiles, *sel, sub),
                 Some(Front::Stages { cards, sel, current, detail }) => menus::stages(&mut ui, cards, *sel, *current, *detail),
-                Some(Front::Garage { cars, money, sel, paints, paint, row, tune }) => match tune {
+                Some(Front::Garage { cars, money, sel, paints, paint, row, tune, decals }) => match tune {
                     Some(tn) => menus::tuning(&mut ui, tn),
-                    None => menus::garage(&mut ui, cars, *money, *sel, paints, *paint, *row),
+                    None => menus::garage(&mut ui, cars, *money, *sel, paints, *paint, *row, decals),
                 },
                 None => {}
             }
