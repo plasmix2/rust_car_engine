@@ -580,6 +580,12 @@ impl Vehicle {
         self.write_state();
     }
 
+    /// Throw the car: it keeps where it is and how it is turned, and moves off at `vel`.
+    pub fn launch(&mut self, vel: Vec3) {
+        self.vel = vel;
+        self.write_state();
+    }
+
     pub fn reset(&mut self, pos: Vec3) {
         self.pos = pos;
         self.quat = Quat::IDENTITY;

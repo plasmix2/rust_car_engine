@@ -17,6 +17,7 @@ fn vs_sky(@builtin(vertex_index) i: u32) -> SkyOut {
 @fragment
 fn fs_sky(in: SkyOut) -> @location(0) vec4<f32> {
     let d = normalize((g.inv_view_proj * vec4<f32>(in.ndc, 1.0, 0.0)).xyz);
+    if (g.sea.y < -1.5) { return vec4<f32>(finish(space_sky(d), in.pos.xy), 1.0); }
     return vec4<f32>(finish(sky_full(d), in.pos.xy), 1.0);
 }
 

@@ -144,7 +144,46 @@ fn garage_env(r: vec3<f32>) -> vec3<f32> {
     return c;
 }
 
+/// Deep space round the void's road: black, thick with stars, clouds of violet and teal gas, and
+/// a bright band of galaxy across it all.
+fn space_sky(d: vec3<f32>) -> vec3<f32> {
+    // the galaxy's band runs round a tilted great circle
+    let band_n = normalize(vec3<f32>(0.35, 0.55, 0.76));
+    let b = dot(d, band_n);
+    let band = exp(-b * b * 14.0);
+    // gas: big soft shapes on a few octaves, coloured by where they are
+    let q = vec2<f32>(atan2(d.z, d.x) * 1.6, asin(clamp(d.y, -1.0, 1.0)) * 3.2);
+    let n1 = fbm(q * 1.3 + vec2<f32>(3.0, 7.0));
+    let n2 = fbm(q * 2.7 + vec2<f32>(11.0, 2.0));
+    let gas = smoothstep(0.45, 0.85, n1) * (0.4 + 0.6 * band);
+    var c = vec3<f32>(0.004, 0.004, 0.012);
+    c += mix(vec3<f32>(0.30, 0.07, 0.55), vec3<f32>(0.05, 0.40, 0.55), smoothstep(0.35, 0.7, n2)) * gas * 0.55;
+    c += vec3<f32>(0.55, 0.45, 0.65) * band * (0.10 + 0.25 * smoothstep(0.4, 0.8, n2));
+    // dark lanes of dust through the band
+    c *= 1.0 - 0.7 * band * smoothstep(0.55, 0.75, fbm(q * 4.0 + 20.0));
+    // stars: three layers, a cube map of hashed cells so they do not stretch anywhere
+    let a = abs(d);
+    var uv: vec2<f32>;
+    var face: f32;
+    if (a.x > a.y && a.x > a.z) { uv = d.yz / a.x; face = sign(d.x); } else if (a.y > a.z) { uv = d.xz / a.y; face = 2.0 + sign(d.y); } else { uv = d.xy / a.z; face = 4.0 + sign(d.z); }
+    for (var k = 0; k < 3; k++) {
+        let sc = 90.0 * (1.0 + f32(k) * 1.9);
+        let cell = floor(uv * sc);
+        let h = hash21(cell + vec2<f32>(face * 131.0 + f32(k) * 17.0, f32(k) * 59.0));
+        let r = length(fract(uv * sc) - 0.5 - (vec2<f32>(fract(h * 37.0), fract(h * 91.0)) - 0.5) * 0.6);
+        let thresh = 0.965 - 0.02 * band - 0.01 * f32(k);
+        let lit = step(thresh, h) * smoothstep(0.30, 0.0, r) * (0.5 + 3.5 * pow(fract(h * 711.0), 3.0)) / (1.0 + f32(k));
+        let tint = mix(vec3<f32>(0.75, 0.85, 1.0), vec3<f32>(1.0, 0.85, 0.65), fract(h * 313.0));
+        c += tint * lit;
+    }
+    // the star we are lit by
+    let sd = dot(d, g.sun_dir.xyz);
+    c += vec3<f32>(1.0, 0.97, 0.92) * (20.0 * smoothstep(0.9997, 0.9999, sd) + 0.6 * pow(max(sd, 0.0), 200.0));
+    return c;
+}
+
 fn env(r: vec3<f32>) -> vec3<f32> {
+    if (g.sea.y < -1.5) { return min(space_sky(r) * 0.8, vec3<f32>(1.2)); }
     if (g.sea.y < -0.5) { return garage_env(r); }
     let gcol = g.amb_down.rgb * 1.2;
     // soft treeline in reflections

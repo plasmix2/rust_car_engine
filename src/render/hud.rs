@@ -654,6 +654,8 @@ pub struct Hud {
     pub mode: HudMode,
     /// no timer, pace notes or ghost
     pub free_roam: bool,
+    /// out in the void: metres left to the core (no minimap, timer or pace notes)
+    pub void: Option<f32>,
     /// road centreline (x, z) for the minimap
     pub track: Vec<[f32; 2]>,
     /// the painted stage map, which the minimap shows the land from
@@ -711,6 +713,7 @@ impl Hud {
         let c = |a: &str, b: &str| (a.to_string(), b.to_string());
         Hud {
             mode: HudMode::Minimal,
+            void: None,
             free_roam: false,
             track: Vec::new(),
             mini: None,
@@ -839,7 +842,8 @@ impl Hud {
         let u = (h / 1080.0).max(0.5);
         let m = 30.0 * u;
         let (disp_rpm, gear_flash, time, steer, throttle, brake, g_head, g_trail, g_s, debug, controls_visible) = (self.disp_rpm, self.gear_flash, self.time, self.steer, self.throttle, self.brake, self.g_head, self.g_trail, self.g_s, self.debug, self.controls_visible);
-        let Hud { b, car, scratch, controls, stage, mode, free_roam, track, car_xz, fwd, quality, hits, hover, wheel, music, anim, clocks, tab_slide, tags, map, route, waypoint, mini, cine, .. } = &mut *self;
+        let Hud { b, car, scratch, controls, stage, mode, free_roam, track, car_xz, fwd, quality, hits, hover, wheel, music, anim, clocks, tab_slide, tags, map, route, waypoint, mini, cine, void, .. } = &mut *self;
+        let void = *void;
         b.clear();
         hits.clear();
 
@@ -902,7 +906,7 @@ impl Hud {
             }
 
             // =============== Minimap (bottom left) ===============
-            {
+            if void.is_none() {
                 let r = 124.0 * u;
                 let (mx, my) = (m + r + 6.0 * u, h - m - r - 6.0 * u);
                 b.disc_g(mx, my, r, [0.04, 0.05, 0.07, 0.75], [0.02, 0.03, 0.04, 0.75]);
@@ -1035,7 +1039,15 @@ impl Hud {
             {
                 let x = m;
                 let mut y = m + 6.0 * u;
-                if free {
+                if let Some(left) = void {
+                    let cyan = [0.45, 0.85, 1.0, 1.0];
+                    para(b, x, y - 12.0 * u, 6.0 * u, 100.0 * u, 0.0, cyan, cyan);
+                    st(b, x + 22.0 * u, y, 20.0 * u, "DRIVE INTO THE CORE", cyan, Align::Left, false, 0.08, u);
+                    scratch.clear();
+                    let _ = write!(scratch, "{:.0} M", left.max(0.0));
+                    it(b, x + 22.0 * u, y + 40.0 * u, 62.0 * u, scratch, white, Align::Left, true, u);
+                    st(b, x + 24.0 * u, y + 82.0 * u, 20.0 * u, "DON'T FALL OFF", DIM, Align::Left, true, 0.05, u);
+                } else if free {
                     para(b, x, y - 12.0 * u, 6.0 * u, 74.0 * u, 0.0, ACC, ACC);
                     it(b, x + 22.0 * u, y + 6.0 * u, 50.0 * u, "FREE ROAM", white, Align::Left, false, u);
                     st(b, x + 24.0 * u, y + 46.0 * u, 20.0 * u, &car.name, DIM, Align::Left, false, 0.05, u);
@@ -1062,7 +1074,7 @@ impl Hud {
             }
 
             // =============== Pace note (top centre) ===============
-            if !free {
+            if !free && void.is_none() {
                 if let Some((side, sev, words, dist)) = &stage.note {
                     let cxs = w * 0.5;
                     let y = m + 36.0 * u;
