@@ -368,8 +368,9 @@ struct VoidRun {
     pt: f32,
     /// the furthest point of the road we have reached (we are put back there after a fall)
     best: usize,
-    /// where on the map we land when we come back
+    /// where on the map we land when we come back, and where the core caught us
     home: (Vec3, Quat),
+    from: (Vec3, Quat),
     /// sound cues played this phase, and distance banners shown
     cues: u32,
     milestone: u32,
@@ -389,6 +390,8 @@ struct VoidView {
     /// the car drawn here instead of where the physics has it, or not at all
     pose: Option<(Vec3, Quat)>,
     hide: bool,
+    /// the warp, fades and shake while we leave
+    fx: Option<void::LeaveFx>,
 }
 
 /// The Doomsday's strike, ours or another player's: the cutscene's clock and where it happens.
@@ -2476,7 +2479,7 @@ impl Game {
             r.set_void(Some((&course.pts, &course.dirs, void::HALF_W)));
         }
         self.place(m, Quat::from_rotation_arc(Vec3::NEG_Z, dir));
-        self.void = Some(VoidRun { course, phase: VoidPhase::Arrive, t: 0.0, pt: 0.0, best: 0, home, cues: 0, milestone: 0 });
+        self.void = Some(VoidRun { course, phase: VoidPhase::Arrive, t: 0.0, pt: 0.0, best: 0, home, from: home, cues: 0, milestone: 0 });
         self.cutscene_starts();
     }
 
@@ -2519,7 +2522,7 @@ impl Game {
         v.t += dt;
         v.pt += dt;
         v.course.debris_at(v.t, &mut self.void_debris);
-        let mut view = VoidView { cam: None, scale: 1.0, lock: false, fade: 0.0, whiteout: 0.0, bars: 0.0, caption: String::new(), pose: None, hide: false };
+        let mut view = VoidView { cam: None, scale: 1.0, lock: false, fade: 0.0, whiteout: 0.0, bars: 0.0, caption: String::new(), pose: None, hide: false, fx: None };
         let mut cue = |v: &mut VoidRun, at: f32, bit: u32| {
             let due = v.pt >= at && v.cues & (1 << bit) == 0;
             if due {
@@ -2596,32 +2599,62 @@ impl Game {
                     }
                     v.milestone = mark.max(1);
                 }
+                // the core pulls at the picture as you close on it
+                let close = smoothstep(320.0, 20.0, left);
+                if close > 0.0 {
+                    view.fx = Some(void::LeaveFx { at: v.course.core(), swirl: 0.7 * close, pull_blur: 0.2 * close, fringe: 0.6 * close, ..Default::default() });
+                }
                 if left < void::CORE_REACH {
                     v.phase = VoidPhase::Leave;
                     v.pt = 0.0;
                     v.cues = 0;
+                    v.from = (st.pos, st.rot);
                     stop = Some(0.4);
                     duck = Some(0.9);
                 }
             }
             VoidPhase::Leave => {
+                use void::{DROP, LAND, SUCK, TEAR};
                 let t = v.pt;
                 view.lock = true;
                 view.scale = 0.0;
                 view.bars = smoothstep(0.0, 0.4, t) * (1.0 - smoothstep(LEAVE - 0.5, LEAVE, t));
-                view.whiteout = if t < 0.6 { smoothstep(0.0, 0.25, t) * 0.8 } else { 0.8 * (1.0 - smoothstep(0.6, 1.4, t)) };
-                let pose = void::descent_pose(v.home, t);
+                let core = v.course.core();
+                let pose = void::leave_pose(v.home, v.from, core, t);
+                let fx = void::leave_fx(v.home, core, t);
                 view.pose = Some(pose);
-                view.cam = Some(void::descent_camera(v.home, t, pose.0));
-                view.caption = "RETURNING TO THE MAP".into();
+                view.hide = (SUCK..DROP).contains(&t);
+                view.fade = fx.fade;
+                view.whiteout = fx.whiteout;
+                let (eye, target, fov) = void::leave_camera(v.home, v.from, core, t, pose.0);
+                let w = v.t * 31.0;
+                let j = Vec3::new(w.sin() + 0.5 * (w * 1.7).sin(), (w * 1.3).cos() + 0.5 * (w * 2.3).sin(), (w * 0.9).sin()) * fx.shake;
+                view.cam = Some((eye + j * 0.3, target + j * eye.distance(target) * 0.01, fov));
+                view.fx = Some(fx);
+                view.caption = if t < SUCK { "CAUGHT BY THE CORE".into() } else { "RETURNING TO THE MAP".into() };
                 if cue(v, 0.45, 0) {
+                    sounds.push((Clip::Implode, 1.0));
                     sounds.push((Clip::Warp, 1.2));
-                    sounds.push((Clip::Flash, 0.8));
                 }
-                if cue(v, 0.7, 1) {
-                    sounds.push((Clip::Whoosh, 0.7));
+                if cue(v, SUCK, 1) {
+                    sounds.push((Clip::Flash, 0.9));
                 }
-                if cue(v, LEAVE - 0.6, 2) {
+                if cue(v, TEAR, 3) {
+                    sounds.push((Clip::Portal, 1.1));
+                    sounds.push((Clip::Crackle, 0.8));
+                }
+                if cue(v, TEAR + 1.2, 4) {
+                    sounds.push((Clip::Zap, 0.6));
+                }
+                if cue(v, DROP - 0.1, 5) {
+                    sounds.push((Clip::Whoosh, 1.0));
+                    sounds.push((Clip::Rocket, 0.6));
+                }
+                if cue(v, LAND, 6) {
+                    sounds.push((Clip::Boom, 0.7));
+                    sounds.push((Clip::Debris, 0.5));
+                }
+                if cue(v, LAND + 0.2, 2) {
                     sounds.push((Clip::Outro, 1.0));
                 }
                 if t >= LEAVE {
@@ -2632,7 +2665,7 @@ impl Game {
         let phase = v.phase;
         let (leave_t, home) = (v.pt, v.home);
         // the world comes back as we fall through
-        if phase == VoidPhase::Leave && leave_t >= 0.6 {
+        if phase == VoidPhase::Leave && leave_t >= void::SUCK {
             if let Some(r) = self.renderer.as_mut().filter(|r| r.in_void()) {
                 r.set_void(None);
             }
@@ -3755,13 +3788,24 @@ impl Game {
             v.course.puffs(v.t, &self.void_debris, cam.eye, &mut self.nuke_puffs);
             match v.phase {
                 VoidPhase::Arrive => v.course.arrive_puffs(v.pt, &mut self.nuke_puffs),
-                VoidPhase::Leave => void::descent_puffs(v.home.0, v.pt, &mut self.nuke_puffs),
+                VoidPhase::Leave if v.pt < void::SUCK => void::suck_puffs(v.course.core(), cam.eye, v.pt, &mut self.nuke_puffs),
+                VoidPhase::Leave => void::descent_puffs(v.home, v.pt, &mut self.nuke_puffs),
                 VoidPhase::Drive => {}
             }
             nuke_fx.fade = vv.fade;
             nuke_fx.whiteout = vv.whiteout;
             nuke_fx.grain = 0.035;
             nuke_fx.hide_car = vv.hide;
+            if let Some(f) = vv.fx {
+                nuke_fx.fire = f.at;
+                nuke_fx.swirl = f.swirl;
+                nuke_fx.pull_blur = f.pull_blur;
+                nuke_fx.consume = f.consume;
+                nuke_fx.bubble_r = f.bubble_r;
+                nuke_fx.ripple = f.ripple;
+                nuke_fx.fringe = f.fringe;
+                nuke_fx.grain = 0.04;
+            }
             if let Some(p) = vv.pose {
                 pulled = Some(p);
             }
@@ -3791,7 +3835,7 @@ impl Game {
             _ => 1.0,
         };
         if let Some(r) = self.renderer.as_mut() {
-            r.fx = render::SceneFx { rain: if self.void.is_some() { 0.0 } else { self.rain }, wet: self.wet, flash: self.flash, lights, inside: inside && cine.is_none(), cam_vel: if self.paused || self.screen != Screen::Playing || cine.is_some() { Vec3::ZERO } else { state.vel }, nuke: nuke_fx };
+            r.fx = render::SceneFx { rain: if self.void.is_some() { 0.0 } else { self.rain }, wet: self.wet, flash: self.flash, lights, inside: inside && cine.is_none(), cam_vel: if self.paused || self.screen != Screen::Playing || cine.is_some() || vv.as_ref().is_some_and(|v| v.lock) { Vec3::ZERO } else { state.vel }, nuke: nuke_fx };
             std::mem::swap(&mut r.blast, &mut self.nuke_puffs);
             r.hud_mut().cine = cine_hud.clone();
             // the ghost and other players go down the same path
@@ -4025,7 +4069,9 @@ impl Game {
                 self.vehicle.launch(r * Vec3::NEG_Z * 22.0);
             }
             if d.void_leave {
+                let st = self.vehicle.state();
                 if let Some(v) = self.void.as_mut() {
+                    v.from = (st.pos, st.rot);
                     v.phase = VoidPhase::Leave;
                     v.pt = 0.0;
                     v.cues = 0;

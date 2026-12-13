@@ -289,10 +289,13 @@ use crate::render::blast::Puff;
 pub const ARRIVE: f32 = 6.5;
 /// When our car is thrown out of the white hole.
 pub const SPAT: f32 = 3.4;
-/// Falling back out of the sky onto the map, start to finish.
-pub const LEAVE: f32 = 8.0;
-/// Seconds into the fall that the world comes back (the first part is the flash of going through).
-const LEAVE_FLASH: f32 = 0.6;
+/// Leaving, seconds since we reached the core: sucked in until SUCK (then the world comes back),
+/// the sky tears open at TEAR, we drop out of it at DROP, land at LAND, and it is over at LEAVE.
+pub const SUCK: f32 = 1.9;
+pub const TEAR: f32 = SUCK + 0.7;
+pub const DROP: f32 = SUCK + 3.0;
+pub const LAND: f32 = DROP + 3.4;
+pub const LEAVE: f32 = LAND + 1.8;
 
 const CYAN: Vec3 = vec3(0.30, 0.85, 1.0);
 const VIOLET: Vec3 = vec3(0.55, 0.25, 1.0);
@@ -381,6 +384,18 @@ impl Course {
         }
         self.islands(t, out);
         self.core_puffs(t, out);
+        // close to the core, light pours into it from all round
+        let near = smooth(700.0, 150.0, eye.distance(self.core()));
+        if near > 0.0 {
+            let c = self.core();
+            for i in 0..160u32 {
+                let d = vec3(hash(i, 1) - 0.5, hash(i, 2) - 0.5, hash(i, 3) - 0.5).normalize_or_zero();
+                let ph = (hash(i, 5) + t * (0.3 + 0.4 * hash(i, 4))).fract();
+                let r = 260.0 * (1.0 - ph) + CORE_R;
+                let col = CYAN.lerp(VIOLET, hash(i, 6)) * (2.0 + 8.0 * ph) * near;
+                out.push(Puff::streak(c + d * r, c + d * (r * 0.7).max(CORE_R), 0.3 + 0.4 * hash(i, 7), col, hash(i, 8)));
+            }
+        }
         // dust: a box of specks round the camera, each wrapping round as we pass it
         let cell = 90.0;
         for i in 0..260u32 {
@@ -443,50 +458,299 @@ impl Course {
     }
 }
 
-/// Falling back onto the map at `home` (a pose on the road), `t` seconds into the fall: where the
-/// car is and how it is turned.
-pub fn descent_pose(home: (Vec3, Quat), t: f32) -> (Vec3, Quat) {
-    let u = ((t - LEAVE_FLASH) / (LEAVE - LEAVE_FLASH)).clamp(0.0, 1.0);
-    let (p, r) = home;
-    let fwd = r * Vec3::NEG_Z;
-    let side = fwd.cross(Vec3::Y);
-    let left = (1.0 - u).powf(1.7);
-    let a = u * 7.0;
-    let pos = p + Vec3::Y * 650.0 * left + (side * a.cos() + fwd * a.sin()) * 35.0 * left * left - fwd * 60.0 * left;
-    let tumble = Quat::from_euler(glam::EulerRot::XYZ, 5.0 * left, 2.0 * left, 3.0 * left);
-    (pos, (r * tumble).slerp(r, smooth(0.35, 0.85, u)))
+/// The post effects while we leave: the warp's centre and how hard it bends, the fades, the shake.
+#[derive(Default, Clone, Copy)]
+pub struct LeaveFx {
+    pub at: Vec3,
+    pub swirl: f32,
+    pub pull_blur: f32,
+    pub consume: f32,
+    pub bubble_r: f32,
+    pub ripple: f32,
+    pub whiteout: f32,
+    pub fade: f32,
+    pub fringe: f32,
+    pub shake: f32,
 }
 
-/// The light that guides us down: a pillar over `home` and rings to fall through.
-pub fn descent_puffs(home: Vec3, t: f32, out: &mut Vec<Puff>) {
+/// Where the sky tears open, over `home` and out ahead of it.
+pub fn tear_at(home: (Vec3, Quat)) -> Vec3 {
+    home.0 + Vec3::Y * 330.0 + home.1 * Vec3::NEG_Z * 170.0
+}
+
+/// Where the car is while we leave: dragged into the core and spun (`from` is where we were when
+/// it caught us), then thrown out of the tear and guided down onto `home`.
+pub fn leave_pose(home: (Vec3, Quat), from: (Vec3, Quat), core: Vec3, t: f32) -> (Vec3, Quat) {
+    if t < SUCK {
+        let u = (t / SUCK).clamp(0.0, 1.0);
+        let p = from.0.lerp(core, u * u * 0.9);
+        return (p, from.1 * Quat::from_rotation_z(u * u * 5.0) * Quat::from_rotation_x(u * u * u * 1.5));
+    }
+    let (h, r) = home;
+    let fwd = r * Vec3::NEG_Z;
+    let u = ((t - DROP) / (LAND - DROP)).clamp(0.0, 1.0);
+    // fast out of the tear, eased down by the rings, a soft touch at the end
+    let s = 1.0 - (1.0 - u).powi(2);
+    let top = tear_at(home);
+    let arc = fwd.cross(Vec3::Y) * (u * 9.0).sin() * 18.0 * (1.0 - u);
+    let pos = top.lerp(h + Vec3::Y * 0.4, s) + arc;
+    let left = 1.0 - smooth(0.0, 0.8, u);
+    let tumble = Quat::from_euler(glam::EulerRot::XYZ, 7.0 * left, 3.0 * left, 4.0 * left);
+    (pos, (r * tumble).slerp(r, smooth(0.45, 0.9, u)))
+}
+
+/// The camera while we leave: riding behind the car into the core, then down on the road looking
+/// up as the sky tears, following us down, and settling in behind the car.
+pub fn leave_camera(home: (Vec3, Quat), from: (Vec3, Quat), core: Vec3, t: f32, car: Vec3) -> (Vec3, Vec3, f32) {
+    if t < SUCK {
+        let to = (core - from.0).normalize_or_zero();
+        let u = t / SUCK;
+        let eye = from.0.lerp(core, u * u * 0.8) - to * (9.0 - 5.0 * u) + Vec3::Y * 3.0;
+        return (eye, core, 62.0 + 30.0 * u * u);
+    }
+    let (h, r) = home;
+    let fwd = r * Vec3::NEG_Z;
+    let side = fwd.cross(Vec3::Y);
+    let tear = tear_at(home);
+    let ground = h - fwd * 34.0 + side * 3.0 + Vec3::Y * 2.0;
+    let chase = h - fwd * 8.0 + Vec3::Y * 2.8;
+    let k = smooth(LAND + 0.2, LEAVE - 0.1, t);
+    let eye = ground.lerp(chase, k);
+    let look = if t < DROP { tear } else { tear.lerp(car, smooth(DROP, DROP + 0.5, t)) };
+    let target = look.lerp(h + fwd * 6.0, k);
+    // wide on the sky, closing in on the car as it falls
+    let fov = 74.0 - 44.0 * smooth(DROP + 0.3, DROP + 1.5, t) + 34.0 * k;
+    (eye, target, fov)
+}
+
+pub fn leave_fx(home: (Vec3, Quat), core: Vec3, t: f32) -> LeaveFx {
+    let mut f = LeaveFx::default();
+    if t < SUCK {
+        f.at = core;
+        f.swirl = 2.2 * smooth(0.0, SUCK, t);
+        f.pull_blur = smooth(0.2, SUCK, t);
+        f.consume = smooth(0.5, SUCK - 0.05, t).powf(1.3);
+        f.fringe = 1.4 * smooth(0.0, SUCK, t);
+        f.shake = 0.4 + 0.8 * smooth(0.0, SUCK, t);
+        return f;
+    }
+    let tear = tear_at(home);
+    f.at = tear;
+    // light comes back in a flash
+    f.fade = 1.0 - smooth(SUCK, SUCK + 0.35, t);
+    f.whiteout = 0.5 * smooth(SUCK, SUCK + 0.1, t) * (1.0 - smooth(SUCK + 0.1, SUCK + 0.9, t));
+    // the sky tearing: a bubble rolls out of it and the sky twists round it
+    let ti = t - TEAR;
+    if ti > 0.0 {
+        f.bubble_r = 60.0 + 900.0 * smooth(0.0, 2.2, ti);
+        f.ripple = 1.6 * (-ti * 1.1).exp();
+        f.swirl = 0.5 * smooth(0.0, 1.0, ti) * (1.0 - smooth(LAND - 0.5, LAND + 0.5, t));
+        f.shake = 0.5 * (-ti * 1.5).exp();
+        f.fringe = 0.9 * (-ti * 1.2).exp();
+    }
+    // out we come: a flash at the tear
+    let td = t - DROP;
+    if td > -0.1 {
+        f.whiteout = f.whiteout.max(0.2 * (-(td.max(0.0)) * 4.0).exp() * smooth(-0.1, 0.0, td));
+        f.fringe = f.fringe.max(0.7 * (-(td.max(0.0)) * 2.0).exp());
+        f.shake = f.shake.max(0.25 * smooth(DROP, LAND, t));
+    }
+    // and down: the ground shakes and the light rings out from where we land
+    let tl = t - LAND;
+    if tl > 0.0 {
+        f.at = home.0;
+        f.bubble_r = 8.0 + 140.0 * smooth(0.0, 1.2, tl);
+        f.ripple = 1.4 * (-tl * 2.0).exp();
+        f.swirl = 0.0;
+        f.whiteout = 0.15 * (-tl * 5.0).exp();
+        f.shake = 1.4 * (-tl * 3.0).exp();
+        f.fringe = 0.3 * (-tl * 2.0).exp();
+    }
+    f
+}
+
+/// Light lines raking in towards the core as it pulls us in, and its glow swelling to fill the view.
+pub fn suck_puffs(core: Vec3, eye: Vec3, t: f32, out: &mut Vec<Puff>) {
+    let u = smooth(0.0, SUCK, t);
+    out.push(Puff::glow(core, CORE_R * (1.5 + 2.0 * u), vec3(0.8, 0.95, 1.0) * (5.0 + 8.0 * u), 0.2));
+    out.push(Puff::glow(core, CORE_R * (8.0 + 10.0 * u), VIOLET * (0.8 + 1.2 * u), 0.4));
+    for i in 0..220u32 {
+        let d = vec3(hash(i, 1) - 0.5, hash(i, 2) - 0.5, hash(i, 3) - 0.5).normalize_or_zero();
+        let speed = 0.6 + 0.8 * hash(i, 4);
+        let ph = (hash(i, 5) + t * speed * (1.0 + 2.0 * u)).fract();
+        let r = 220.0 * (1.0 - ph) + CORE_R;
+        let a = core + d * r;
+        let b = core + d * (r * (0.55 + 0.25 * ph)).max(CORE_R * 0.5);
+        let c = CYAN.lerp(VIOLET, hash(i, 6)).lerp(Vec3::ONE, 0.3) * (3.0 + 10.0 * ph) * (0.3 + u);
+        out.push(Puff::streak(a, b, 0.35 + 0.5 * hash(i, 7), c, hash(i, 8)));
+    }
+    // sparks whipping past the lens
+    for i in 0..60u32 {
+        let d = vec3(hash(i, 11) - 0.5, hash(i, 12) - 0.5, hash(i, 13) - 0.5).normalize_or_zero();
+        let ph = (hash(i, 14) + t * 2.5).fract();
+        let p = eye.lerp(core, ph * 0.5) + d * 12.0 * (1.0 - ph);
+        let to = (core - p).normalize_or_zero();
+        out.push(Puff::streak(p, p + to * (4.0 + 10.0 * u), 0.08, vec3(0.9, 0.95, 1.0) * 14.0 * u, hash(i, 15)));
+    }
+}
+
+/// The tear in the sky, the bolts off it, the car's burning trail and the guide rings, and the
+/// landing's ring of light and dust.
+pub fn descent_puffs(home: (Vec3, Quat), t: f32, out: &mut Vec<Puff>) {
     out.clear();
-    let on = smooth(LEAVE_FLASH, LEAVE_FLASH + 0.8, t) * (1.0 - smooth(LEAVE - 0.6, LEAVE + 0.4, t));
-    if on <= 0.0 {
+    if t < SUCK {
         return;
     }
-    let pulse = 0.85 + 0.15 * (t * 5.0).sin();
-    out.push(Puff::streak(home, home + Vec3::Y * 900.0, 1.6, CYAN * 10.0 * on * pulse, 0.1));
-    out.push(Puff::streak(home, home + Vec3::Y * 900.0, 7.0, CYAN * 0.8 * on, 0.2));
-    out.push(Puff::glow(home + Vec3::Y * 0.5, 9.0, CYAN * 4.0 * on, 0.3));
-    for k in 0..7 {
-        let h = 40.0 + k as f32 * 90.0;
-        let r = 12.0 + k as f32 * 2.0;
-        let segs = 36;
-        for i in 0..segs {
-            let a0 = i as f32 / segs as f32 * std::f32::consts::TAU + t * 0.8 * if k % 2 == 0 { 1.0 } else { -1.0 };
-            let a1 = a0 + std::f32::consts::TAU / segs as f32 * 0.8;
-            let p0 = home + vec3(a0.cos() * r, h, a0.sin() * r);
-            let p1 = home + vec3(a1.cos() * r, h, a1.sin() * r);
-            out.push(Puff::streak(p0, p1, 0.45, CYAN.lerp(VIOLET, k as f32 / 7.0) * 14.0 * on, hash(i as u32, 50 + k)));
+    let (h, r) = home;
+    let fwd = r * Vec3::NEG_Z;
+    let side = fwd.cross(Vec3::Y).normalize();
+    let tear = tear_at(home);
+    let ti = t - TEAR;
+    let open = smooth(0.0, 1.6, ti) * (1.0 - smooth(LAND + 0.4, LEAVE + 0.3, t));
+    let flick = |i: u32, k: u32| hash(i + (t * 14.0) as u32 * 977, k);
+    if open > 0.0 {
+        // a jagged rip across the sky, facing the road below: two ragged lips of white fire, a
+        // glimpse of the void between them, and violet light bleeding out
+        let eye = h - fwd * 34.0 + Vec3::Y * 2.0;
+        let view = (tear - eye).normalize();
+        let across = (side * 0.94 + Vec3::Y * 0.34).normalize();
+        let up = view.cross(across).normalize();
+        let len = 210.0 * open.sqrt();
+        let gap = 46.0 * open;
+        let n = 40u32;
+        let lip = |i: u32, sgn: f32| {
+            let x = i as f32 / n as f32 * 2.0 - 1.0;
+            let wide = (1.0 - x * x).max(0.0).powf(0.7);
+            let j = (hash(i, 60 + (sgn > 0.0) as u32) - 0.5) * 0.5 + 0.12 * (t * 7.0 + i as f32 * 1.7).sin();
+            tear + across * x * len + up * (sgn * wide + j * (0.4 + wide)) * gap
+        };
+        for sgn in [-1.0f32, 1.0] {
+            for i in 0..n {
+                let (a, b) = (lip(i, sgn), lip(i + 1, sgn));
+                out.push(Puff::streak(a, b, 1.2 + 2.0 * open, vec3(0.95, 0.97, 1.0) * 24.0 * open, hash(i, 62)));
+                out.push(Puff::streak(a, b, 7.0 + 12.0 * open, CYAN.lerp(VIOLET, 0.6) * 1.6 * open, hash(i, 63)));
+            }
+        }
+        // inside: the dark of space, with stars
+        for i in 1..n {
+            let (a, b) = (lip(i, -1.0), lip(i, 1.0));
+            let m = (a + b) * 0.5;
+            let hgt = a.distance(b);
+            if hgt > 4.0 {
+                out.push(Puff::smoke(m, hgt * 0.42, vec3(0.03, 0.01, 0.07), 0.95, VIOLET * 0.25, 1.0, hash(i, 64)));
+            }
+            for k in 0..3u32 {
+                let q = a.lerp(b, 0.2 + 0.6 * hash(i * 3 + k, 65)) - view * 2.0;
+                out.push(Puff::glow(q, 0.5 + 0.8 * hash(i * 3 + k, 66), vec3(0.9, 0.9, 1.0) * 20.0 * open * smooth(4.0, 20.0, hgt), hash(i, 67)));
+            }
+        }
+        // the sky round it lit violet, and embers drifting off the lips
+        for i in 0..50u32 {
+            let k = (hash(i, 68) * n as f32) as u32;
+            let base = lip(k, if hash(i, 69) < 0.5 { -1.0 } else { 1.0 });
+            let ph = (hash(i, 76) + t * 0.5).fract();
+            let p = base + (up * (hash(i, 77) - 0.5) + across * (hash(i, 78) - 0.5)) * 50.0 * ph - Vec3::Y * 30.0 * ph;
+            out.push(Puff::glow(p, 0.8 + 1.4 * (1.0 - ph), vec3(1.0, 0.6, 1.0) * 14.0 * (1.0 - ph) * open, hash(i, 79)));
+        }
+        out.push(Puff::glow(tear, len * 0.9, VIOLET * 1.4 * open, 0.1));
+        out.push(Puff::glow(tear, len * 0.35, vec3(0.85, 0.9, 1.0) * 4.0 * open, 0.2));
+        // lightning crawling off it
+        for b in 0..5u32 {
+            if flick(b, 70) > 0.45 {
+                continue;
+            }
+            let mut p = tear + across * (flick(b, 71) - 0.5) * len * 1.6;
+            for k in 0..7u32 {
+                let q = p + (side * (flick(b * 9 + k, 72) - 0.5) * 2.0 + Vec3::Y * (flick(b * 9 + k, 73) - 0.7) + fwd * (flick(b * 9 + k, 74) - 0.5)) * 30.0;
+                out.push(Puff::streak(p, q, 0.6, vec3(0.8, 0.85, 1.0) * 26.0 * open, hash(b, 75 + k)));
+                p = q;
+            }
+        }
+        // bits of the void falling out with us, burning as they come
+        for i in 0..40u32 {
+            let t0 = TEAR + 0.5 + 5.0 * hash(i, 80);
+            let age = t - t0;
+            if !(0.0..3.5).contains(&age) {
+                continue;
+            }
+            let v = (side * (hash(i, 81) - 0.5) * 1.2 + fwd * (hash(i, 82) - 0.5) * 0.8 - Vec3::Y * 0.3) * (30.0 + 40.0 * hash(i, 83));
+            let p = tear + across * (hash(i, 84) - 0.5) * len + v * age - Vec3::Y * 4.9 * age * age;
+            let vel = v - Vec3::Y * 9.8 * age;
+            let s = hash(i, 85);
+            out.push(Puff::rock(p, 0.8 + 1.8 * s, vec3(0.25, 0.22, 0.3), Vec3::ZERO, s));
+            out.push(Puff::streak(p, p - vel * 0.25, 0.9 + s, vec3(1.0, 0.55, 0.9) * 8.0, s));
+        }
+    }
+    // our car's trail of light, from the tear down to us, and a burning glow round it
+    if t > DROP {
+        let (c, _) = leave_pose(home, home, h, t);
+        let hot = 1.0 - smooth(LAND - 1.2, LAND, t);
+        out.push(Puff::glow(c, 4.0, vec3(0.8, 0.95, 1.0) * 10.0 * hot, 0.3));
+        out.push(Puff::glow(c, 12.0, CYAN * 3.0 * hot, 0.32));
+        out.push(Puff::glow(c, 30.0, VIOLET * 1.2 * hot, 0.35));
+        for i in 0..24u32 {
+            let ph = (hash(i, 96) + t * 3.0).fract();
+            let d = vec3(hash(i, 97) - 0.5, hash(i, 98) - 0.5, hash(i, 99) - 0.5).normalize_or_zero();
+            let p = c + d * 2.5 + Vec3::Y * 26.0 * ph;
+            out.push(Puff::streak(p, p + Vec3::Y * 6.0, 0.15, vec3(1.0, 0.8, 1.0) * 16.0 * (1.0 - ph) * hot, hash(i, 100)));
+        }
+        for k in 1..40 {
+            let tk = t - k as f32 * 0.05;
+            if tk < DROP {
+                break;
+            }
+            let (a, _) = leave_pose(home, home, h, tk);
+            let (b, _) = leave_pose(home, home, h, tk + 0.05);
+            let fade = 1.0 - k as f32 / 40.0;
+            let land = 1.0 - smooth(LAND - 0.4, LAND + 0.3, t);
+            out.push(Puff::streak(a, b, 0.5 + 1.8 * fade, CYAN.lerp(VIOLET, 1.0 - fade) * 9.0 * fade * land, k as f32 * 0.1));
+        }
+    }
+    // the guide: a pillar from the road to the tear, and rings to fall through
+    let on = smooth(TEAR + 0.6, DROP, t) * (1.0 - smooth(LAND, LAND + 0.8, t));
+    if on > 0.0 {
+        let pulse = 0.85 + 0.15 * (t * 6.0).sin();
+        out.push(Puff::streak(h, tear, 1.4, CYAN * 8.0 * on * pulse, 0.1));
+        out.push(Puff::streak(h, tear, 6.0, CYAN * 0.8 * on, 0.2));
+        for k in 0..6u32 {
+            let u = (k as f32 + 0.5) / 6.0;
+            let (c, _) = leave_pose(home, home, h, DROP + (LAND - DROP) * (1.0 - (1.0 - u).sqrt()));
+            let rr = 9.0 + 6.0 * (1.0 - u);
+            let spin = t * 0.9 * if k % 2 == 0 { 1.0 } else { -1.0 };
+            let segs = 30;
+            for i in 0..segs {
+                let a0 = i as f32 / segs as f32 * std::f32::consts::TAU + spin;
+                let a1 = a0 + std::f32::consts::TAU / segs as f32 * 0.75;
+                let p0 = c + (side * a0.cos() + fwd * a0.sin()) * rr;
+                let p1 = c + (side * a1.cos() + fwd * a1.sin()) * rr;
+                out.push(Puff::streak(p0, p1, 0.4, CYAN.lerp(VIOLET, u) * 14.0 * on, hash(i as u32, 50 + k)));
+            }
+        }
+    }
+    // the landing: a ring of light racing out over the ground, and a burst of dust
+    let tl = t - LAND;
+    if tl > 0.0 {
+        let k = (-tl * 1.6).exp();
+        // sparks thrown up and out
+        for i in 0..60u32 {
+            let a = hash(i, 101) * std::f32::consts::TAU;
+            let v = vec3(a.cos(), 0.0, a.sin()) * (6.0 + 14.0 * hash(i, 102)) + Vec3::Y * (6.0 + 12.0 * hash(i, 103));
+            let age = tl * (0.7 + 0.6 * hash(i, 104));
+            let p = h + v * age - Vec3::Y * 4.9 * age * age;
+            let vel = v - Vec3::Y * 9.8 * age;
+            if p.y > h.y - 0.5 && age < 2.0 {
+                out.push(Puff::streak(p, p - vel * 0.06, 0.06, vec3(0.8, 0.95, 1.0) * 30.0 * (1.0 - age * 0.5), hash(i, 105)));
+            }
+        }
+        out.push(Puff::glow(h + Vec3::Y, 10.0 * k + 3.0, CYAN * 2.0 * k, 0.5));
+        for i in 0..36u32 {
+            let a = hash(i, 91) * std::f32::consts::TAU;
+            let d = vec3(a.cos(), 0.0, a.sin());
+            let dist = (3.0 + 22.0 * hash(i, 92)) * (1.0 - (-tl * 2.0).exp());
+            let p = h + d * dist + Vec3::Y * (1.0 + 2.5 * hash(i, 93) * tl.min(1.5));
+            let size = 2.5 + 3.5 * hash(i, 94) + tl * 2.0;
+            out.push(Puff::smoke(p, size, vec3(0.55, 0.5, 0.45), 0.3 * k, CYAN * 0.15 * k, 1.0, hash(i, 95)));
         }
     }
 }
 
-/// The camera falling with us: above and behind, looking down past the car at the road.
-pub fn descent_camera(home: (Vec3, Quat), t: f32, car: Vec3) -> (Vec3, Vec3, f32) {
-    let u = ((t - LEAVE_FLASH) / (LEAVE - LEAVE_FLASH)).clamp(0.0, 1.0);
-    let fwd = home.1 * Vec3::NEG_Z;
-    let eye = car + Vec3::Y * (18.0 - 12.0 * u) - fwd * (6.0 + 8.0 * u);
-    let target = car.lerp(home.0, 0.35 * (1.0 - u)) + fwd * 4.0 * u;
-    (eye, target, 62.0 - 6.0 * u)
-}
