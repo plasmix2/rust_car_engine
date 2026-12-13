@@ -252,6 +252,8 @@ fn settings_path() -> Option<PathBuf> {
 struct Demo {
     /// open the tuning screen on this setting
     tune: Option<usize>,
+    /// open the stage details on this stage
+    detail: Option<usize>,
     secs: f32,
     shot: String,
     tod: usize,
@@ -392,6 +394,12 @@ struct Game {
     // stages
     stage_idx: usize,
     stage_sel: usize,
+    /// the stage details view, open on this picture
+    stage_detail: Option<usize>,
+    /// painted maps of each stage for the details view, drawn in the background on first look
+    stage_maps: Vec<Option<Arc<map::MapData>>>,
+    map_jobs: (std::sync::mpsc::Sender<(usize, map::MapData)>, std::sync::mpsc::Receiver<(usize, map::MapData)>),
+    map_pending: Vec<bool>,
     /// per stage: road outline for the menu card and lap length
     previews: Vec<(Vec<([f32; 2], f32, f32)>, f32)>,
     bests: Vec<Option<f32>>,
@@ -616,6 +624,10 @@ impl Game {
             home_sel: 0,
             stage_idx,
             stage_sel: stage_idx,
+            stage_detail: None,
+            stage_maps: vec![None; stages::STAGES.len()],
+            map_jobs: std::sync::mpsc::channel(),
+            map_pending: vec![false; stages::STAGES.len()],
             previews,
             bests,
             cars,
@@ -656,6 +668,11 @@ impl Game {
         }
         if let Some(d) = g.demo.clone() {
             g.screen = d.screen.unwrap_or(Screen::Playing);
+            if let Some(k) = d.detail {
+                g.stage_sel = k % stages::STAGES.len();
+                g.stage_detail = Some(0);
+                g.request_stage_map(g.stage_sel);
+            }
             if let Some(k) = d.tune {
                 g.tuning = true;
                 g.tune_sel = k % tuning::KNOBS.len();
@@ -1079,6 +1096,10 @@ impl Game {
                 self.stage_sel = i as usize;
                 self.command(Cmd::Select);
             }
+            Hit::Pic(k) => {
+                self.stage_detail = Some(k as usize);
+                self.sfx(Sfx::UiTick);
+            }
             Hit::Row(i) | Hit::Arrow(i, _) if self.screen == Screen::Online => {
                 if let Some(&row) = self.net_rows().get(i as usize) {
                     self.net_sel = i as usize;
@@ -1159,6 +1180,7 @@ impl Game {
         match self.screen {
             Screen::Stages => {
                 self.stage_sel = self.stage_idx;
+                self.stage_detail = None;
                 self.bests = (0..stages::STAGES.len()).map(|k| save_file(k, &self.def).and_then(|p| stage::saved_time(&p))).collect();
             }
             Screen::Settings => self.menu_sel = 0,
@@ -1197,10 +1219,30 @@ impl Game {
         self.save_settings();
     }
 
+    /// Start painting stage `i`'s map in the background, unless it is done or under way.
+    fn request_stage_map(&mut self, i: usize) {
+        if self.stage_maps[i].is_some() || self.map_pending[i] {
+            return;
+        }
+        if i == self.stage_idx {
+            self.stage_maps[i] = Some(self.map_data());
+            return;
+        }
+        self.map_pending[i] = true;
+        let tx = self.map_jobs.0.clone();
+        std::thread::spawn(move || {
+            let sd = &stages::STAGES[i];
+            let w = World::generate_with(sd.seed, sd.layout());
+            let _ = tx.send((i, map::MapData::build(&w, &[], sd.name)));
+        });
+    }
+
     /// Make the renderer for the window and current stage.
     fn build_renderer(&mut self) {
         let Some(window) = self.window.clone() else { return };
+        let painted = self.map_data();
         let mut r = Renderer::new(window, &self.def, &self.world);
+        r.hud_mut().mini = Some(painted);
         r.set_controls(&CONTROLS);
         r.set_preset(self.preset);
         r.set_controls_visible(false);
@@ -1355,6 +1397,32 @@ impl Game {
                 self.sfx(Sfx::UiTick);
                 true
             }
+            Screen::Stages if self.stage_detail.is_some() => {
+                let n = stages::STAGES.len();
+                let pic = self.stage_detail.unwrap_or(0);
+                let np = render::pics::PER_STAGE;
+                match c {
+                    Cmd::Left => self.stage_detail = Some((pic + np - 1) % np),
+                    Cmd::Right => self.stage_detail = Some((pic + 1) % np),
+                    Cmd::Up | Cmd::Down => {
+                        self.stage_sel = (self.stage_sel + if c == Cmd::Up { n - 1 } else { 1 }) % n;
+                        self.stage_detail = Some(0);
+                        self.request_stage_map(self.stage_sel);
+                    }
+                    Cmd::Pause => self.stage_detail = None,
+                    Cmd::Select | Cmd::Restart => {
+                        self.stage_detail = None;
+                        self.load_stage(self.stage_sel);
+                        // everyone in the room follows
+                        self.net.pick_stage(stages::STAGES[self.stage_idx].id);
+                        self.screen = Screen::Home;
+                        self.home_sel = 0;
+                    }
+                    _ => return true,
+                }
+                self.sfx(Sfx::UiTick);
+                true
+            }
             Screen::Stages => {
                 let n = stages::STAGES.len();
                 match c {
@@ -1370,11 +1438,9 @@ impl Game {
                     Cmd::Down => self.stage_sel = (self.stage_sel + 1) % n,
                     Cmd::Pause => self.screen = Screen::Home,
                     Cmd::Select | Cmd::Restart => {
-                        self.load_stage(self.stage_sel);
-                        // everyone in the room follows
-                        self.net.pick_stage(stages::STAGES[self.stage_idx].id);
-                        self.screen = Screen::Home;
-                        self.home_sel = 0;
+                        // a closer look first: pictures, the map and a button to drive it
+                        self.stage_detail = Some(0);
+                        self.request_stage_map(self.stage_sel);
                     }
                     _ => return true,
                 }
@@ -2195,6 +2261,10 @@ impl Game {
         } else {
             None
         };
+        while let Ok((i, md)) = self.map_jobs.1.try_recv() {
+            self.stage_maps[i] = Some(Arc::new(md));
+            self.map_pending[i] = false;
+        }
         let front = match self.screen {
             Screen::Title => Some(Front::Title),
             Screen::Home => Some(Front::Home {
@@ -2206,11 +2276,13 @@ impl Game {
                 },
             }),
             Screen::Stages => Some(Front::Stages {
+                detail: self.stage_detail,
                 cards: stages::STAGES
                     .iter()
                     .zip(&self.previews)
                     .zip(&self.bests)
-                    .map(|((st, (outline, len)), best)| StageCard {
+                    .enumerate()
+                    .map(|(i, ((st, (outline, len)), best))| StageCard {
                         name: st.name.into(),
                         blurb: st.blurb.into(),
                         length: format!("{:.1} KM", len / 1000.0),
@@ -2222,6 +2294,7 @@ impl Game {
                         sea: st.land.sea > 0.0,
                         best: best.map(render::hud::fmt_time),
                         outline: outline.clone(),
+                        map: self.stage_maps[i].clone(),
                     })
                     .collect(),
                 sel: self.stage_sel,
@@ -2812,7 +2885,7 @@ fn main() {
             car = Some(a);
             continue;
         }
-        let d = demo.get_or_insert(Demo { secs: 12.0, shot: "shot.png".into(), tod: 0, rain: false, camera: 0, speed: 24.0, weave: 0.0, look: Vec2::ZERO, menu: false, wander: 0.0, quality: None, hud: None, free: false, screen: None, at: None, stage: None, car: None, paint: None, mouse: None, damage: None, tune: None, map: None, waypoint: None, music: false, net: None, server: None });
+        let d = demo.get_or_insert(Demo { secs: 12.0, shot: "shot.png".into(), tod: 0, rain: false, camera: 0, speed: 24.0, weave: 0.0, look: Vec2::ZERO, menu: false, wander: 0.0, quality: None, hud: None, free: false, screen: None, at: None, stage: None, car: None, paint: None, mouse: None, damage: None, tune: None, detail: None, map: None, waypoint: None, music: false, net: None, server: None });
         let mut num = || it.next().and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.0);
         match a.as_str() {
             "--secs" => d.secs = num(),
@@ -2833,6 +2906,10 @@ fn main() {
             "--home" => d.screen = Some(Screen::Home),
             "--settings" => d.screen = Some(Screen::Settings),
             "--stages" => d.screen = Some(Screen::Stages),
+            "--detail" => {
+                d.screen = Some(Screen::Stages);
+                d.detail = Some(num() as usize);
+            }
             "--garage" => d.screen = Some(Screen::Garage),
             "--online" => d.screen = Some(Screen::Online),
             "--create" => d.net = Some(None),
