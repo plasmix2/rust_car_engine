@@ -1,0 +1,91 @@
+name = "Apex Vortex (AWD supercar, 1420 kg, ~810 hp)"
+# bought in the garage with prize money
+price = 12000
+
+[body]
+mass = 1420.0
+inertia = [1600.0, 1950.0, 480.0]   # pitch(X), yaw(Y), roll(Z)
+cg_height = 0.42
+cg_to_front_axle = 1.50
+wheelbase = 2.70
+track_front = 1.68
+track_rear = 1.66
+size = [2.00, 1.14, 4.66]
+color = [0.90, 0.30, 0.005]
+style = "super"
+
+[engine]
+idle_rpm = 1000.0
+redline_rpm = 8500.0
+limiter_rpm = 8900.0
+inertia = 0.18
+torque_curve = [[1000,380],[2000,520],[3000,640],[4000,700],[5000,740],[6000,760],[7000,760],[8000,720],[8900,620]]
+friction_torque = 24.0
+friction_per_krpm = 7.0
+cylinders = 12
+
+[drivetrain]
+layout = "AWD"
+awd_front_bias = 0.32
+gear_ratios = [3.13, 2.19, 1.68, 1.35, 1.11, 0.92, 0.77]
+reverse_ratio = 3.20
+final_drive = 3.70
+efficiency = 0.92
+shift_time = 0.07
+clutch_max_torque = 1500.0
+diff_preload = 90.0
+diff_lock_ratio = 0.30
+
+[brakes]
+max_torque_front = 3600.0
+max_torque_rear = 2400.0
+handbrake_torque = 2600.0
+
+[suspension]
+spring_front = 60000.0
+spring_rear = 66000.0
+damper_bump_front = 3600.0
+damper_rebound_front = 5600.0
+damper_bump_rear = 3800.0
+damper_rebound_rear = 5800.0
+rest_length = 0.36
+travel = 0.15
+anti_roll_front = 36000.0
+anti_roll_rear = 18000.0
+
+[tires]
+radius = 0.345
+width = 0.30
+wheel_inertia = 1.6
+rolling_resistance = 0.012
+lat_b = 10.5
+lat_c = 1.45
+lat_d = 1.38
+lat_e = -0.5
+long_b = 14.0
+long_c = 1.45
+long_d = 1.42
+long_e = -0.3
+load_sensitivity = 0.08
+nominal_load = 4000.0
+relaxation_length = 0.35
+
+[aero]
+drag_cd = 0.36
+frontal_area = 1.95
+lift_cl = -0.45
+air_density = 1.225
+
+[steering]
+max_angle_deg = 30.0
+speed_reduction = 0.75
+reduction_speed_kmh = 220.0
+ackermann = 0.7
+rate = 4.5
+
+[audio]
+sample_dir = "assets/audio"
+engine_gain = 1.2
+open_exhaust = true
+gear_whine = 0.15
+pops = 0.6

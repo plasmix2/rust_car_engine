@@ -181,11 +181,40 @@ fn livery_truck(rp: vec3<f32>, n: vec3<f32>, px: f32, paint: vec3<f32>) -> Skin 
     return o;
 }
 
+/// The supercar's paint: twin pin stripes nose to tail over the top, dark sills, door shuts.
+fn livery_super(rp: vec3<f32>, n: vec3<f32>, px: f32, paint: vec3<f32>) -> Skin {
+    let deep = paint * 0.18;
+    let ax = abs(rp.x);
+    var c = paint;
+    if (n.y > 0.45) {
+        c = mix(c, deep, cov(abs(ax - 0.13) - 0.035, px));
+        c = mix(c, vec3<f32>(0.60, 0.60, 0.58), cov(abs(ax - 0.13) - 0.008, px));
+    }
+    // dark sill line along the bottom of the doors
+    c = mix(c, deep, cov(rp.y - 0.26, px) * step(0.5, abs(n.x)));
+    // panel gaps: door shuts and the front bonnet edge
+    var gap = 10.0;
+    if (abs(n.x) > 0.35 && rp.y > 0.2 && rp.y < 0.80) {
+        gap = min(abs(rp.z - 0.66 - 0.25 * (rp.y - 0.2)), abs(rp.z - 1.62));
+    }
+    if (n.y > 0.6 && rp.z < 0.55) { gap = abs(ax - 0.70); }
+    let seam = cov(gap - 0.0045, px) * clamp(0.02 / px, 0.0, 1.0);
+    var o: Skin;
+    o.base = c;
+    // the hatch's dirt map, stretched to the longer, lower body
+    o.dirt = grime(vec3<f32>(rp.x * 0.93, rp.y * 1.2, rp.z * 0.9));
+    o.seam = seam;
+    return o;
+}
+
 /// Colour of the painted shell. rp0: reference position (+100 z: street car, +200 z: truck),
 /// n: body-space normal, px: metres per pixel.
 fn livery(rp0: vec3<f32>, n: vec3<f32>, px: f32, paint: vec3<f32>) -> Skin {
     let kind = floor((rp0.z + 50.0) / 100.0);
     let rp = rp0 - vec3<f32>(0.0, 0.0, kind * 100.0);
+    if (kind > 2.5) {
+        return livery_super(rp, n, px, paint);
+    }
     if (kind > 1.5) {
         return livery_truck(rp, n, px, paint);
     }

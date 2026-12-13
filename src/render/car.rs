@@ -508,6 +508,9 @@ fn flare(k: &mut Kit, z0: f32, top: f32) {
 
 /// Outside of the car without any glass. Draw `build_glass` after it, alpha blended.
 pub fn build_body(def: &CarDef) -> MeshBuilder {
+    if def.body.style == BodyStyle::Super {
+        return super::supercar::build_body(def);
+    }
     if def.body.style.is_truck() {
         return super::truck::build_body(def);
     }
@@ -815,6 +818,9 @@ fn finish_hatch(mut k: Kit, s: &Shape, def: &CarDef, rally: bool) -> MeshBuilder
 
 /// All window glass. Outside faces only, so it never blocks the view from within.
 pub fn build_glass(def: &CarDef) -> MeshBuilder {
+    if def.body.style == BodyStyle::Super {
+        return super::supercar::build_glass(def);
+    }
     if def.body.style.is_truck() {
         return super::truck::build_glass(def);
     }
@@ -909,6 +915,9 @@ pub fn build_shard() -> MeshBuilder {
 
 /// Everything inside, except the steering wheel. Only drawn from the driver's seat: see `build_interior_lite`.
 pub fn build_interior(def: &CarDef) -> MeshBuilder {
+    if def.body.style == BodyStyle::Super {
+        return super::supercar::build_interior(def, false);
+    }
     if def.body.style.is_truck() {
         return super::truck::build_interior(def, false);
     }
@@ -1084,6 +1093,9 @@ pub fn build_interior(def: &CarDef) -> MeshBuilder {
 /// What you see of the cabin through the windows from outside: dark linings, seats and dash, a few
 /// hundred triangles. The full interior is drawn only from the driver's seat.
 pub fn build_interior_lite(def: &CarDef) -> MeshBuilder {
+    if def.body.style == BodyStyle::Super {
+        return super::supercar::build_interior(def, true);
+    }
     if def.body.style.is_truck() {
         return super::truck::build_interior(def, true);
     }
@@ -1307,6 +1319,9 @@ pub fn build_steering_wheel(_def: &CarDef) -> MeshBuilder {
 
 /// Where the steering wheel sits (body space) and how far its face tilts up, in radians.
 pub fn steering_wheel_mount(def: &CarDef) -> (Vec3, f32) {
+    if def.body.style == BodyStyle::Super {
+        return super::supercar::steering_wheel_mount(def);
+    }
     if def.body.style.is_truck() {
         return super::truck::steering_wheel_mount(def);
     }
@@ -1321,6 +1336,9 @@ pub fn steering_wheel_matrix(def: &CarDef, angle: f32) -> Mat4 {
 
 /// Driver's eyes, body space. Look along -Z.
 pub fn driver_eye(def: &CarDef) -> Vec3 {
+    if def.body.style == BodyStyle::Super {
+        return super::supercar::driver_eye(def);
+    }
     if def.body.style.is_truck() {
         return super::truck::driver_eye(def);
     }
@@ -1329,6 +1347,9 @@ pub fn driver_eye(def: &CarDef) -> Vec3 {
 
 /// Bonnet camera, body space.
 pub fn hood_eye(def: &CarDef) -> Vec3 {
+    if def.body.style == BodyStyle::Super {
+        return super::supercar::hood_eye(def);
+    }
     if def.body.style.is_truck() {
         return super::truck::hood_eye(def);
     }
@@ -1366,7 +1387,7 @@ pub struct Flap {
 /// The mud flaps, in wheel order. Empty for cars without them.
 pub fn flap_hinges(def: &CarDef) -> Vec<Flap> {
     match def.body.style {
-        BodyStyle::Street => Vec::new(),
+        BodyStyle::Street | BodyStyle::Super => Vec::new(),
         BodyStyle::Pickup | BodyStyle::Raid => super::truck::flap_hinges(def),
         BodyStyle::Rally => {
             let wp = warp(def);
@@ -1390,8 +1411,12 @@ pub fn build_wheel(def: &CarDef) -> MeshBuilder {
     let (r, w) = (def.tires.radius, def.tires.width);
     let mut k = Kit::new(false);
     const N: usize = 28;
+    // the supercar: low-profile road tyres on big rims, so everything inside the tread grows
+    let low = def.body.style == BodyStyle::Super;
+    let rr = move |x: f32| if !low || x >= 0.955 { x } else if x >= 0.60 { 0.955 - (0.955 - x) * 0.55 } else { x * (0.955 - 0.355 * 0.55) / 0.60 };
     let at = |a: f32, rad: f32, t: f32| {
         let ph = t / N as f32 * TAU;
+        let rad = rr(rad);
         vec3(a * w, rad * r * ph.cos(), rad * r * ph.sin())
     };
     let rubber = (M_TIRE, [0.020, 0.019, 0.018]);
@@ -1407,8 +1432,16 @@ pub fn build_wheel(def: &CarDef) -> MeshBuilder {
                 let rad = ((q[0] + q[1]) * vec3(0.0, 1.0, 1.0)).normalize();
                 k.quad(q, Vec3::X * hint.0 * s + rad * hint.1, m);
             };
-            strip(0.0, 0.955, 0.43, 0.955, (0.0, 1.0), groove);
-            strip(0.43, 0.955, 0.475, 0.91, (1.0, 1.0), rubber);
+            if low {
+                // smooth tread with two thin grooves
+                strip(0.0, 1.0, 0.16, 1.0, (0.0, 1.0), rubber);
+                strip(0.16, 0.99, 0.19, 0.99, (0.0, 1.0), groove);
+                strip(0.19, 1.0, 0.44, 1.0, (0.0, 1.0), rubber);
+                strip(0.44, 1.0, 0.475, 0.91, (1.0, 1.0), rubber);
+            } else {
+                strip(0.0, 0.955, 0.43, 0.955, (0.0, 1.0), groove);
+                strip(0.43, 0.955, 0.475, 0.91, (1.0, 1.0), rubber);
+            }
             strip(0.475, 0.91, 0.50, 0.82, (1.0, 0.1), dusty);
             strip(0.50, 0.82, 0.475, 0.72, (1.0, -0.1), rubber);
             strip(0.475, 0.72, 0.44, 0.685, (1.0, -0.6), rubber);
@@ -1418,6 +1451,9 @@ pub fn build_wheel(def: &CarDef) -> MeshBuilder {
             strip(0.42, 0.63, 0.0, 0.60, (0.0, -1.0), dark);
         }
         // tread blocks: two centre rows and the shoulders, staggered
+        if low {
+            continue;
+        }
         for (row, (a0, a1)) in [(-0.49f32, -0.27f32), (-0.21, 0.02), (0.06, 0.21), (0.27, 0.49)].into_iter().enumerate() {
             let t = i as f32 + if row % 2 == 0 { 0.0 } else { 0.5 };
             let sl = if row < 2 { 0.22 } else { -0.22 };
@@ -1432,7 +1468,7 @@ pub fn build_wheel(def: &CarDef) -> MeshBuilder {
         // spokes
         for j in 0..8 {
             let q = Quat::from_rotation_x(j as f32 / 8.0 * TAU);
-            let f = |a: f32, y: f32, z: f32| q * vec3(a * w * s, y * r, z * r);
+            let f = |a: f32, y: f32, z: f32| q * vec3(a * w * s, rr(y) * r, z * r);
             k.hexa(
                 [f(0.36, 0.10, -0.055), f(0.36, 0.10, 0.055), f(0.22, 0.10, 0.036), f(0.22, 0.10, -0.036)],
                 [f(0.425, 0.63, -0.036), f(0.425, 0.63, 0.036), f(0.26, 0.62, 0.036), f(0.26, 0.62, -0.036)],
@@ -1440,25 +1476,25 @@ pub fn build_wheel(def: &CarDef) -> MeshBuilder {
             );
         }
         let x = Vec3::X * w * s;
-        k.cyl(x * 0.2, x * 0.38, [0.17 * r, 0.15 * r], 16, 2, false, rimc);
+        k.cyl(x * 0.2, x * 0.38, [rr(0.17) * r, rr(0.15) * r], 16, 2, false, rimc);
         k.cyl(x * 0.38, x * 0.43, [0.062 * r, 0.052 * r], 6, 2, false, ACCENT);
         for j in 0..5 {
-            let o = Quat::from_rotation_x((j as f32 + 0.5) / 5.0 * TAU) * (Vec3::Y * 0.108 * r);
+            let o = Quat::from_rotation_x((j as f32 + 0.5) / 5.0 * TAU) * (Vec3::Y * rr(0.108) * r);
             k.cyl(x * 0.37 + o, x * 0.395 + o, [0.02 * r, 0.018 * r], 6, 2, false, dark);
         }
         // brake disc
-        k.cyl(x * 0.06, x * 0.065, [0.50 * r, 0.495 * r], 24, 2, false, (M_RIM, [0.30, 0.29, 0.28]));
-        k.cyl(x * 0.06, x * 0.16, [0.26 * r, 0.24 * r], 16, 2, false, dark);
+        k.cyl(x * 0.06, x * 0.065, [rr(0.50) * r, rr(0.495) * r], 24, 2, false, (M_RIM, [0.30, 0.29, 0.28]));
+        k.cyl(x * 0.06, x * 0.16, [rr(0.26) * r, rr(0.24) * r], 16, 2, false, dark);
     }
-    k.cyl(Vec3::X * w * -0.06, Vec3::X * w * 0.06, [0.50 * r, 0.50 * r], 24, 0, false, (M_RIM, [0.22, 0.21, 0.20]));
+    k.cyl(Vec3::X * w * -0.06, Vec3::X * w * 0.06, [rr(0.50) * r, rr(0.50) * r], 24, 0, false, (M_RIM, [0.22, 0.21, 0.20]));
     // caliper, at the back of the disc
     let cp = |a: f32, rad: f32, deg: f32| {
         let t = deg.to_radians();
-        vec3(a * w, rad * r * t.sin(), rad * r * t.cos())
+        vec3(a * w, rr(rad) * r * t.sin(), rr(rad) * r * t.cos())
     };
     for d in [-26.0, 0.0] {
         let f = |d: f32| [cp(-0.17, 0.30, d), cp(0.17, 0.30, d), cp(0.17, 0.545, d), cp(-0.17, 0.545, d)];
-        k.hexa(f(d), f(d + 26.0), (M_CALIPER, [0.75, 0.10, 0.02]));
+        k.hexa(f(d), f(d + 26.0), (M_CALIPER, if low { [0.85, 0.55, 0.02] } else { [0.75, 0.10, 0.02] }));
     }
     k.finish(&|p| p, 28.0)
 }

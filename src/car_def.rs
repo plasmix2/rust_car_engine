@@ -5,6 +5,8 @@ use serde::Deserialize;
 #[derive(Deserialize, Clone, Debug)]
 pub struct CarDef {
     pub name: String,
+    /// What it costs in the garage; 0 = free from the start.
+    #[serde(default)] pub price: u32,
     pub body: Body,
     pub engine: Engine,
     pub drivetrain: Drivetrain,
@@ -28,7 +30,7 @@ pub struct Body {
     pub track_rear: f32,           // m
     pub size: [f32; 3],            // render box: width, height, length (m)
     pub color: [f32; 3],           // linear RGB
-    /// Which body is drawn: "rally" hatch (default), "street" hatch, "pickup" truck or "raid" truck.
+    /// Which body is drawn: "rally" hatch (default), "street" hatch, "pickup" truck, "raid" truck or "super" car.
     #[serde(default)] pub style: BodyStyle,
 }
 
@@ -44,6 +46,8 @@ pub enum BodyStyle {
     Pickup,
     /// Desert raid truck: the pickup with a hardtop over the bed.
     Raid,
+    /// Mid-engined supercar: low wedge, canopy cockpit, rear wing.
+    Super,
 }
 impl BodyStyle {
     pub fn is_truck(self) -> bool { matches!(self, BodyStyle::Pickup | BodyStyle::Raid) }
