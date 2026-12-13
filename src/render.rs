@@ -534,8 +534,8 @@ impl Renderer {
                 ent(0, vf, uni),
                 ent(1, vf, tex2d),
                 ent(2, vf, filt),
-                ent(3, fr, wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Depth, view_dimension: wgpu::TextureViewDimension::D2Array, multisampled: false }),
-                ent(4, fr, wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison)),
+                ent(3, vf, wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Depth, view_dimension: wgpu::TextureViewDimension::D2Array, multisampled: false }),
+                ent(4, vf, wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison)),
                 ent(5, fr, tex2d),
                 ent(6, vf, wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: false }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false }),
                 ent(7, vf, tex2d),
@@ -1495,6 +1495,12 @@ impl Renderer {
             // fade in, fade out, and fade right in front of the lens
             let near = ((d.pos.distance(cam.eye) - 1.5) / 3.0).clamp(0.0, 1.0);
             let alpha = d.alpha * (t * 8.0).min(1.0) * (1.0 - t) * (1.0 - t) * near;
+            // puffs faded out at the lens, or behind it, would still be drawn (and blended) over
+            // much of the screen for nothing: that was where the big dips came from when driving
+            // through dust
+            if alpha < 0.004 || (d.pos - cam.eye).dot(f) < -size {
+                continue;
+            }
             let (sn, cs) = (d.spin + t * 0.6).sin_cos();
             for (x, y) in [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] {
                 let p = d.pos + (r * (x * cs - y * sn) + u * (x * sn + y * cs)) * size;

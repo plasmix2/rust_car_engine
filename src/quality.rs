@@ -36,8 +36,10 @@ impl Preset {
             Preset::Balanced => Quality { msaa: 1, shadow_px: 1024, shadows: true, far_shadow: true, wide_pcf: false, bloom_levels: 4, shafts: false, speed_blur: false, view: 0.8, min_scale: 0.5, max_scale: 1.0, auto_scale: true, ssaa: false, soft_shadows: false, grass: 0.5, bloom_boost: false },
             Preset::Quality => Quality { msaa: 4, shadow_px: 2048, shadows: true, far_shadow: true, wide_pcf: true, bloom_levels: 5, shafts: true, speed_blur: true, view: 1.0, min_scale: 0.5, max_scale: 1.0, auto_scale: true, ssaa: false, soft_shadows: false, grass: 0.5, bloom_boost: false },
             // the real thing: supersampled on top of MSAA, 4K soft shadows, twice the grass, and the
-            // forest drawn in full detail much further out
-            Preset::Ultra => Quality { msaa: 4, shadow_px: 4096, shadows: true, far_shadow: true, wide_pcf: true, bloom_levels: 6, shafts: true, speed_blur: true, view: 1.5, min_scale: 1.5, max_scale: 1.5, auto_scale: false, ssaa: true, soft_shadows: true, grass: 1.0, bloom_boost: true },
+            // forest drawn in full detail much further out. The supersampling is the costly part
+            // (1.5x per side is 2.25x the pixels), so it eases off towards native resolution when
+            // the frame rate falls below about 55 and comes back when there is room again.
+            Preset::Ultra => Quality { msaa: 4, shadow_px: 4096, shadows: true, far_shadow: true, wide_pcf: true, bloom_levels: 6, shafts: true, speed_blur: true, view: 1.5, min_scale: 1.0, max_scale: 1.5, auto_scale: true, ssaa: true, soft_shadows: true, grass: 1.0, bloom_boost: true },
         }
     }
 }
@@ -72,8 +74,10 @@ pub struct Quality {
 }
 
 /// Steps of render resolution (fraction of the window size per side).
-const STEPS: [f32; 10] = [1.0, 0.9, 0.8, 0.72, 0.65, 0.58, 0.5, 0.45, 0.4, 0.35];
+const STEPS: [f32; 13] = [1.5, 1.35, 1.2, 1.0, 0.9, 0.8, 0.72, 0.65, 0.58, 0.5, 0.45, 0.4, 0.35];
 const TARGET_FPS: f32 = 40.0;
+/// Supersampling is a luxury: it is only kept while the game runs at least this smoothly.
+const SSAA_FPS: f32 = 55.0;
 
 pub struct Scaler {
     pub step: usize,
@@ -93,7 +97,8 @@ impl Scaler {
     pub fn reset(&mut self, q: &Quality) {
         // start from a safe guess so the first seconds are not a slideshow
         self.step = STEPS.iter().position(|&v| v <= q.max_scale + 1e-3).unwrap_or(0);
-        if q.auto_scale {
+        // (supersampled presets start at full quality and back off only if they have to)
+        if q.auto_scale && q.max_scale <= 1.0 + 1e-3 {
             self.step = (self.step + 1).min(STEPS.len() - 1).max(STEPS.iter().position(|&v| v <= q.max_scale + 1e-3).unwrap_or(0));
         }
         self.slow = 0.0;
@@ -115,7 +120,7 @@ impl Scaler {
         self.since_change += dt;
         let lo = STEPS.iter().position(|&v| v <= q.max_scale + 1e-3).unwrap_or(0);
         let hi = STEPS.iter().rposition(|&v| v >= q.min_scale - 1e-3).unwrap_or(STEPS.len() - 1);
-        let slow_t = 1.0 / TARGET_FPS;
+        let slow_t = if STEPS[self.step] > 1.0 + 1e-3 { 1.0 / SSAA_FPS } else { 1.0 / TARGET_FPS };
         if dt > slow_t {
             self.slow += dt;
             self.fast = 0.0;
@@ -145,5 +150,38 @@ impl Scaler {
             return true;
         }
         false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn run(s: &mut Scaler, q: &Quality, fps: f32, secs: f32) {
+        for _ in 0..(secs * fps) as usize {
+            s.update(1.0 / fps, q);
+        }
+    }
+
+    #[test]
+    fn ultra_supersampling_backs_off_when_slow_and_returns_with_headroom() {
+        let q = Preset::Ultra.settings();
+        let mut s = Scaler::new(&q);
+        assert_eq!(s.scale(&q), 1.5, "Ultra starts at full supersampling");
+        // a card that manages 45 fps at 1.5x: the supersampling is given up step by step
+        run(&mut s, &q, 45.0, 20.0);
+        assert_eq!(s.scale(&q), 1.0, "still supersampling at 45 fps: {}", s.scale(&q));
+        // but Ultra never drops below native resolution
+        run(&mut s, &q, 30.0, 30.0);
+        assert_eq!(s.scale(&q), 1.0);
+        // with lots of headroom it climbs back up
+        run(&mut s, &q, 144.0, 60.0);
+        assert!(s.scale(&q) > 1.0, "never came back: {}", s.scale(&q));
+        // 45 fps is fine for presets that render at or below native resolution
+        let qq = Preset::Quality.settings();
+        let mut s = Scaler::new(&qq);
+        let start = s.scale(&qq);
+        run(&mut s, &qq, 45.0, 20.0);
+        assert_eq!(s.scale(&qq), start);
     }
 }
