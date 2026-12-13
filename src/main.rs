@@ -17,6 +17,8 @@ mod update;
 mod world;
 mod wheel;
 mod media;
+mod decals;
+mod showroom;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -257,6 +259,10 @@ fn settings_path() -> Option<PathBuf> {
 struct Demo {
     /// open the tuning screen on this setting
     tune: Option<usize>,
+    /// value to set the picked knob to (--setting)
+    setting: Option<i8>,
+    /// a picture to stick on the car's side (--decal)
+    decal: Option<String>,
     /// open the stage details on this stage
     detail: Option<usize>,
     secs: f32,
@@ -363,6 +369,24 @@ struct Game {
     rival_cool: std::collections::HashMap<net::PlayerId, f32>,
     world: World,
     vehicle: sim::Vehicle,
+    /// the car standing in the garage, and the garage camera
+    showroom: showroom::Showroom,
+    /// the setup knob the garage camera was last framed for (None: free view)
+    show_knob: Option<usize>,
+    /// a press in the garage away from the menus, which turns the view if dragged: (start, last)
+    garage_drag: Option<(Vec2, Vec2)>,
+    /// when to draw the car pictures again (after the paint or a setup changed)
+    thumbs_due: Option<f32>,
+    /// imported pictures and where they sit on each car
+    decals: decals::Decals,
+    /// a decal on the move: a new one from the tray, or one already on the car
+    decal_drag: Option<DecalDrag>,
+    /// where the dragged decal would land on the car right now
+    decal_preview: Option<decals::Placed>,
+    /// the file picker, open on its own thread
+    decal_pick: Option<std::sync::mpsc::Receiver<Option<PathBuf>>>,
+    /// the garage's car and camera last frame, for pointing at the car with the mouse
+    garage_view: Option<(VehicleState, Camera)>,
     stage: Stage,
     audio: Option<audio::AudioEngine>,
     window: Option<Arc<Window>>,
@@ -552,6 +576,19 @@ fn save_file(stage: usize, def: &CarDef) -> Option<PathBuf> {
     home().map(|d| d.join("saves").join(format!("{}_{slug}.lap", stages::STAGES[stage].id)))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum DecalDrag {
+    /// a picture from the tray (its size and turn so far)
+    New(decals::Placed),
+    /// decal `.0` on the car, as it was before the drag (put back if the drag is dropped)
+    Move(usize, decals::Placed),
+}
+
+/// Decals as the renderer takes them: (centre, normal, right, width, picture).
+fn decal_list(list: &[decals::Placed]) -> Vec<(Vec3, Vec3, Vec3, f32, usize)> {
+    list.iter().map(|p| (Vec3::from(p.pos), Vec3::from(p.normal).normalize_or_zero(), p.tangent(), p.size, p.image)).collect()
+}
+
 /// Folder the game lives in (next to the exe).
 fn home() -> Option<PathBuf> {
     Some(std::env::current_exe().ok()?.parent()?.to_path_buf())
@@ -611,7 +648,9 @@ impl Game {
             })
             .collect();
         let bests = (0..stages::STAGES.len()).map(|i| save_file(i, &def).and_then(|p| stage::saved_time(&p))).collect();
+        let showroom = showroom::Showroom::new(&def);
         let mut g = Game {
+            showroom,
             tunes,
             tuning: false,
             tune_sel: 0,
@@ -632,6 +671,14 @@ impl Game {
             rival_cool: Default::default(),
             def,
             world,
+            show_knob: None,
+            thumbs_due: None,
+            decals: decals::Decals::load(if demo.is_some() { None } else { home().map(|h| h.join("decals")) }),
+            decal_drag: None,
+            decal_preview: None,
+            decal_pick: None,
+            garage_view: None,
+            garage_drag: None,
             vehicle,
             stage,
             audio,
@@ -744,6 +791,10 @@ impl Game {
             if let Some(k) = d.tune {
                 g.tuning = true;
                 g.tune_sel = k % tuning::KNOBS.len();
+                if let Some(v) = d.setting {
+                    g.set_tune(g.tune_sel, v);
+                    g.showroom.set_car(&g.def);
+                }
             }
             if d.free {
                 g.mode = GameMode::FreeRoam;
@@ -1208,6 +1259,9 @@ impl Game {
                 }
             }
             Hit::Map(id) => self.map_button(id),
+            // picked up by `garage_mouse` (a tray picture is dragged, not clicked)
+            Hit::Decal(_) => {}
+            Hit::DecalImport => self.pick_decal(),
             Hit::Media(k) => {
                 self.media.send([media::Cmd::Prev, media::Cmd::Toggle, media::Cmd::Next][k.min(2) as usize]);
                 self.sfx(Sfx::UiTick);
@@ -1321,8 +1375,204 @@ impl Game {
         r.set_paint(PAINTS[self.paint].1);
         r.hud_mut().track = self.world.centerline.iter().step_by(2).map(|p| [p.x, p.z]).collect();
         self.renderer = Some(r);
+        self.upload_decals();
+        self.draw_thumbs();
         self.last = Instant::now();
     }
+
+    /// Draw the picture of every car for the garage list, in the paint picked, decals and all.
+    fn draw_thumbs(&mut self) {
+        let Some(r) = self.renderer.as_mut() else { return };
+        let damage = r.damage;
+        r.damage = [0.0; 2];
+        for (i, (path, base)) in self.cars.iter().enumerate().take(render::pics::THUMB_SLOTS) {
+            let key = std::path::Path::new(path).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+            let def = tuning::apply(base, &self.tunes.get(&key).cloned().unwrap_or_default());
+            let s = showroom::Showroom::new(&def).state();
+            r.set_car(&def);
+            r.set_paint(PAINTS[self.paint].1);
+            r.set_decals(&decal_list(self.decals.on(&key)));
+            r.draw_thumb(i, &s, &showroom::thumb_camera(&def, &s));
+        }
+        r.set_car(&self.def);
+        r.set_paint(PAINTS[self.paint].1);
+        r.damage = damage;
+    }
+
+    /// Hand every library picture to the renderer: as a decal texture and a menu icon.
+    fn upload_decals(&mut self) {
+        let Some(r) = self.renderer.as_mut() else { return };
+        for (i, px) in self.decals.pixels.iter().enumerate() {
+            r.set_decal_image(i, px);
+            r.set_icon(i, &decals::icon(px, render::pics::ICON));
+        }
+    }
+
+    /// Open the file picker (on its own thread, so the game keeps running behind it).
+    fn pick_decal(&mut self) {
+        if self.decal_pick.is_some() {
+            return;
+        }
+        if self.decals.images.len() >= decals::MAX_IMAGES {
+            self.banner("DECAL LIBRARY FULL", 2.0, [1.0, 0.3, 0.25, 1.0]);
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let _ = std::thread::Builder::new().name("file picker".into()).spawn(move || {
+            let f = rfd::FileDialog::new().set_title("Pick a picture for a decal").add_filter("Pictures", &["png", "jpg", "jpeg"]).pick_file();
+            let _ = tx.send(f);
+        });
+        self.decal_pick = Some(rx);
+        self.sfx(Sfx::UiTick);
+    }
+
+    /// Add a picture file to the decal library.
+    fn import_decal(&mut self, path: &std::path::Path) {
+        match decals::import(path) {
+            Ok(px) => match self.decals.add(px) {
+                Some(_) => {
+                    self.upload_decals();
+                    self.banner("DECAL ADDED", 1.6, [0.25, 0.95, 0.45, 1.0]);
+                    self.sfx(Sfx::UiTick);
+                }
+                None => self.banner("DECAL LIBRARY FULL", 2.0, [1.0, 0.3, 0.25, 1.0]),
+            },
+            Err(e) => {
+                eprintln!("decal {}: {e}", path.display());
+                self.banner("PNG OR JPEG PICTURES ONLY", 2.0, [1.0, 0.3, 0.25, 1.0]);
+            }
+        }
+    }
+
+    /// Where the mouse points on the garage car's paint: (point, normal), body space.
+    fn car_under_mouse(&self) -> Option<(Vec3, Vec3)> {
+        let (m, (s, cam), r) = (self.mouse?, self.garage_view?, self.renderer.as_ref()?);
+        let (w, h) = self.window_size();
+        let (x, y) = (m.x / w * 2.0 - 1.0, 1.0 - m.y / h * 2.0);
+        let f = (cam.target - cam.eye).normalize_or_zero();
+        let right = f.cross(Vec3::Y).normalize_or_zero();
+        let up = right.cross(f);
+        let k = (cam.fov_y_deg.to_radians() * 0.5).tan();
+        let d = (f + right * (x * k * w / h) + up * (y * k)).normalize();
+        let inv = s.rot.inverse();
+        r.pick_body(inv * (cam.eye - s.pos), inv * d)
+    }
+
+    /// The decal on the car under the mouse, if any (the one on top first).
+    fn decal_under_mouse(&self) -> Option<usize> {
+        let (p, _) = self.car_under_mouse()?;
+        let list = self.decals.on(&self.car_key());
+        (0..list.len()).rev().find(|&i| {
+            let d = &list[i];
+            let off = p - Vec3::from(d.pos);
+            let n = Vec3::from(d.normal);
+            (off - n * off.dot(n)).length() < d.size * 0.5 && off.dot(n).abs() < 0.3
+        })
+    }
+
+    /// Follow the mouse with the decal being dragged.
+    fn drag_decal(&mut self) {
+        let Some(drag) = self.decal_drag else { return };
+        let (DecalDrag::New(t) | DecalDrag::Move(_, t)) = drag;
+        let (image, size, angle) = (t.image, t.size, t.angle);
+        self.decal_preview = self.car_under_mouse().map(|(p, n)| decals::Placed { image, pos: p.to_array(), normal: n.to_array(), angle, size });
+    }
+
+    /// Mouse let go: the decal sticks where it is, or comes off if it was dropped off the car.
+    fn drop_decal(&mut self) {
+        let Some(drag) = self.decal_drag.take() else { return };
+        let preview = self.decal_preview.take();
+        let key = self.car_key();
+        let list = self.decals.on_mut(&key);
+        match (drag, preview) {
+            (DecalDrag::New(_), Some(p)) if list.len() < decals::MAX_ON_CAR => list.push(p),
+            (DecalDrag::New(_), Some(_)) => {
+                self.banner("8 DECALS PER CAR", 2.0, [1.0, 0.3, 0.25, 1.0]);
+                return;
+            }
+            (DecalDrag::Move(i, _), Some(p)) if i < list.len() => list[i] = p,
+            (DecalDrag::Move(i, _), None) if i < list.len() => {
+                list.remove(i);
+            }
+            _ => return,
+        }
+        self.sfx(Sfx::UiTick);
+        self.decals.save();
+        self.thumbs_due = Some(self.clock + 0.4);
+    }
+
+    /// Mouse buttons in the garage: the menus, decals, and dragging the view round the car.
+    fn garage_mouse(&mut self, button: MouseButton, state: ElementState) {
+        let hit = self.mouse.and_then(|p| self.hit_at(p));
+        let pressed = state == ElementState::Pressed;
+        match (button, pressed) {
+            (MouseButton::Left, true) => match hit {
+                Some(Hit::Decal(i)) if !self.tuning => {
+                    let t = decals::Placed { image: i as usize, pos: [0.0; 3], normal: [0.0, 1.0, 0.0], angle: 0.0, size: 0.55 };
+                    self.decal_drag = Some(DecalDrag::New(t));
+                    self.sfx(Sfx::UiTick);
+                }
+                Some(Hit::DecalImport) => self.pick_decal(),
+                Some(_) => self.mouse_click(),
+                None => {
+                    match self.decal_under_mouse().filter(|_| !self.tuning) {
+                        Some(i) => {
+                            let p = self.decals.on(&self.car_key())[i];
+                            self.decal_drag = Some(DecalDrag::Move(i, p));
+                            self.decal_preview = Some(p);
+                        }
+                        None => self.garage_drag = self.mouse.map(|m| (m, m)),
+                    }
+                }
+            },
+            (MouseButton::Left, false) => {
+                self.garage_drag = None;
+                self.drop_decal();
+            }
+            (MouseButton::Right, true) if hit.is_none() && !self.tuning => {
+                if let Some(i) = self.decal_under_mouse() {
+                    let key = self.car_key();
+                    self.decals.on_mut(&key).remove(i);
+                    self.decals.save();
+                    self.thumbs_due = Some(self.clock + 0.4);
+                    self.sfx(Sfx::UiTick);
+                } else {
+                    self.garage_drag = self.mouse.map(|m| (m, m));
+                }
+            }
+            (MouseButton::Right, false) => self.garage_drag = None,
+            _ => {}
+        }
+    }
+
+    /// Mouse wheel over a decal: bigger or smaller, or turned with Shift held.
+    fn wheel_decal(&mut self, dy: f32) -> bool {
+        let key = self.car_key();
+        let shift = self.mods.shift_key();
+        let adjust = |p: &mut decals::Placed| {
+            if shift {
+                p.angle += dy * 0.13;
+            } else {
+                p.size = (p.size * 1.12f32.powf(dy)).clamp(0.08, 2.5);
+            }
+        };
+        if let Some(DecalDrag::New(t) | DecalDrag::Move(_, t)) = self.decal_drag.as_mut() {
+            adjust(t);
+            if let Some(p) = self.decal_preview.as_mut() {
+                adjust(p);
+            }
+            return true;
+        }
+        if let Some(i) = self.decal_under_mouse() {
+            adjust(&mut self.decals.on_mut(&key)[i]);
+            self.decals.save();
+            self.thumbs_due = Some(self.clock + 0.6);
+            return true;
+        }
+        false
+    }
+
+    /// Key for the current car's setup.
 
     /// Key for the current car's setup.
     fn car_key(&self) -> String {
@@ -1350,6 +1600,8 @@ impl Game {
         self.vehicle = sim::Vehicle::new(&self.def, st.pos);
         self.vehicle.place(st.pos, st.rot);
         self.last_wheels = None;
+        self.showroom.retune(&self.def);
+        self.thumbs_due = Some(self.clock + 0.4);
         self.sfx(Sfx::UiTick);
         self.save_settings();
     }
@@ -1477,14 +1729,12 @@ impl Game {
         self.damage = Damage::default();
         self.vehicle.place(st.pos, st.rot);
         self.last_wheels = None;
+        self.showroom.set_car(&self.def);
         self.stage = Stage::new(&self.world, if self.demo.is_some() { None } else { save_file(self.stage_idx, &self.def) });
-        if self.demo.is_none() {
-            // a new engine to listen to
-            self.audio = None;
-            self.audio = audio::AudioEngine::new(&self.def);
-            if let (true, Some(a)) = (self.muted, self.audio.as_mut()) {
-                a.set_master(0.0);
-            }
+        // a new engine to listen to. The audio device stays open: closing it and opening a new
+        // one here (as this used to) stalled the game on Windows every time a car was picked.
+        if let Some(a) = self.audio.as_mut() {
+            a.set_car(&self.def);
         }
         if let Some(r) = self.renderer.as_mut() {
             r.set_car(&self.def);
@@ -1499,6 +1749,7 @@ impl Game {
         if let Some(r) = self.renderer.as_mut() {
             r.set_paint(PAINTS[self.paint].1);
         }
+        self.thumbs_due = Some(self.clock + 0.4);
         self.sfx(Sfx::UiTick);
         self.save_settings();
     }
@@ -2229,6 +2480,10 @@ impl Game {
     }
 
     fn frame(&mut self) {
+        if self.thumbs_due.is_some_and(|t| self.clock > t) {
+            self.thumbs_due = None;
+            self.draw_thumbs();
+        }
         let now = Instant::now();
         let dt = (now - self.last).as_secs_f32().min(0.05);
         self.last = now;
@@ -2456,14 +2711,58 @@ impl Game {
             }
         }
 
+        // ---- the garage: its own car on its own floor, and a camera that walks round it
+        let in_garage = self.screen == Screen::Garage;
+        let mut show = None;
+        if in_garage {
+            let knob = self.tuning.then_some(self.tune_sel);
+            let changed = knob != self.show_knob;
+            self.show_knob = knob;
+            show = Some(self.showroom.update(dt, knob, changed));
+            self.cam_init = true;
+        }
+
+        self.garage_view = show;
+        if show.is_some() {
+            self.drag_decal();
+        } else {
+            self.decal_drag = None;
+            self.decal_preview = None;
+            self.garage_drag = None;
+        }
+        if let Some(rx) = &self.decal_pick {
+            match rx.try_recv() {
+                Ok(f) => {
+                    self.decal_pick = None;
+                    if let Some(f) = f {
+                        self.import_decal(&f);
+                    }
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => self.decal_pick = None,
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        // the decals on show: the car's own, less one being moved, plus where the dragged one would go
+        let on_car: Vec<decals::Placed> = {
+            let moving = match self.decal_drag {
+                Some(DecalDrag::Move(i, _)) => Some(i),
+                _ => None,
+            };
+            let list = self.decals.on(&self.car_key());
+            list.iter().enumerate().filter(|(i, _)| Some(*i) != moving).map(|(_, p)| *p).chain(self.decal_preview).collect()
+        };
+        if let Some(r) = self.renderer.as_mut() {
+            r.set_decals(&decal_list(&on_car));
+        }
+
         // ---- camera: a slow orbit round the car behind the menus
-        let cam = if self.screen != Screen::Playing {
-            // in the garage the car sits closer, on the right, turning slowly
-            let garage = self.screen == Screen::Garage;
-            let a = self.clock * if garage { 0.25 } else { 0.12 } + 2.2;
-            let (r, side) = if garage && self.tuning { (7.4, -2.0) } else if garage { (6.0, -2.2) } else { (6.8, 1.6) };
+        let cam = if let Some((_, c)) = show {
+            c
+        } else if self.screen != Screen::Playing {
+            let a = self.clock * 0.12 + 2.2;
+            let (r, side) = (6.8, 1.6);
             let focus = state.pos + Vec3::Y * 0.55;
-            let mut eye = focus + Vec3::new(a.sin() * r, if garage { 1.2 } else { 1.5 }, a.cos() * r);
+            let mut eye = focus + Vec3::new(a.sin() * r, 1.5, a.cos() * r);
             eye.y = eye.y.max(self.world.height(eye.x, eye.z) + 0.5);
             self.cam_init = true;
             Camera { eye, target: focus + Vec3::new(a.cos(), 0.0, -a.sin()) * side, fov_y_deg: 46.0 }
@@ -2550,14 +2849,24 @@ impl Game {
                 paints: PAINTS.iter().map(|(n, c)| Paint { color: to_srgb(c.unwrap_or(self.def.body.color)), name: n.to_uppercase() }).collect(),
                 paint: self.paint,
                 row: self.garage_row,
+                decals: render::hud::DecalHud {
+                    count: self.decals.images.len(),
+                    max: decals::MAX_IMAGES,
+                    drag: match (self.decal_drag, self.decal_preview, self.mouse) {
+                        (Some(DecalDrag::New(t)), None, Some(m)) => Some((t.image, m.into())),
+                        _ => None,
+                    },
+                    hint: if self.decal_drag.is_some() { 2 } else if !self.tuning && self.mouse.is_some_and(|m| self.hit_at(m).is_none()) && self.decal_under_mouse().is_some() { 1 } else { 0 },
+                },
                 tune: self.tuning.then(|| {
                     let vals = self.tune();
                     // wheels and springs come in pairs: point at the one on the side we can see
+                    let st = show.map_or(state, |(s, _)| s);
                     let mut a = tuning::anchor(&self.def, self.tune_sel);
-                    if a.x * (state.rot.inverse() * (cam.eye - state.pos)).x < 0.0 {
+                    if a.x * (st.rot.inverse() * (cam.eye - st.pos)).x < 0.0 {
                         a.x = -a.x;
                     }
-                    let part = state.pos + state.rot * a;
+                    let part = st.pos + st.rot * a;
                     TuneHud {
                         car: split_car_name(&self.def.name).0.to_uppercase(),
                         rows: tuning::KNOBS
@@ -2682,6 +2991,7 @@ impl Game {
             r.set_hud_input(input.throttle, input.brake, input.steer);
             r.set_debug(self.debug);
             r.set_ui_blur(blur);
+            r.set_garage(in_garage);
             r.hud_mut().music = music;
             let hd = r.hud_mut();
             hd.mode = self.hud_mode;
@@ -2708,7 +3018,8 @@ impl Game {
         }
         self.mouse_hover();
         self.update_cursor();
-        (state, cam)
+        // in the garage the car to draw is the one standing in it
+        (show.map_or(state, |(s, _)| s), cam)
     }
 
     fn camera(&mut self, s: &VehicleState, dt: f32) -> Camera {
@@ -2783,6 +3094,17 @@ impl Game {
 
     /// Run the demo drive and save the picture.
     fn run_demo(&mut self, d: Demo) {
+        if let Some(f) = &d.decal {
+            // on the car's left door and bonnet, aimed at from outside
+            self.import_decal(std::path::Path::new(f));
+            let key = self.car_key();
+            for (o, dir, size) in [(Vec3::new(-3.0, 0.05, 0.0), Vec3::X, 0.75), (Vec3::new(0.0, 3.0, -1.2), Vec3::NEG_Y, 0.5)] {
+                if let Some((p, n)) = self.renderer.as_ref().and_then(|r| r.pick_body(o, dir)) {
+                    self.decals.on_mut(&key).push(decals::Placed { image: 0, pos: p.to_array(), normal: n.to_array(), angle: 0.0, size });
+                }
+            }
+            self.draw_thumbs();
+        }
         if let Some(v) = d.damage {
             self.damage = Damage { amount: v.x, angle: v.y, worst: 99.0, pull: if v.y.abs() > 0.3 { v.y.signum() } else { 0.0 }, stuck: 0.0 };
         }
@@ -2930,6 +3252,11 @@ impl ApplicationHandler for Game {
             }
             WindowEvent::CursorMoved { position, .. } => {
                 let p = Vec2::new(position.x as f32, position.y as f32);
+                if let (Some((start, last)), true) = (self.garage_drag, self.screen == Screen::Garage) {
+                    let d = p - last;
+                    self.showroom.turn(d.x, d.y);
+                    self.garage_drag = Some((start, p));
+                }
                 if let (true, Some(last), Some((start, dragged))) = (self.map.open, self.mouse, self.map.press) {
                     let moved = dragged || p.distance(start) > 5.0;
                     self.map.press = Some((start, moved));
@@ -2978,7 +3305,14 @@ impl ApplicationHandler for Game {
                     MouseScrollDelta::LineDelta(_, y) => y,
                     MouseScrollDelta::PixelDelta(p) => p.y as f32 / 40.0,
                 };
-                if self.screen == Screen::Garage && !self.tuning {
+                let over_car = self.screen == Screen::Garage && self.mouse.is_some_and(|m| self.hit_at(m).is_none() && m.x > self.window_size().0 * 0.42);
+                if over_car {
+                    // over the car: a decal grows, shrinks or turns, otherwise the view zooms
+                    if !self.tuning && self.wheel_decal(dy) {
+                    } else {
+                        self.showroom.zoom(dy);
+                    }
+                } else if self.screen == Screen::Garage && !self.tuning {
                     // the car list scrolls freely; picking is a click (or A / D)
                     if let Some(r) = self.renderer.as_mut() {
                         r.hud_mut().wheel += dy;
@@ -2993,6 +3327,11 @@ impl ApplicationHandler for Game {
                     };
                     self.command(c);
                 }
+            }
+            WindowEvent::MouseInput { state, button, .. } if self.screen == Screen::Garage => self.garage_mouse(button, state),
+            WindowEvent::DroppedFile(path) => {
+                // a picture dragged onto the window from the file manager joins the decals
+                self.import_decal(&path);
             }
             WindowEvent::MouseInput { state: ElementState::Pressed, button: MouseButton::Left, .. } if self.in_menus() => self.mouse_click(),
             WindowEvent::MouseInput { .. } if self.in_menus() => {}
@@ -3135,7 +3474,7 @@ fn main() {
             car = Some(a);
             continue;
         }
-        let d = demo.get_or_insert(Demo { money: 0, console: None, secs: 12.0, shot: "shot.png".into(), tod: 0, rain: false, camera: 0, speed: 24.0, weave: 0.0, look: Vec2::ZERO, menu: false, wander: 0.0, quality: None, hud: None, free: false, screen: None, at: None, stage: None, car: None, paint: None, mouse: None, damage: None, tune: None, detail: None, map: None, waypoint: None, music: false, net: None, server: None });
+        let d = demo.get_or_insert(Demo { money: 0, console: None, secs: 12.0, shot: "shot.png".into(), tod: 0, rain: false, camera: 0, speed: 24.0, weave: 0.0, look: Vec2::ZERO, menu: false, wander: 0.0, quality: None, hud: None, free: false, screen: None, at: None, stage: None, car: None, paint: None, mouse: None, damage: None, tune: None, setting: None, decal: None, detail: None, map: None, waypoint: None, music: false, net: None, server: None });
         let mut num = || it.next().and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.0);
         match a.as_str() {
             "--secs" => d.secs = num(),
@@ -3169,6 +3508,8 @@ fn main() {
                 d.screen = Some(Screen::Garage);
                 d.tune = Some(num() as usize);
             }
+            "--setting" => d.setting = Some(num() as i8),
+            "--decal" => d.decal = it.next(),
             "--stage" => d.stage = Some(num() as usize),
             "--car" => d.car = Some(num() as usize),
             "--paint" => d.paint = Some(num() as usize),

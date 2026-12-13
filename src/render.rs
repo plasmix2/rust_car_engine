@@ -23,6 +23,8 @@ pub mod hud;
 mod bridges;
 #[path = "render/nature.rs"]
 mod nature;
+#[path = "render/garage.rs"]
+pub mod garage;
 #[path = "render/pics.rs"]
 pub mod pics;
 #[path = "render/truck.rs"]
@@ -40,6 +42,9 @@ pub struct Camera {
     pub target: glam::Vec3,
     pub fov_y_deg: f32,
 }
+
+/// Towards the garage's ceiling lights (the shadows they cast fall a little behind and to the side).
+const GARAGE_LIGHT: Vec3 = Vec3::new(0.18, 1.0, 0.26);
 
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 /// Everything 3D renders to linear HDR; the post pass tone-maps it onto the window.
@@ -79,7 +84,16 @@ struct Globals {
     sea: [f32; 4],
     /// each window: crack origin (body space) and how cracked it is (>= 1 on a side or rear window = gone)
     glass: [[f32; 4]; car::GLASS_SLOTS],
+    /// decals on our car, three rows each: centre (body space) and width; normal and picture
+    /// layer (< 0: none); the picture's "right" along the panel
+    decals: [[f32; 4]; DECALS * 3],
 }
+
+/// Decals drawn on one car at a time.
+pub const DECALS: usize = 8;
+/// Pictures decals can use (layers of the decal texture), and their size.
+pub const DECAL_LAYERS: u32 = 16;
+pub const DECAL_PX: u32 = 256;
 
 /// Everything the globals bind group needs besides the shadow map, kept so a bigger shadow map
 /// can be made the first time a preset asks for it.
@@ -91,6 +105,7 @@ struct GlobalsRes {
     ground_view: wgpu::TextureView,
     base_view: wgpu::TextureView,
     rut_view: wgpu::TextureView,
+    decal_view: wgpu::TextureView,
 }
 
 impl GlobalsRes {
@@ -108,6 +123,7 @@ impl GlobalsRes {
                 wgpu::BindGroupEntry { binding: 5, resource: Res::TextureView(&self.ground_view) },
                 wgpu::BindGroupEntry { binding: 6, resource: Res::TextureView(&self.base_view) },
                 wgpu::BindGroupEntry { binding: 7, resource: Res::TextureView(&self.rut_view) },
+                wgpu::BindGroupEntry { binding: 8, resource: Res::TextureView(&self.decal_view) },
             ],
         })
     }
@@ -359,8 +375,23 @@ pub struct Renderer {
     car_color: [f32; 3],
     start: Instant,
     last_frame: Instant,
+    /// when a frame last reached the window (see `render`)
+    last_present: Instant,
     fps: f32,
     last_dt: f32,
+    /// the garage room, its props, and the one instance that draws them
+    garage_shell: GpuMesh,
+    garage_props: GpuMesh,
+    garage_inst: wgpu::Buffer,
+    garage: bool,
+    /// drawing a car picture: no menus or HUD on top
+    no_hud: bool,
+    decal_tex: wgpu::Texture,
+    /// the painted triangles of our car's body (body space), for sticking decals on
+    body_tris: Vec<[Vec3; 3]>,
+    decal_rows: [[f32; 4]; DECALS * 3],
+    /// stage pictures, car pictures and decal icons for the menus (see `pics`)
+    pics_tex: wgpu::Texture,
     /// frosted blur of the scene behind menus: current amount and where it is heading (0..1)
     ui_blur: [f32; 2],
 }
@@ -465,6 +496,18 @@ fn mesh_to_gpu(device: &wgpu::Device, mb: &MeshBuilder, label: &str) -> GpuMesh 
     }
 }
 
+/// The painted triangles of a body mesh.
+fn paint_tris(mb: &MeshBuilder) -> Vec<[Vec3; 3]> {
+    mb.idx
+        .chunks_exact(3)
+        .filter(|t| t.iter().all(|&i| {
+            let m = mb.verts[i as usize].col[3];
+            m < 0.5 || (m > 7.5 && m < 8.5)
+        }))
+        .map(|t| [0, 1, 2].map(|k| Vec3::from(mb.verts[t[k] as usize].pos)))
+        .collect()
+}
+
 fn inst_buf(device: &wgpu::Device, v: &[Instance], label: &str) -> (wgpu::Buffer, u32) {
     let data: &[Instance] = if v.is_empty() { &[Instance::new(Mat4::ZERO, [0.0; 4])] } else { v };
     (device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some(label), contents: bytemuck::cast_slice(data), usage: wgpu::BufferUsages::VERTEX }), v.len() as u32)
@@ -545,6 +588,7 @@ impl Renderer {
                 ent(5, fr, tex2d),
                 ent(6, vf, wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: false }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false }),
                 ent(7, vf, tex2d),
+                ent(8, fr, wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D2Array, multisampled: false }),
             ],
         });
         let tex = |label: &str, w: u32, h: u32, format: wgpu::TextureFormat, data: &[u8]| {
@@ -577,7 +621,18 @@ impl Renderer {
         let sky_samp = device.create_sampler(&wgpu::SamplerDescriptor { mag_filter: linear, min_filter: linear, address_mode_u: wgpu::AddressMode::Repeat, address_mode_v: wgpu::AddressMode::Repeat, ..Default::default() });
         let cmp_samp = device.create_sampler(&wgpu::SamplerDescriptor { mag_filter: linear, min_filter: linear, compare: Some(wgpu::CompareFunction::LessEqual), ..Default::default() });
         let lin_clamp = device.create_sampler(&wgpu::SamplerDescriptor { mag_filter: linear, min_filter: linear, ..Default::default() });
-        let globals_res = GlobalsRes { bgl, sky_view, sky_samp, cmp_samp, ground_view, base_view, rut_view };
+        let decal_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("decals"),
+            size: wgpu::Extent3d { width: DECAL_PX, height: DECAL_PX, depth_or_array_layers: DECAL_LAYERS },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let decal_view = decal_tex.create_view(&wgpu::TextureViewDescriptor { dimension: Some(wgpu::TextureViewDimension::D2Array), ..Default::default() });
+        let globals_res = GlobalsRes { bgl, sky_view, sky_samp, cmp_samp, ground_view, base_view, rut_view, decal_view };
         let bind_groups = vec![globals_res.bind_group(&device, &globals_buf, &shadow_all), globals_res.bind_group(&device, &globals_buf, &shadow_all2)];
         let bgl = &globals_res.bgl;
         let light_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("light bgl"), entries: &[ent(0, wgpu::ShaderStages::VERTEX, uni)] });
@@ -610,7 +665,7 @@ impl Renderer {
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
                 format: wgpu::TextureFormat::Rgba8Unorm,
-                usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
                 view_formats: &[],
             },
             wgpu::util::TextureDataOrder::LayerMajor,
@@ -779,7 +834,9 @@ impl Renderer {
         });
         // ---- geometry
         loading("BUILDING THE CAR", 0.52);
-        let body = mesh_to_gpu(&device, &car::build_body(car), "body");
+        let body_mb = car::build_body(car);
+        let body_tris = paint_tris(&body_mb);
+        let body = mesh_to_gpu(&device, &body_mb, "body");
         let glass = mesh_to_gpu(&device, &car::build_glass(car), "glass");
         let interior = mesh_to_gpu(&device, &car::build_interior(car), "interior");
         let lightpod = mesh_to_gpu(&device, &car::build_lightpod(car), "lightpod");
@@ -796,6 +853,9 @@ impl Renderer {
         let shard_inst = device.create_buffer(&wgpu::BufferDescriptor { label: Some("shards"), size: (MAX_SHARDS * std::mem::size_of::<Instance>()) as u64, usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
         let stone_inst = device.create_buffer(&wgpu::BufferDescriptor { label: Some("stones"), size: (MAX_STONES * std::mem::size_of::<Instance>()) as u64, usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
         let post = mesh_to_gpu(&device, &geom::build_post(), "post");
+        let garage_shell = mesh_to_gpu(&device, &garage::place(garage::build_shell()), "garage");
+        let garage_props = mesh_to_gpu(&device, &garage::place(garage::build_props()), "garage props");
+        let garage_inst = inst_buf(&device, &[Instance::new(Mat4::IDENTITY, [1.0; 4])], "garage inst").0;
         let gate = mesh_to_gpu(&device, &nature::build_gate(), "gate");
         let structures_mb = nature::build_structures(world);
         let structures = mesh_to_gpu(&device, &structures_mb, "structures");
@@ -939,6 +999,16 @@ impl Renderer {
             car_color: car.body.color,
             start: Instant::now(),
             last_frame: Instant::now(),
+            last_present: Instant::now(),
+            garage_shell,
+            garage_props,
+            garage_inst,
+            garage: false,
+            no_hud: false,
+            body_tris,
+            decal_tex,
+            decal_rows: [[0.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, -1.0], [0.0; 4]].repeat(DECALS).try_into().unwrap(),
+            pics_tex,
             fps: 60.0,
             last_dt: 1.0 / 60.0,
             ui_blur: [0.0; 2],
@@ -1006,6 +1076,116 @@ impl Renderer {
         self.config.height = h;
         self.surface.configure(&self.device, &self.config);
         self.rebuild_targets();
+    }
+
+    /// Show the garage (and none of the stage) around the car, which must then stand in it (see
+    /// [`garage::ORIGIN`]).
+    pub fn set_garage(&mut self, on: bool) {
+        self.garage = on;
+    }
+
+    /// Draw the car `s` in the garage, seen from `cam`, as menu picture `slot` (see `pics`).
+    pub fn draw_thumb(&mut self, slot: usize, s: &VehicleState, cam: &Camera) {
+        let (tw, th) = (pics::THUMB_W, pics::THUMB_H);
+        let saved = (self.config.width, self.config.height, self.ui_blur, self.garage, self.scale);
+        // drawn at twice the size and shrunk, for smooth edges whatever the preset
+        self.config.width = tw * 2;
+        self.config.height = th * 2;
+        self.ui_blur = [0.0; 2];
+        self.garage = true;
+        self.no_hud = true;
+        self.scale = 1.0;
+        self.rebuild_targets();
+        let (_, _, px) = self.capture(s, cam);
+        (self.config.width, self.config.height, self.ui_blur, self.garage, self.scale) = saved;
+        self.no_hud = false;
+        self.rebuild_targets();
+        let mut out = vec![0u8; (tw * th * 4) as usize];
+        let src_w = (tw * 2) as usize;
+        for y in 0..th as usize {
+            for x in 0..tw as usize {
+                for c in 0..3 {
+                    let at = |dx: usize, dy: usize| px[((2 * y + dy) * src_w + 2 * x + dx) * 4 + c] as u32;
+                    out[(y * tw as usize + x) * 4 + c] = ((at(0, 0) + at(1, 0) + at(0, 1) + at(1, 1) + 2) / 4) as u8;
+                }
+                out[(y * tw as usize + x) * 4 + 3] = 255;
+            }
+        }
+        let (x, y) = pics::thumb_at(slot);
+        self.put_pic(x, y, tw, th, &out);
+    }
+
+    /// Where a ray (body space) first meets our car's paint: the point and the panel's outward normal.
+    pub fn pick_body(&self, o: Vec3, d: Vec3) -> Option<(Vec3, Vec3)> {
+        let mut best: Option<(f32, Vec3)> = None;
+        for [a, b, c] in &self.body_tris {
+            let (e1, e2) = (*b - *a, *c - *a);
+            let p = d.cross(e2);
+            let det = e1.dot(p);
+            if det.abs() < 1e-9 {
+                continue;
+            }
+            let inv = 1.0 / det;
+            let t0 = o - *a;
+            let u = t0.dot(p) * inv;
+            if !(0.0..=1.0).contains(&u) {
+                continue;
+            }
+            let q = t0.cross(e1);
+            let v = d.dot(q) * inv;
+            if v < 0.0 || u + v > 1.0 {
+                continue;
+            }
+            let t = e2.dot(q) * inv;
+            if t > 0.0 && best.is_none_or(|(bt, _)| t < bt) {
+                let mut n = e1.cross(e2).normalize_or_zero();
+                if n.dot(d) > 0.0 {
+                    n = -n;
+                }
+                best = Some((t, n));
+            }
+        }
+        best.map(|(t, n)| (o + d * t, n))
+    }
+
+    /// Picture `layer` for decals: DECAL_PX square, RGBA (sRGB).
+    pub fn set_decal_image(&mut self, layer: usize, rgba: &[u8]) {
+        if layer as u32 >= DECAL_LAYERS || rgba.len() != (DECAL_PX * DECAL_PX * 4) as usize {
+            return;
+        }
+        self.queue.write_texture(
+            wgpu::TexelCopyTextureInfo { texture: &self.decal_tex, mip_level: 0, origin: wgpu::Origin3d { x: 0, y: 0, z: layer as u32 }, aspect: wgpu::TextureAspect::All },
+            rgba,
+            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(DECAL_PX * 4), rows_per_image: None },
+            wgpu::Extent3d { width: DECAL_PX, height: DECAL_PX, depth_or_array_layers: 1 },
+        );
+    }
+
+    /// The decals on our car: (centre, normal, right along the panel, width, picture layer), body space.
+    pub fn set_decals(&mut self, list: &[(Vec3, Vec3, Vec3, f32, usize)]) {
+        for k in 0..DECALS {
+            self.decal_rows[k * 3 + 1][3] = -1.0;
+        }
+        for (k, (c, n, t, size, layer)) in list.iter().take(DECALS).enumerate() {
+            self.decal_rows[k * 3] = [c.x, c.y, c.z, *size];
+            self.decal_rows[k * 3 + 1] = [n.x, n.y, n.z, *layer as f32];
+            self.decal_rows[k * 3 + 2] = [t.x, t.y, t.z, 0.0];
+        }
+    }
+
+    /// A decal's picture as menu icon `slot`: ICON x ICON RGBA, see-through parts on the dark of the menus.
+    pub fn set_icon(&mut self, slot: usize, rgba: &[u8]) {
+        let (x, y) = pics::icon_at(slot);
+        self.put_pic(x, y, pics::ICON, pics::ICON, rgba);
+    }
+
+    fn put_pic(&self, x: u32, y: u32, w: u32, h: u32, rgba: &[u8]) {
+        self.queue.write_texture(
+            wgpu::TexelCopyTextureInfo { texture: &self.pics_tex, mip_level: 0, origin: wgpu::Origin3d { x, y, z: 0 }, aspect: wgpu::TextureAspect::All },
+            rgba,
+            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(w * 4), rows_per_image: None },
+            wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+        );
     }
 
     fn rebuild_targets(&mut self) {
@@ -1181,7 +1361,9 @@ impl Renderer {
     /// Swap in a different car: its meshes, proportions and HUD details.
     pub fn set_car(&mut self, car: &CarDef) {
         let d = &self.device;
-        self.body = mesh_to_gpu(d, &car::build_body(car), "body");
+        let body_mb = car::build_body(car);
+        self.body_tris = paint_tris(&body_mb);
+        self.body = mesh_to_gpu(d, &body_mb, "body");
         self.glass = mesh_to_gpu(d, &car::build_glass(car), "glass");
         self.interior = mesh_to_gpu(d, &car::build_interior(car), "interior");
         self.lightpod = mesh_to_gpu(d, &car::build_lightpod(car), "lightpod");
@@ -1226,21 +1408,28 @@ impl Renderer {
             return;
         }
         self.step_effects(s);
+        // After the game thread stalls (a long frame, a dragged window, a GPU hiccup) the swap
+        // chain on Windows can stop handing out images: every acquire then waits out its timeout,
+        // the game crawls and nothing changes until a resize sets the surface up again. Set it up
+        // again ourselves, the same way, after any long gap and whenever an acquire fails.
+        if self.last_present.elapsed().as_secs_f32() > 0.5 {
+            self.surface.configure(&self.device, &self.config);
+        }
         let frame = match self.surface.get_current_texture() {
             Ok(f) => f,
-            Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
+            Err(wgpu::SurfaceError::OutOfMemory) => panic!("GPU out of memory"),
+            Err(_) => {
                 self.surface.configure(&self.device, &self.config);
+                self.last_present = Instant::now();
                 return;
             }
-            Err(wgpu::SurfaceError::Timeout) => return,
-            Err(wgpu::SurfaceError::OutOfMemory) => panic!("GPU out of memory"),
-            Err(_) => return,
         };
         let view = frame.texture.create_view(&Default::default());
         let cmd = self.record(&view, s, cam);
         self.queue.submit([cmd]);
         let subopt = frame.suboptimal;
         frame.present();
+        self.last_present = Instant::now();
         if subopt {
             self.surface.configure(&self.device, &self.config);
         }
@@ -1539,8 +1728,7 @@ impl Renderer {
     }
 
     /// Orthographic light matrix covering a disc of radius `r` around `c`, snapped to whole texels.
-    fn light_matrix(&self, c: Vec3, r: f32) -> Mat4 {
-        let d = self.sun;
+    fn light_matrix(&self, d: Vec3, c: Vec3, r: f32) -> Mat4 {
         let x = Vec3::Y.cross(d).normalize();
         let y = d.cross(x);
         let texel = 2.0 * r / self.quality.shadow_px as f32;
@@ -1561,10 +1749,12 @@ impl Renderer {
         let proj = proj_infinite_reverse(cam.fov_y_deg.to_radians(), w / h, 0.1);
         let view = look_at(cam.eye, cam.target);
         let vp = proj * view;
-        let sun = self.sun;
+        // in the garage the "sun" is the bank of ceiling lights, nearly straight overhead
+        let in_garage = self.garage;
+        let sun = if in_garage { GARAGE_LIGHT.normalize() } else { self.sun };
         let time = self.start.elapsed().as_secs_f32();
         let look = (cam.target - cam.eye).normalize_or_zero();
-        let csm = [self.light_matrix(s.pos + look * SHADOW_R[0] * 0.35, SHADOW_R[0]), self.light_matrix(cam.eye + look * SHADOW_R[1] * 0.75, SHADOW_R[1])];
+        let csm = [self.light_matrix(sun, s.pos + look * SHADOW_R[0] * 0.35, SHADOW_R[0]), self.light_matrix(sun, cam.eye + look * SHADOW_R[1] * 0.75, SHADOW_R[1])];
         for k in 0..2 {
             self.queue.write_buffer(&self.light_bufs[k], 0, bytemuck::bytes_of(&LightU { vp: csm[k].to_cols_array_2d(), time: [time, 0.0, 0.0, 0.0] }));
         }
@@ -1607,6 +1797,26 @@ impl Renderer {
             qual2: [self.quality.view, self.quality.soft_shadows as u8 as f32, self.scale, self.quality.bloom_boost as u8 as f32],
             sea: [crate::world::SEA_LEVEL, self.sea, 0.0, 0.0],
             glass: self.glass_state.map(|g| [g.origin.x, g.origin.y, g.origin.z, g.crack]),
+            decals: self.decal_rows,
+        };
+        let globals = if in_garage {
+            // indoors: no weather, no fog, no sky; even light from above and a dark floor below
+            Globals {
+                sun_color: [3.1, 3.0, 2.85, 0.0],
+                amb_up: [0.85, 0.85, 0.9, 0.0],
+                amb_down: [0.22, 0.21, 0.2, 0.0],
+                car_color: [self.car_color[0], self.car_color[1], self.car_color[2], 0.0],
+                shadow_c: [hw0, hl0, self.tire_r, 0.0],
+                wx: [0.0; 4],
+                patch_c: [0.0; 4],
+                lamp_p: [0.0; 4],
+                lamp_d: lamp_dir.extend(0.0).to_array(),
+                mot: [0.0; 4],
+                sea: [crate::world::SEA_LEVEL, 0.0, 1.0, 0.0],
+                ..globals
+            }
+        } else {
+            globals
         };
         self.queue.write_buffer(&self.globals_buf, 0, bytemuck::bytes_of(&globals));
 
@@ -1675,7 +1885,11 @@ impl Renderer {
         self.hud.quality.clear();
         let (qn, pct) = (self.preset.name().to_uppercase(), self.render_percent());
         let _ = std::fmt::Write::write_fmt(&mut self.hud.quality, format_args!("{qn}  {pct}%"));
-        self.hud.build(s, now_dt, w, h, self.fps);
+        if self.no_hud {
+            self.hud.b.verts.clear();
+        } else {
+            self.hud.build(s, now_dt, w, h, self.fps);
+        }
         for u in self.hud.b.take_uploads() {
             self.queue.write_texture(
                 wgpu::TexelCopyTextureInfo { texture: &self.atlas_tex, mip_level: 0, origin: wgpu::Origin3d { x: u.x, y: u.y, z: 0 }, aspect: wgpu::TextureAspect::All },
@@ -1725,6 +1939,10 @@ impl Renderer {
             draw(&mut pass, &self.body, &self.car_inst, 0..1);
             draw(&mut pass, &self.wheel, &self.car_inst, 1..5);
             draw(&mut pass, &self.flap, &self.car_inst, 6..n_flaps);
+            if in_garage {
+                draw(&mut pass, &self.garage_props, &self.garage_inst, 0..1);
+                continue;
+            }
             if np > 0 {
                 draw(&mut pass, &self.body, &self.player_inst, 0..np);
                 draw(&mut pass, &self.wheel, &self.player_inst, np..np * 5);
@@ -1772,17 +1990,26 @@ impl Renderer {
                 draw(&mut pass, &self.interior_lite, &self.car_inst, 0..1);
             }
             draw(&mut pass, &self.steering, &self.car_inst, 5..6);
-            if self.night() > 0.3 {
+            if self.night() > 0.3 && !in_garage {
                 draw(&mut pass, &self.lightpod, &self.car_inst, 0..1);
             }
             draw(&mut pass, &self.wheel, &self.car_inst, 1..5);
-            if np > 0 {
+            if in_garage {
+                draw(&mut pass, &self.garage_shell, &self.garage_inst, 0..1);
+                draw(&mut pass, &self.garage_props, &self.garage_inst, 0..1);
+                pass.set_pipeline(&pp.glass);
+                draw(&mut pass, &self.glass, &self.car_inst, 0..1);
+            }
+            if np > 0 && !in_garage {
                 draw(&mut pass, &self.body, &self.player_inst, 0..np);
                 draw(&mut pass, &self.wheel, &self.player_inst, np..np * 5);
                 if self.night() > 0.3 {
                     draw(&mut pass, &self.lightpod, &self.player_inst, 0..np);
                 }
             }
+            if in_garage {
+                // the rest of this pass is the outside world
+            } else {
             draw(&mut pass, &self.post, &self.posts.0, 0..self.posts.1);
             draw(&mut pass, &self.gate, &self.gates.0, 0..self.gates.1);
             draw(&mut pass, &self.structures, &self.world_inst.0, 0..self.world_inst.1);
@@ -1844,6 +2071,7 @@ impl Renderer {
             if fx.rain > 0.02 {
                 pass.set_pipeline(&pp.rain);
                 pass.draw(0..(RAIN_DROPS as f32 * fx.rain) as u32 * 6, 0..1);
+            }
             }
         }
 
