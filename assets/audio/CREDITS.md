@@ -105,11 +105,12 @@ Saved as 44.1 kHz stereo Ogg Vorbis, loudness-normalised.
 
 ### Music
 
-`nuke/music.ogg` is **"Dream Raid (Cinematic Action Soundtrack)"** by **Matthew Pablo**
-([matthewpablo.com](http://www.matthewpablo.com)), from
+`nuke/music.ogg` and `nuke/outro.ogg` are from **"Dream Raid (Cinematic Action Soundtrack)"** by
+**Matthew Pablo** ([matthewpablo.com](http://www.matthewpablo.com)), from
 [OpenGameArt](https://opengameart.org/content/dream-raid-cinematic-action-soundtrack), licensed
-[CC-BY 3.0](https://creativecommons.org/licenses/by/3.0/). We used Part I from 24.4 s to 51.4 s, faded
-and normalised. The game's credits must keep this attribution.
+[CC-BY 3.0](https://creativecommons.org/licenses/by/3.0/). `music.ogg` is Part I from 10.0 s to 55.6 s
+(its big hit lands on the rocket's impact); `outro.ogg` is Part I from 142.5 s to 150.5 s. Both faded and
+normalised. The game's credits must keep this attribution.
 
 ### Effects
 
@@ -126,3 +127,14 @@ All from [Freesound](https://freesound.org), released under
 | `nuke/boom.ogg` | [Massive Explosion](https://freesound.org/s/741175/) | qubodup | whole |
 | `nuke/whoosh.ogg` | [Cinematic Woosh SFX-003.wav](https://freesound.org/s/648536/) | AudioPapkin | whole |
 | `nuke/debris.ogg` | [Explosion and Rubble/Debris](https://freesound.org/s/132929/) | (deleted Freesound user 1887925) | whole |
+| `nuke/charge.ogg` | [Laser Charge Up (Stronger)](https://freesound.org/s/592573/) | magnuswaker | whole |
+| `nuke/beam.ogg` | [Futuristic Beam.wav](https://freesound.org/s/367309/) | PRIM_ORDial | 0–3.4 s |
+| `nuke/portal.ogg` | [Black Portal - Dark Dimension Rift](https://freesound.org/s/657653/) | LilMati | whole |
+| `nuke/hum.ogg` | [evil space ship warp core hum loop](https://freesound.org/s/861430/) | qubodup | whole, faded |
+| `nuke/rocket.ogg` | [Missile Strike.wav](https://freesound.org/s/570690/) | BaDoink | 0–18 s |
+| `nuke/zap.ogg` | [Electricity](https://freesound.org/s/398274/) | FlashTrauma | whole |
+| `nuke/crackle.ogg` | [Long Crackle 04.wav](https://freesound.org/s/582631/) | ironcross32 | whole |
+| `nuke/implode.ogg` | [oddworld_ReverseBang.wav](https://freesound.org/s/75329/) | Oddworld | whole |
+| `nuke/birth.ogg` | [Energy Blast](https://freesound.org/s/369516/) | Kinoton | whole |
+| `nuke/void.ogg` | [Black Hole.mp3](https://freesound.org/s/232302/) | tec_studio | 2–19 s |
+| `nuke/warp.ogg` | [Fast Warp In](https://freesound.org/s/735062/) | GammaGool | whole |

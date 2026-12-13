@@ -6,26 +6,50 @@ use super::dsp::*;
 /// Every clip, by file name.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Clip {
-    /// the orchestral cue: its first big hit lands on the detonation
+    /// the orchestral cue: its big hit lands on the rocket's impact
     Music = 0,
-    /// a rising swell that ends in a blast, timed to the detonation
+    /// a rising swell that ends in a blast, timed to the impact
     Riser,
     /// one arming beep
     Beep,
-    /// a sub-bass drop for the flash
+    /// a sub-bass drop
     Flash,
     /// ears ringing after the flash
     Ringing,
-    /// the long low roll of a distant nuclear blast
+    /// a long low roll, far off
     Rumble,
-    /// the blast arriving with the shockwave
+    /// the big explosion
     Boom,
-    /// air rushing past ahead of the shockwave
+    /// air rushing past
     Whoosh,
-    /// rubble and debris coming down
+    /// rubble coming down
     Debris,
+    /// the targeting laser charging
+    Charge,
+    /// the laser firing into the sky
+    Beam,
+    /// the rift tearing open
+    Portal,
+    /// the core's hum
+    Hum,
+    /// the rocket screaming down
+    Rocket,
+    /// electricity
+    Zap,
+    /// a crackle of lightning
+    Crackle,
+    /// the storm sucked into a point
+    Implode,
+    /// the black hole born
+    Birth,
+    /// the black hole's drone
+    Void,
+    /// pulled through the horizon
+    Warp,
+    /// the closing chord as the world comes back
+    Outro,
 }
-pub const CLIPS: [(Clip, &str); 9] = [
+pub const CLIPS: [(Clip, &str); 21] = [
     (Clip::Music, "music"),
     (Clip::Riser, "riser"),
     (Clip::Beep, "beep"),
@@ -35,6 +59,18 @@ pub const CLIPS: [(Clip, &str); 9] = [
     (Clip::Boom, "boom"),
     (Clip::Whoosh, "whoosh"),
     (Clip::Debris, "debris"),
+    (Clip::Charge, "charge"),
+    (Clip::Beam, "beam"),
+    (Clip::Portal, "portal"),
+    (Clip::Hum, "hum"),
+    (Clip::Rocket, "rocket"),
+    (Clip::Zap, "zap"),
+    (Clip::Crackle, "crackle"),
+    (Clip::Implode, "implode"),
+    (Clip::Birth, "birth"),
+    (Clip::Void, "void"),
+    (Clip::Warp, "warp"),
+    (Clip::Outro, "outro"),
 ];
 impl Clip {
     pub fn from_u8(i: u8) -> Option<Clip> {
@@ -120,7 +156,7 @@ impl Player {
             return;
         }
         // a new scene starts at full level
-        if c == Clip::Music || c == Clip::Riser {
+        if c == Clip::Music || c == Clip::Riser || c == Clip::Outro {
             self.level = 1.0;
             self.fade_rate = 0.0;
         }

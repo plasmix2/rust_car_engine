@@ -343,32 +343,30 @@ struct Damage {
     stuck: f32,
 }
 
-/// The Doomsday going off, ours or another player's: the cutscene's clock and where it happens.
+/// The Doomsday's strike, ours or another player's: the cutscene's clock and where it happens.
 struct NukeScene {
-    /// seconds since it was armed, real time
+    /// seconds since it was called in, real time
     t: f32,
-    /// ground zero
-    origin: Vec3,
-    /// the way the bomb car was heading when armed
-    fwd: Vec3,
-    /// our own warhead (our car goes with it)
+    /// where the core rises, the way the truck was heading, how big it is all drawn
+    site: render::blast::Site,
+    /// our own truck called it in
     ours: bool,
-    /// the other player who set it off
+    /// the other player who called it in
     by: Option<net::PlayerId>,
     /// title card's line underneath
     sub: String,
-    /// our car is close enough to be wrecked
-    wrecked: bool,
-    /// sound cues already played (bits)
-    cues: u32,
+    /// sound cues already played, and things already done (bits)
+    cues: u64,
 }
 
 /// F pressed this many times in quick succession sets the Doomsday's warhead off.
 const NUKE_TAPS: usize = 3;
 /// ... within this many seconds.
 const NUKE_TAP_WINDOW: f32 = 1.6;
-/// Arming beeps before the flash (seconds into the cutscene): closer and closer together.
-const NUKE_BEEPS: [f32; 13] = [0.0, 0.5, 0.92, 1.27, 1.56, 1.79, 1.98, 2.13, 2.25, 2.35, 2.43, 2.50, 2.555];
+/// The cue that drops everything into silence; the ones before it are skippable.
+const NUKE_CUE_STOP: u32 = 30;
+/// Arming beeps before the laser fires (seconds into the cutscene): closer and closer together.
+const NUKE_BEEPS: [f32; 11] = [0.0, 0.42, 0.78, 1.07, 1.31, 1.5, 1.66, 1.79, 1.9, 1.99, 2.07];
 
 struct Game {
     def: CarDef,
@@ -2213,33 +2211,36 @@ impl Game {
         }
     }
 
-    /// Our warhead is armed: the cutscene starts, and the room hears about it.
+    /// The strike is called in: the cutscene starts, and the room hears about it.
     fn arm_nuke(&mut self, victim: Option<net::PlayerId>) {
         if self.nuke.is_some() {
             return;
         }
         let st = self.vehicle.state();
         let fwd = st.rot * Vec3::NEG_Z;
-        // where the car will be when it goes off (it rolls on a little in slow motion)
-        let p = st.pos + st.vel * render::blast::ARM * 0.12;
-        let origin = Vec3::new(p.x, self.world.height(p.x, p.z), p.z);
+        // the core rises in the middle of the map, or no more than 900 m from us on a big one
+        let here = Vec2::new(st.pos.x, st.pos.z);
+        let at = if here.length() > 900.0 { here * (1.0 - 900.0 / here.length()) } else { Vec2::ZERO };
+        let origin = Vec3::new(at.x, self.world.height(at.x, at.y), at.y);
         let who = victim.and_then(|v| self.net.bodies().into_iter().find(|b| b.0 == v).map(|b| b.1.name.to_uppercase()));
         let sub = match who {
             Some(n) => format!("{n} NEVER SAW IT COMING"),
-            None => "50 KILOTONS  \u{00b7}  ONE VERY BAD DAY".into(),
+            None => "THE SKY FELL IN  \u{00b7}  THE GROUND FELL OUT".into(),
         };
-        self.nuke = Some(NukeScene { t: 0.0, origin, fwd, ours: true, by: None, sub, wrecked: true, cues: 0 });
+        let site = render::blast::Site::new(origin, fwd, self.world.half());
+        self.nuke = Some(NukeScene { t: 0.0, site, ours: true, by: None, sub, cues: 0 });
         self.nuke_taps.clear();
         self.net.nuke(origin, fwd);
         self.cutscene_starts();
     }
 
-    /// Someone else's warhead went off where we can see it.
+    /// Someone else called a strike in where we can see it.
     fn watch_nuke(&mut self, by: net::PlayerId, name: &str, pos: Vec3, fwd: Vec3) {
         if self.nuke.is_some() || self.screen != Screen::Playing || pos.distance(self.vehicle.state().pos) > render::blast::SEEN_RADIUS {
             return;
         }
-        self.nuke = Some(NukeScene { t: 0.0, origin: pos, fwd, ours: false, by: Some(by), sub: format!("{} WENT NUCLEAR", name.to_uppercase()), wrecked: false, cues: 0 });
+        let site = render::blast::Site::new(pos, fwd, self.world.half());
+        self.nuke = Some(NukeScene { t: 0.0, site, ours: false, by: Some(by), sub: format!("{} OPENED A BLACK HOLE", name.to_uppercase()), cues: 0 });
         self.cutscene_starts();
     }
 
@@ -2254,45 +2255,64 @@ impl Game {
         }
     }
 
-    /// Enter / Space / Esc: straight to the fade out (once the flash has happened).
+    /// Enter / Space / Esc: straight to the dark (once the strike is on its way).
     fn skip_nuke(&mut self) {
+        use render::blast::{BLACK, CALL};
         let Some(n) = self.nuke.as_mut() else { return };
-        let end = render::blast::LENGTH - 1.6;
-        if n.t > render::blast::ARM + 0.4 && n.t < end {
-            n.t = end;
-            // the cues in between are skipped, the fade out is not
-            n.cues = !0 >> 1;
-            if let Some(a) = self.audio.as_mut() {
-                a.cine_stop(1.4);
-            }
+        if n.t > CALL + 0.4 && n.t < BLACK - 0.6 {
+            n.t = BLACK - 0.6;
+            // the cues in between are skipped; the fall into silence and the way back are not
+            n.cues |= (1u64 << NUKE_CUE_STOP) - 1;
         }
     }
 
-    /// Advance the cutscene by `dt` real seconds: play its sounds, wreck what the blast reaches, and
-    /// at the end put cars back on the road. Returns this moment of it, if one is playing.
+    /// Advance the cutscene by `dt` real seconds: play its sounds, pull us in, and put us back on
+    /// the road once it is dark. Returns this moment of it, if one is playing.
     fn nuke_step(&mut self, dt: f32) -> Option<render::blast::Frame> {
         use audio::cine::Clip;
-        use render::blast::{ARM, LENGTH};
+        use render::blast::*;
         let st = self.vehicle.state();
         let n = self.nuke.as_mut()?;
         n.t += dt;
         let t = n.t;
-        // the bomb car while arming: ours, or theirs as the room last showed it
-        let (car, rot) = if n.ours {
+        // the truck: ours, or theirs as the room last showed it
+        let (bomb, bomb_rot) = if n.ours {
             (st.pos, st.rot)
         } else {
             match n.by.and_then(|id| self.net.bodies().into_iter().find(|b| b.0 == id)) {
                 Some((_, _, snap)) => snap.pose(),
-                None => (n.origin + Vec3::Y * 0.8, Quat::from_rotation_arc(Vec3::NEG_Z, Vec3::new(n.fwd.x, 0.0, n.fwd.z).normalize_or(Vec3::NEG_Z))),
+                None => (n.site.o + Vec3::Y * 0.8, Quat::from_rotation_arc(Vec3::NEG_Z, n.site.fwd)),
             }
         };
         let world = &self.world;
-        let f = render::blast::frame(t, n.origin, car, rot, n.fwd, world.half(), &|x, z| world.height(x, z));
+        let site = n.site;
+        let f = frame(t, &site, bomb, bomb_rot, st.pos, st.rot, world.half(), &|x, z| world.height(x, z));
         // sound: one bit per cue, so each plays once
-        // the shockwave reaches the camera of the first wide shot: that is when the boom lands
-        let shock_at = if f.blast_t >= 0.0 { ARM + (f.eye.distance(n.origin) / (render::blast::SHOCK_SPEED * render::blast::scale_for(world.half()))).min(5.0) } else { f32::MAX };
-        let mut cues: Vec<(f32, u32)> = vec![(0.0, 0), (ARM, 1), (shock_at - 0.65, 2), (shock_at, 3), (shock_at + 1.4, 4), (9.45, 5), (LENGTH - 1.6, 6)];
-        cues.extend(NUKE_BEEPS.iter().enumerate().map(|(i, b)| (*b, 7 + i as u32)));
+        let mut cues: Vec<(f32, u32)> = vec![
+            (0.0, 0),
+            (1.1, 1),
+            (BEAM, 2),
+            (PORTAL - 0.3, 3),
+            (3.6, 4),
+            (RISE - 0.5, 5),
+            (IMPACT - 2.6, 6),
+            (IMPACT, 7),
+            (IMPACT + 1.2, 8),
+            (19.5, 9),
+            (21.8, 10),
+            (24.0, 11),
+            (26.0, 12),
+            (27.2, 13),
+            (COLLAPSE - 1.55, 14),
+            (HOLE, 15),
+            (HOLE + 0.3, 16),
+            (PULL, 17),
+            (41.0, 18),
+            (BLACK - 1.2, 19),
+            (BLACK - 0.25, NUKE_CUE_STOP),
+            (RESTORE - 0.4, NUKE_CUE_STOP + 1),
+        ];
+        cues.extend(NUKE_BEEPS.iter().enumerate().map(|(i, b)| (*b, 40 + i as u32)));
         for (at, bit) in cues {
             if t < at || n.cues & (1 << bit) != 0 {
                 continue;
@@ -2303,45 +2323,68 @@ impl Game {
                 0 => {
                     a.cine_duck(0.8);
                     a.cine(Clip::Music, 1.0);
-                    a.cine(Clip::Riser, 0.8);
                 }
-                1 => {
+                1 => a.cine(Clip::Charge, 0.9),
+                2 => {
+                    a.cine(Clip::Beam, 1.1);
+                    a.cine(Clip::Flash, 0.5);
+                }
+                3 => a.cine(Clip::Portal, 1.2),
+                4 => a.cine(Clip::Rocket, 1.0),
+                5 => {
+                    a.cine(Clip::Hum, 0.9);
+                    a.cine(Clip::Rumble, 0.5);
                     a.cine_duck(1.0);
-                    a.cine(Clip::Flash, 1.3);
-                    a.cine(Clip::Ringing, 0.4);
-                    a.cine(Clip::Rumble, 1.1);
                 }
-                2 => a.cine(Clip::Whoosh, 1.0),
-                3 => a.cine(Clip::Boom, 1.5),
-                4 => a.cine(Clip::Debris, 0.8),
-                5 => a.cine(Clip::Whoosh, 0.4),
-                6 => a.cine_stop(2.4),
+                6 => a.cine(Clip::Riser, 0.6),
+                7 => {
+                    a.cine(Clip::Boom, 1.5);
+                    a.cine(Clip::Flash, 1.3);
+                    a.cine(Clip::Ringing, 0.3);
+                    a.cine(Clip::Zap, 0.8);
+                }
+                8 => a.cine(Clip::Whoosh, 0.8),
+                9 | 11 => a.cine(Clip::Crackle, 0.8),
+                10 | 13 => a.cine(Clip::Zap, 0.6),
+                12 => a.cine(Clip::Debris, 0.6),
+                14 => a.cine(Clip::Implode, 1.2),
+                15 => {
+                    a.cine(Clip::Birth, 1.2);
+                    a.cine(Clip::Flash, 1.0);
+                }
+                16 => a.cine(Clip::Void, 1.0),
+                17 => {
+                    a.cine(Clip::Whoosh, 0.6);
+                    a.cine(Clip::Debris, 0.5);
+                }
+                18 => a.cine(Clip::Rumble, 0.6),
+                19 => a.cine(Clip::Warp, 1.2),
+                NUKE_CUE_STOP => {
+                    // swallowed: everything goes, the game's own sound too
+                    a.cine_stop(0.25);
+                    a.cine_duck(1.0);
+                }
+                b if b == NUKE_CUE_STOP + 1 => a.cine(Clip::Outro, 1.0),
                 _ => a.cine(Clip::Beep, 0.45),
             }
         }
-        // the flash: anyone close enough is wrecked
-        if f.blast_t >= 0.0 && n.cues & (1 << 30) == 0 {
-            n.cues |= 1 << 30;
-            if !n.ours && st.pos.distance(n.origin) < render::blast::KILL_RADIUS {
-                n.wrecked = true;
-                self.damage.amount = 1.0;
+        // in the dark, every car is put back on the road
+        if t >= BLACK + 0.3 && n.cues & (1 << 62) == 0 {
+            n.cues |= 1 << 62;
+            self.recover();
+            self.damage = Damage::default();
+            if let Some(r) = self.renderer.as_mut() {
+                r.set_car(&self.def);
+                r.set_paint(PAINTS[self.paint].1);
             }
+            self.last_wheels = None;
         }
         if t >= LENGTH {
             let n = self.nuke.take()?;
-            if n.ours || n.wrecked {
-                self.recover();
-                self.damage = Damage::default();
-                if let Some(r) = self.renderer.as_mut() {
-                    r.set_car(&self.def);
-                    r.set_paint(PAINTS[self.paint].1);
-                }
-                self.last_wheels = None;
-            }
             if let Some(a) = self.audio.as_mut() {
                 a.cine_duck(0.0);
             }
-            self.banner(if n.ours { "WARHEAD RELOADED" } else { "STILL STANDING" }, 2.0, [1.0, 0.45, 0.08, 1.0]);
+            self.banner(if n.ours { "STRIKE RELOADED" } else { "REALITY RESTORED" }, 2.0, [0.7, 0.45, 1.0, 1.0]);
             return None;
         }
         Some(f)
@@ -2349,7 +2392,7 @@ impl Game {
 
     /// The cutscene camera, shaken.
     fn nuke_camera(&self, f: &render::blast::Frame) -> Camera {
-        let t = self.clock * 1.0 + f.blast_t * 3.0;
+        let t = self.clock * 1.0 + f.t * 3.0;
         let k = f.shake;
         let j = Vec3::new((t * 23.0).sin() + 0.6 * (t * 41.0).sin(), (t * 29.0).sin() + 0.5 * (t * 53.0).sin(), (t * 19.0).cos()) * k;
         let dist = f.eye.distance(f.target);
@@ -2841,8 +2884,7 @@ impl Game {
         // arms, and stands still once it has gone off
         let cine = if self.screen == Screen::Playing { self.nuke_step(dt) } else { None };
         let dt = match &cine {
-            Some(f) if f.blast_t < 0.0 => dt * f.time_scale,
-            Some(_) => 0.0,
+            Some(f) => dt * f.time_scale,
             None => dt,
         };
         self.clock += dt;
@@ -3126,7 +3168,7 @@ impl Game {
             eye.y = eye.y.max(self.world.height(eye.x, eye.z) + 0.5);
             self.cam_init = true;
             Camera { eye, target: focus + Vec3::new(a.cos(), 0.0, -a.sin()) * side, fov_y_deg: 46.0 }
-        } else if let Some(f) = &cine {
+        } else if let Some(f) = cine.as_ref().filter(|f| !f.game_cam) {
             self.cam_init = true;
             self.nuke_camera(f)
         } else {
@@ -3335,42 +3377,84 @@ impl Game {
             });
         }
         let music = self.music_hud();
-        // ---- the blast and its cutscene for the renderer
+        // ---- the strike and its cutscene for the renderer
         let mut nuke_fx = render::NukeFx::default();
         let mut cine_hud = None;
+        let mut pulled = None;
         self.nuke_puffs.clear();
         if let (Some(f), Some(n)) = (&cine, &self.nuke) {
-            use render::blast;
-            let bt = f.blast_t;
+            use render::blast::{self, BEAM, BLACK, CALL, HOLE, IMPACT, PULL, RESTORE};
+            let t = f.t;
             let world = &self.world;
-            let sc = blast::scale_for(world.half());
-            blast::puffs(n.origin, bt, sc, &|x, z| world.height(x, z), &mut self.nuke_puffs);
-            let fire = n.origin + Vec3::Y * blast::cap_height(bt.max(0.0)) * sc;
+            let site = &n.site;
+            let bomb = if n.ours { state.pos } else { n.by.and_then(|id| self.net.bodies().into_iter().find(|b| b.0 == id)).map_or(site.o, |b| b.2.pose().0) };
+            blast::puffs(site, t, bomb, cam.eye, &|x, z| world.height(x, z), &mut self.nuke_puffs);
+            let (fire, fire_r, light_1km) = site.light(t);
+            let (tint, tint_k) = site.tint(t);
+            // our car dragged in; gone once it is through
+            let (pp, pr, gone) = blast::pull(t, site, state.pos, state.rot);
+            let swallowed = (PULL..BLACK + 0.3).contains(&t) && gone;
+            if (PULL..BLACK + 0.3).contains(&t) {
+                pulled = Some((pp, pr));
+            }
             nuke_fx = render::NukeFx {
                 fire,
-                fire_r: blast::fireball_radius(bt.max(0.0)) * sc,
-                light_1km: blast::light_at(bt, 1000.0),
-                light_here: blast::light_at(bt, fire.distance(cam.eye)) * 0.12,
+                fire_r,
+                light_1km,
+                light_here: light_1km * (1000.0 / fire.distance(cam.eye).max(300.0)).powi(2).min(3.0) * 0.12,
                 whiteout: f.whiteout,
                 fringe: f.fringe,
                 grain: f.grain,
                 fade: f.fade,
                 armed: f.armed,
-                haze_clear: if bt >= 0.0 { 0.25 } else { 0.0 },
-                hide_car: n.ours && f.vaporised,
+                haze_clear: if t > blast::RISE { 0.3 } else { 0.0 },
+                hide_car: swallowed,
+                hole_r: site.horizon(t),
+                lens: f.lens,
+                bubble_r: site.bubble(t),
+                ripple: f.ripple,
+                swirl: f.swirl,
+                pull_blur: f.pull_blur,
+                consume: f.consume,
+                tint,
+                tint_k,
             };
-            let secs = (blast::ARM - n.t).max(0.0);
+            let clock = |secs: f32| format!("{:02}:{:05.2}", (secs / 60.0) as u32, secs % 60.0);
+            let alert = if t < CALL {
+                "STRIKE AUTHORISED"
+            } else if t < IMPACT {
+                "ORBITAL STRIKE INBOUND"
+            } else if t < HOLE {
+                "CORE BREACH"
+            } else {
+                "GRAVITATIONAL ANOMALY"
+            };
+            let caption = if t < CALL {
+                String::new()
+            } else if t < IMPACT {
+                format!("IMPACT IN  {}", clock(IMPACT - t))
+            } else if t < HOLE {
+                format!("CORE BREACH  +{}", clock(t - IMPACT))
+            } else if t < PULL {
+                format!("SINGULARITY  \u{00b7}  HORIZON {:.0} M", site.horizon(t))
+            } else {
+                format!("DISTANCE TO HORIZON  {:.0} M", (pp.distance(site.core(t)) - site.horizon(t)).max(0.0))
+            };
+            let words = f.title < 0.05 && t < BLACK - 0.4;
             cine_hud = Some(render::hud::CineHud {
                 bars: f.bars,
-                countdown: secs,
+                countdown: (BEAM - t).max(0.0),
                 countdown_a: f.countdown,
-                title: "DOOMSDAY".into(),
+                title: "EVENT HORIZON".into(),
                 sub: n.sub.clone(),
                 title_a: f.title,
                 title_scale: f.title_scale,
-                caption: if bt >= 0.0 { format!("GROUND ZERO  +{:02}:{:05.2}", (bt / 60.0) as u32, bt % 60.0) } else { String::new() },
-                caption_a: if bt > 0.6 && f.title < 0.05 { 1.0 } else { 0.0 },
-                skip: bt > 0.4 && f.fade < 0.05,
+                caption,
+                caption_a: if words && t >= CALL { 1.0 } else { 0.0 },
+                skip: t > CALL + 0.4 && t < BLACK - 0.6 && f.fade < 0.05,
+                alert: alert.into(),
+                alert_a: if words { 1.0 } else { 0.0 } * (1.0 - (t >= RESTORE) as u8 as f32),
+                accent: [0.62, 0.35, 1.0],
             });
         }
         // frost the game behind the menus, but not where the scene is the point: the title
@@ -3425,6 +3509,20 @@ impl Game {
         self.mouse_hover();
         self.update_cursor();
         // in the garage the car to draw is the one standing in it
+        // dragged towards the hole: the whole car, wheels and all, moved and tumbled as one
+        let state = match pulled {
+            Some((p, r)) => {
+                let mut st = state;
+                let m = r * state.rot.inverse();
+                for w in st.wheels.iter_mut() {
+                    w.pos = p + m * (w.pos - state.pos);
+                }
+                st.pos = p;
+                st.rot = r;
+                st
+            }
+            None => state,
+        };
         (show.map_or(state, |(s, _)| s), cam)
     }
 
