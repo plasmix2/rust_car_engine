@@ -23,6 +23,8 @@ pub mod hud;
 mod bridges;
 #[path = "render/nature.rs"]
 mod nature;
+#[path = "render/garage.rs"]
+pub mod garage;
 #[path = "render/pics.rs"]
 pub mod pics;
 #[path = "render/truck.rs"]
@@ -40,6 +42,9 @@ pub struct Camera {
     pub target: glam::Vec3,
     pub fov_y_deg: f32,
 }
+
+/// Towards the garage's ceiling lights (the shadows they cast fall a little behind and to the side).
+const GARAGE_LIGHT: Vec3 = Vec3::new(0.18, 1.0, 0.26);
 
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 /// Everything 3D renders to linear HDR; the post pass tone-maps it onto the window.
@@ -363,6 +368,11 @@ pub struct Renderer {
     last_present: Instant,
     fps: f32,
     last_dt: f32,
+    /// the garage room, its props, and the one instance that draws them
+    garage_shell: GpuMesh,
+    garage_props: GpuMesh,
+    garage_inst: wgpu::Buffer,
+    garage: bool,
     /// frosted blur of the scene behind menus: current amount and where it is heading (0..1)
     ui_blur: [f32; 2],
 }
@@ -798,6 +808,9 @@ impl Renderer {
         let shard_inst = device.create_buffer(&wgpu::BufferDescriptor { label: Some("shards"), size: (MAX_SHARDS * std::mem::size_of::<Instance>()) as u64, usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
         let stone_inst = device.create_buffer(&wgpu::BufferDescriptor { label: Some("stones"), size: (MAX_STONES * std::mem::size_of::<Instance>()) as u64, usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
         let post = mesh_to_gpu(&device, &geom::build_post(), "post");
+        let garage_shell = mesh_to_gpu(&device, &garage::place(garage::build_shell()), "garage");
+        let garage_props = mesh_to_gpu(&device, &garage::place(garage::build_props()), "garage props");
+        let garage_inst = inst_buf(&device, &[Instance::new(Mat4::IDENTITY, [1.0; 4])], "garage inst").0;
         let gate = mesh_to_gpu(&device, &nature::build_gate(), "gate");
         let structures_mb = nature::build_structures(world);
         let structures = mesh_to_gpu(&device, &structures_mb, "structures");
@@ -942,6 +955,10 @@ impl Renderer {
             start: Instant::now(),
             last_frame: Instant::now(),
             last_present: Instant::now(),
+            garage_shell,
+            garage_props,
+            garage_inst,
+            garage: false,
             fps: 60.0,
             last_dt: 1.0 / 60.0,
             ui_blur: [0.0; 2],
@@ -1009,6 +1026,12 @@ impl Renderer {
         self.config.height = h;
         self.surface.configure(&self.device, &self.config);
         self.rebuild_targets();
+    }
+
+    /// Show the garage (and none of the stage) around the car, which must then stand in it (see
+    /// [`garage::ORIGIN`]).
+    pub fn set_garage(&mut self, on: bool) {
+        self.garage = on;
     }
 
     fn rebuild_targets(&mut self) {
@@ -1549,8 +1572,7 @@ impl Renderer {
     }
 
     /// Orthographic light matrix covering a disc of radius `r` around `c`, snapped to whole texels.
-    fn light_matrix(&self, c: Vec3, r: f32) -> Mat4 {
-        let d = self.sun;
+    fn light_matrix(&self, d: Vec3, c: Vec3, r: f32) -> Mat4 {
         let x = Vec3::Y.cross(d).normalize();
         let y = d.cross(x);
         let texel = 2.0 * r / self.quality.shadow_px as f32;
@@ -1571,10 +1593,12 @@ impl Renderer {
         let proj = proj_infinite_reverse(cam.fov_y_deg.to_radians(), w / h, 0.1);
         let view = look_at(cam.eye, cam.target);
         let vp = proj * view;
-        let sun = self.sun;
+        // in the garage the "sun" is the bank of ceiling lights, nearly straight overhead
+        let in_garage = self.garage;
+        let sun = if in_garage { GARAGE_LIGHT.normalize() } else { self.sun };
         let time = self.start.elapsed().as_secs_f32();
         let look = (cam.target - cam.eye).normalize_or_zero();
-        let csm = [self.light_matrix(s.pos + look * SHADOW_R[0] * 0.35, SHADOW_R[0]), self.light_matrix(cam.eye + look * SHADOW_R[1] * 0.75, SHADOW_R[1])];
+        let csm = [self.light_matrix(sun, s.pos + look * SHADOW_R[0] * 0.35, SHADOW_R[0]), self.light_matrix(sun, cam.eye + look * SHADOW_R[1] * 0.75, SHADOW_R[1])];
         for k in 0..2 {
             self.queue.write_buffer(&self.light_bufs[k], 0, bytemuck::bytes_of(&LightU { vp: csm[k].to_cols_array_2d(), time: [time, 0.0, 0.0, 0.0] }));
         }
@@ -1617,6 +1641,25 @@ impl Renderer {
             qual2: [self.quality.view, self.quality.soft_shadows as u8 as f32, self.scale, self.quality.bloom_boost as u8 as f32],
             sea: [crate::world::SEA_LEVEL, self.sea, 0.0, 0.0],
             glass: self.glass_state.map(|g| [g.origin.x, g.origin.y, g.origin.z, g.crack]),
+        };
+        let globals = if in_garage {
+            // indoors: no weather, no fog, no sky; even light from above and a dark floor below
+            Globals {
+                sun_color: [3.1, 3.0, 2.85, 0.0],
+                amb_up: [0.50, 0.50, 0.53, 0.0],
+                amb_down: [0.15, 0.145, 0.14, 0.0],
+                car_color: [self.car_color[0], self.car_color[1], self.car_color[2], 0.0],
+                shadow_c: [hw0, hl0, self.tire_r, 0.0],
+                wx: [0.0; 4],
+                patch_c: [0.0; 4],
+                lamp_p: [0.0; 4],
+                lamp_d: lamp_dir.extend(0.0).to_array(),
+                mot: [0.0; 4],
+                sea: [crate::world::SEA_LEVEL, 0.0, 1.0, 0.0],
+                ..globals
+            }
+        } else {
+            globals
         };
         self.queue.write_buffer(&self.globals_buf, 0, bytemuck::bytes_of(&globals));
 
@@ -1735,6 +1778,10 @@ impl Renderer {
             draw(&mut pass, &self.body, &self.car_inst, 0..1);
             draw(&mut pass, &self.wheel, &self.car_inst, 1..5);
             draw(&mut pass, &self.flap, &self.car_inst, 6..n_flaps);
+            if in_garage {
+                draw(&mut pass, &self.garage_props, &self.garage_inst, 0..1);
+                continue;
+            }
             if np > 0 {
                 draw(&mut pass, &self.body, &self.player_inst, 0..np);
                 draw(&mut pass, &self.wheel, &self.player_inst, np..np * 5);
@@ -1782,17 +1829,26 @@ impl Renderer {
                 draw(&mut pass, &self.interior_lite, &self.car_inst, 0..1);
             }
             draw(&mut pass, &self.steering, &self.car_inst, 5..6);
-            if self.night() > 0.3 {
+            if self.night() > 0.3 && !in_garage {
                 draw(&mut pass, &self.lightpod, &self.car_inst, 0..1);
             }
             draw(&mut pass, &self.wheel, &self.car_inst, 1..5);
-            if np > 0 {
+            if in_garage {
+                draw(&mut pass, &self.garage_shell, &self.garage_inst, 0..1);
+                draw(&mut pass, &self.garage_props, &self.garage_inst, 0..1);
+                pass.set_pipeline(&pp.glass);
+                draw(&mut pass, &self.glass, &self.car_inst, 0..1);
+            }
+            if np > 0 && !in_garage {
                 draw(&mut pass, &self.body, &self.player_inst, 0..np);
                 draw(&mut pass, &self.wheel, &self.player_inst, np..np * 5);
                 if self.night() > 0.3 {
                     draw(&mut pass, &self.lightpod, &self.player_inst, 0..np);
                 }
             }
+            if in_garage {
+                // the rest of this pass is the outside world
+            } else {
             draw(&mut pass, &self.post, &self.posts.0, 0..self.posts.1);
             draw(&mut pass, &self.gate, &self.gates.0, 0..self.gates.1);
             draw(&mut pass, &self.structures, &self.world_inst.0, 0..self.world_inst.1);
@@ -1854,6 +1910,7 @@ impl Renderer {
             if fx.rain > 0.02 {
                 pass.set_pipeline(&pp.rain);
                 pass.draw(0..(RAIN_DROPS as f32 * fx.rain) as u32 * 6, 0..1);
+            }
             }
         }
 

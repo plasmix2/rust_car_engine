@@ -20,7 +20,7 @@ struct Globals {
     mot: vec4<f32>,     // camera velocity, speed-blur amount
     qual: vec4<f32>,    // shadow texel, wide shadow filter, light shafts, speed blur
     qual2: vec4<f32>,   // plant view distance, soft shadows, render scale, bloom boost
-    sea: vec4<f32>,     // sea level, 1 on a stage by the sea
+    sea: vec4<f32>,     // sea level, 1 on a stage by the sea, 1 in the garage
     glass: array<vec4<f32>, 6>, // each window: crack origin (body space), crack amount
 };
 @group(0) @binding(0) var<uniform> g: Globals;
@@ -111,7 +111,24 @@ fn sky_full(d: vec3<f32>) -> vec3<f32> {
     return c;
 }
 
+/// What shiny things reflect in the garage: dark walls with the orange stripe round them, a grey
+/// floor, and the rows of light panels across the ceiling.
+fn garage_env(r: vec3<f32>) -> vec3<f32> {
+    var c = mix(vec3<f32>(0.10, 0.098, 0.094), vec3<f32>(0.11, 0.11, 0.115), smoothstep(-0.12, 0.02, r.y));
+    c = mix(c, vec3<f32>(0.03, 0.03, 0.033), smoothstep(0.0, 0.12, r.y));
+    c = mix(c, vec3<f32>(0.70, 0.18, 0.012), smoothstep(0.012, 0.0, abs(r.y + 0.035)));
+    if (r.y > 0.08) {
+        // the ceiling about 4.4 m above the car: strips every 4 m across, 6 m either way
+        let p = r.xz / r.y * 4.4;
+        let d = abs(fract(p.x / 4.0 + 0.5) - 0.5) * 4.0;
+        let strip = (1.0 - smoothstep(0.15, 0.24, d)) * (1.0 - smoothstep(5.8, 6.3, abs(p.y)));
+        c = mix(c, vec3<f32>(6.0, 5.8, 5.5), strip * smoothstep(0.08, 0.2, r.y));
+    }
+    return c;
+}
+
 fn env(r: vec3<f32>) -> vec3<f32> {
+    if (g.sea.z > 0.5) { return garage_env(r); }
     let gcol = g.amb_down.rgb * 1.2;
     // soft treeline in reflections
     let trees = mix(vec3<f32>(0.03, 0.04, 0.02) * g.sun_color.rgb * 0.5, horizon(r), 0.25);
@@ -121,6 +138,7 @@ fn env(r: vec3<f32>) -> vec3<f32> {
 }
 
 fn apply_fog(col: vec3<f32>, wp: vec3<f32>) -> vec3<f32> {
+    if (g.sea.z > 0.5) { return col; }
     let v = wp - g.eye.xyz;
     let dist = length(v);
     let f = 1.0 - exp(-dist * FOG_DENSITY * (1.0 + 2.2 * g.wx.x) - pow(dist * 0.0006, 2.0));
@@ -149,6 +167,7 @@ fn deform_at(p: vec2<f32>) -> vec2<f32> {
 }
 
 fn cloud_shadow(p: vec2<f32>) -> f32 {
+    if (g.sea.z > 0.5) { return 1.0; }
     let n = vnoise(p * 0.006 + vec2<f32>(g.eye.w * 0.012, 0.0)) * 0.65 + vnoise(p * 0.017 + vec2<f32>(g.eye.w * 0.03, 9.0)) * 0.35;
     return 1.0 - 0.45 * smoothstep(0.52, 0.74, n);
 }

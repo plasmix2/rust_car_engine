@@ -570,6 +570,22 @@ fn fs_mesh(in: MOut) -> @location(0) vec4<f32> {
             let froth = vec3<f32>(0.80, 0.83, 0.84) * (sun * max(L.y, 0.0) * 0.5 + ambient(vec3<f32>(0.0, 1.0, 0.0)) * 1.4) * (1.0 - 0.6 * night);
             col = mix(col, froth, foam * 0.85);
         }
+        case 13: {
+            // garage floor and walls: soft shade under the car, and a glossy floor that mirrors
+            // the lights a little
+            var occ = 1.0;
+            var gloss = 0.0;
+            if (N.y > 0.9) {
+                let rel = in.wpos.xz - g.shadow_a.xy;
+                let f = g.shadow_a.zw;
+                let q = abs(vec2<f32>(dot(rel, vec2<f32>(-f.y, f.x)), dot(rel, f))) - (g.shadow_c.xy - vec2<f32>(0.35));
+                let bd = length(max(q, vec2<f32>(0.0))) + min(max(q.x, q.y), 0.0) - 0.35;
+                occ = 1.0 - 0.8 * (1.0 - smoothstep(-0.5, 0.7, bd));
+                gloss = 1.0;
+            }
+            let fres = 0.03 + 0.97 * pow(1.0 - nv, 5.0);
+            col = in.col.rgb * (sun * nl + amb * occ) + env(R) * fres * mix(0.15, 0.55, gloss) * occ + min(sun * ggx(N, V, L, 0.22, 0.04) * 0.35 * gloss, vec3<f32>(4.0));
+        }
         case 12: {
             // tunnel lamp: glows, a touch brighter at night
             col = in.col.rgb * (5.0 + 4.0 * f32(g.lamp_p.w > 0.0));
