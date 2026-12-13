@@ -1646,8 +1646,8 @@ impl Renderer {
             // indoors: no weather, no fog, no sky; even light from above and a dark floor below
             Globals {
                 sun_color: [3.1, 3.0, 2.85, 0.0],
-                amb_up: [0.50, 0.50, 0.53, 0.0],
-                amb_down: [0.15, 0.145, 0.14, 0.0],
+                amb_up: [0.85, 0.85, 0.9, 0.0],
+                amb_down: [0.22, 0.21, 0.2, 0.0],
                 car_color: [self.car_color[0], self.car_color[1], self.car_color[2], 0.0],
                 shadow_c: [hw0, hl0, self.tire_r, 0.0],
                 wx: [0.0; 4],

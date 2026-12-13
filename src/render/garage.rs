@@ -103,7 +103,7 @@ pub fn build_shell() -> MeshBuilder {
             (0.0, 0.14, [0.02, 0.02, 0.022]),
             (0.14, 1.20, [0.045, 0.046, 0.05]),
             (1.20, 1.32, ORANGE),
-            (1.32, 4.6, [0.13, 0.13, 0.135]),
+            (1.32, 4.6, [0.20, 0.20, 0.21]),
             (4.6, HEIGHT, [0.06, 0.06, 0.065]),
         ];
         let panel = 2.0;
@@ -269,8 +269,8 @@ pub fn build_props() -> MeshBuilder {
     b.add_box(Vec3::new(6.5, 3.84, 3.8), Vec3::new(0.12, 0.08, 1.75), Quat::IDENTITY, ORANGE, M_PROP);
 
     // ---- a trolley jack and a creeper by the turntable
-    b.add_box(Vec3::new(-4.1, 0.08, 2.4), Vec3::new(0.18, 0.06, 0.4), Quat::from_rotation_y(0.5), [0.55, 0.05, 0.03], M_PROP);
-    b.add_box(Vec3::new(-3.83, 0.2, 2.0), Vec3::new(0.02, 0.02, 0.45), Quat::from_rotation_y(0.5) * Quat::from_rotation_x(0.6), steel, M_PROP);
+    b.add_box(Vec3::new(-5.6, 0.08, 6.4), Vec3::new(0.18, 0.06, 0.4), Quat::from_rotation_y(0.5), [0.55, 0.05, 0.03], M_PROP);
+    b.add_box(Vec3::new(-5.33, 0.2, 6.0), Vec3::new(0.02, 0.02, 0.45), Quat::from_rotation_y(0.5) * Quat::from_rotation_x(0.6), steel, M_PROP);
     b.add_box(Vec3::new(4.3, 0.09, -3.0), Vec3::new(0.25, 0.025, 0.5), Quat::from_rotation_y(-0.3), [0.06, 0.06, 0.07], M_PROP);
     b
 }

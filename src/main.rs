@@ -17,6 +17,7 @@ mod update;
 mod world;
 mod wheel;
 mod media;
+mod showroom;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -257,6 +258,8 @@ fn settings_path() -> Option<PathBuf> {
 struct Demo {
     /// open the tuning screen on this setting
     tune: Option<usize>,
+    /// value to set the picked knob to (--setting)
+    setting: Option<i8>,
     /// open the stage details on this stage
     detail: Option<usize>,
     secs: f32,
@@ -363,6 +366,12 @@ struct Game {
     rival_cool: std::collections::HashMap<net::PlayerId, f32>,
     world: World,
     vehicle: sim::Vehicle,
+    /// the car standing in the garage, and the garage camera
+    showroom: showroom::Showroom,
+    /// the setup knob the garage camera was last framed for (None: free view)
+    show_knob: Option<usize>,
+    /// a press in the garage away from the menus, which turns the view if dragged: (start, last)
+    garage_drag: Option<(Vec2, Vec2)>,
     stage: Stage,
     audio: Option<audio::AudioEngine>,
     window: Option<Arc<Window>>,
@@ -611,7 +620,9 @@ impl Game {
             })
             .collect();
         let bests = (0..stages::STAGES.len()).map(|i| save_file(i, &def).and_then(|p| stage::saved_time(&p))).collect();
+        let showroom = showroom::Showroom::new(&def);
         let mut g = Game {
+            showroom,
             tunes,
             tuning: false,
             tune_sel: 0,
@@ -632,6 +643,8 @@ impl Game {
             rival_cool: Default::default(),
             def,
             world,
+            show_knob: None,
+            garage_drag: None,
             vehicle,
             stage,
             audio,
@@ -744,6 +757,10 @@ impl Game {
             if let Some(k) = d.tune {
                 g.tuning = true;
                 g.tune_sel = k % tuning::KNOBS.len();
+                if let Some(v) = d.setting {
+                    g.set_tune(g.tune_sel, v);
+                    g.showroom.set_car(&g.def);
+                }
             }
             if d.free {
                 g.mode = GameMode::FreeRoam;
@@ -1350,6 +1367,7 @@ impl Game {
         self.vehicle = sim::Vehicle::new(&self.def, st.pos);
         self.vehicle.place(st.pos, st.rot);
         self.last_wheels = None;
+        self.showroom.retune(&self.def);
         self.sfx(Sfx::UiTick);
         self.save_settings();
     }
@@ -1477,6 +1495,7 @@ impl Game {
         self.damage = Damage::default();
         self.vehicle.place(st.pos, st.rot);
         self.last_wheels = None;
+        self.showroom.set_car(&self.def);
         self.stage = Stage::new(&self.world, if self.demo.is_some() { None } else { save_file(self.stage_idx, &self.def) });
         // a new engine to listen to. The audio device stays open: closing it and opening a new
         // one here (as this used to) stalled the game on Windows every time a car was picked.
@@ -2453,14 +2472,25 @@ impl Game {
             }
         }
 
+        // ---- the garage: its own car on its own floor, and a camera that walks round it
+        let in_garage = self.screen == Screen::Garage;
+        let mut show = None;
+        if in_garage {
+            let knob = self.tuning.then_some(self.tune_sel);
+            let changed = knob != self.show_knob;
+            self.show_knob = knob;
+            show = Some(self.showroom.update(dt, knob, changed));
+            self.cam_init = true;
+        }
+
         // ---- camera: a slow orbit round the car behind the menus
-        let cam = if self.screen != Screen::Playing {
-            // in the garage the car sits closer, on the right, turning slowly
-            let garage = self.screen == Screen::Garage;
-            let a = self.clock * if garage { 0.25 } else { 0.12 } + 2.2;
-            let (r, side) = if garage && self.tuning { (7.4, -2.0) } else if garage { (6.0, -2.2) } else { (6.8, 1.6) };
+        let cam = if let Some((_, c)) = show {
+            c
+        } else if self.screen != Screen::Playing {
+            let a = self.clock * 0.12 + 2.2;
+            let (r, side) = (6.8, 1.6);
             let focus = state.pos + Vec3::Y * 0.55;
-            let mut eye = focus + Vec3::new(a.sin() * r, if garage { 1.2 } else { 1.5 }, a.cos() * r);
+            let mut eye = focus + Vec3::new(a.sin() * r, 1.5, a.cos() * r);
             eye.y = eye.y.max(self.world.height(eye.x, eye.z) + 0.5);
             self.cam_init = true;
             Camera { eye, target: focus + Vec3::new(a.cos(), 0.0, -a.sin()) * side, fov_y_deg: 46.0 }
@@ -2550,11 +2580,12 @@ impl Game {
                 tune: self.tuning.then(|| {
                     let vals = self.tune();
                     // wheels and springs come in pairs: point at the one on the side we can see
+                    let st = show.map_or(state, |(s, _)| s);
                     let mut a = tuning::anchor(&self.def, self.tune_sel);
-                    if a.x * (state.rot.inverse() * (cam.eye - state.pos)).x < 0.0 {
+                    if a.x * (st.rot.inverse() * (cam.eye - st.pos)).x < 0.0 {
                         a.x = -a.x;
                     }
-                    let part = state.pos + state.rot * a;
+                    let part = st.pos + st.rot * a;
                     TuneHud {
                         car: split_car_name(&self.def.name).0.to_uppercase(),
                         rows: tuning::KNOBS
@@ -2679,6 +2710,7 @@ impl Game {
             r.set_hud_input(input.throttle, input.brake, input.steer);
             r.set_debug(self.debug);
             r.set_ui_blur(blur);
+            r.set_garage(in_garage);
             r.hud_mut().music = music;
             let hd = r.hud_mut();
             hd.mode = self.hud_mode;
@@ -2705,7 +2737,8 @@ impl Game {
         }
         self.mouse_hover();
         self.update_cursor();
-        (state, cam)
+        // in the garage the car to draw is the one standing in it
+        (show.map_or(state, |(s, _)| s), cam)
     }
 
     fn camera(&mut self, s: &VehicleState, dt: f32) -> Camera {
@@ -3132,7 +3165,7 @@ fn main() {
             car = Some(a);
             continue;
         }
-        let d = demo.get_or_insert(Demo { money: 0, console: None, secs: 12.0, shot: "shot.png".into(), tod: 0, rain: false, camera: 0, speed: 24.0, weave: 0.0, look: Vec2::ZERO, menu: false, wander: 0.0, quality: None, hud: None, free: false, screen: None, at: None, stage: None, car: None, paint: None, mouse: None, damage: None, tune: None, detail: None, map: None, waypoint: None, music: false, net: None, server: None });
+        let d = demo.get_or_insert(Demo { money: 0, console: None, secs: 12.0, shot: "shot.png".into(), tod: 0, rain: false, camera: 0, speed: 24.0, weave: 0.0, look: Vec2::ZERO, menu: false, wander: 0.0, quality: None, hud: None, free: false, screen: None, at: None, stage: None, car: None, paint: None, mouse: None, damage: None, tune: None, setting: None, detail: None, map: None, waypoint: None, music: false, net: None, server: None });
         let mut num = || it.next().and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.0);
         match a.as_str() {
             "--secs" => d.secs = num(),
@@ -3166,6 +3199,7 @@ fn main() {
                 d.screen = Some(Screen::Garage);
                 d.tune = Some(num() as usize);
             }
+            "--setting" => d.setting = Some(num() as i8),
             "--stage" => d.stage = Some(num() as usize),
             "--car" => d.car = Some(num() as usize),
             "--paint" => d.paint = Some(num() as usize),

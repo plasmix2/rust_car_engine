@@ -584,7 +584,7 @@ fn fs_mesh(in: MOut) -> @location(0) vec4<f32> {
                 gloss = 1.0;
             }
             let fres = 0.03 + 0.97 * pow(1.0 - nv, 5.0);
-            col = in.col.rgb * (sun * nl + amb * occ) + env(R) * fres * mix(0.15, 0.55, gloss) * occ + min(sun * ggx(N, V, L, 0.22, 0.04) * 0.35 * gloss, vec3<f32>(4.0));
+            col = in.col.rgb * (sun * nl + amb * occ) + env(R) * fres * mix(0.15, 0.3, gloss) * occ + min(sun * ggx(N, V, L, 0.22, 0.04) * 0.35 * gloss, vec3<f32>(4.0));
         }
         case 12: {
             // tunnel lamp: glows, a touch brighter at night
