@@ -105,9 +105,15 @@ fn shade_ground(in: TOut) -> vec4<f32> {
 
     // ---- loose stones (three sizes) shape both colour and surface relief
     let near = clamp(1.0 - dist / 45.0, 0.0, 1.0);
-    let v1 = voro(p * 7.0);
-    let v2 = voro(p * 19.0);
-    let v3 = voro(p * 47.0);
+    // (27 cell lookups each: only worth it where the stones can be seen)
+    var v1 = vec4<f32>(9.0, 0.0, 0.0, 0.0);
+    var v2 = v1;
+    var v3 = v1;
+    if (near > 0.0) {
+        v1 = voro(p * 7.0);
+        v2 = voro(p * 19.0);
+        v3 = voro(p * 47.0);
+    }
     let s1 = (1.0 - smoothstep(0.16, 0.36, v1.x)) * step(0.80, v1.y) * loose;
     let s2 = (1.0 - smoothstep(0.22, 0.46, v2.x)) * step(0.50, v2.y) * mix(0.35, 1.0, loose);
     let s3 = 1.0 - smoothstep(0.2, 0.6, v3.x);
@@ -328,33 +334,35 @@ fn fs_plant(in: POut) -> @location(0) vec4<f32> {
 }
 
 // ---------------------------------------------------------------- dust
+// A cloud is hundreds of big, overlapping, see-through quads, so every pixel of it is shaded many
+// times over. All the lighting (shadow map, clouds, fog) is the same across a puff, so it is worked
+// out once per corner here instead of once per pixel and layer; the pixel shader only shapes the puff.
 struct DOut {
     @builtin(position) clip: vec4<f32>,
-    @location(0) wpos: vec3<f32>,
+    @location(0) col: vec3<f32>,
     @location(1) uva: vec4<f32>,
 };
 
 @vertex
 fn vs_dust(@location(0) pos: vec3<f32>, @location(1) uva: vec4<f32>) -> DOut {
     var o: DOut;
-    o.wpos = pos;
     o.uva = uva;
     o.clip = g.view_proj * vec4<f32>(pos, 1.0);
+    let V = normalize(g.eye.xyz - pos);
+    let fwd = pow(max(dot(V, -g.sun_dir.xyz), 0.0), 4.0);
+    let sh = sun_shadow(pos, vec3<f32>(0.0, 1.0, 0.0)) * cloud_shadow(pos.xz);
+    let lit = g.sun_color.rgb * sh * (0.45 + 0.9 * fwd + 0.25 * uva.y) + ambient(vec3<f32>(0.0, 1.0, 0.0)) + headlight(pos, V) * 0.6;
+    o.col = apply_fog(mix(vec3<f32>(0.36, 0.295, 0.225), vec3<f32>(0.30, 0.28, 0.26), g.wx.y) * lit, pos);
     return o;
 }
 
 @fragment
 fn fs_dust(in: DOut) -> @location(0) vec4<f32> {
     let r = length(in.uva.xy);
-    let n = fbm(in.uva.xy * 1.6 + vec2<f32>(in.uva.w * 37.0, in.uva.w * 11.0));
-    let body = smoothstep(1.0, 0.15, r + (n - 0.47) * 0.9);
-    let V = normalize(g.eye.xyz - in.wpos);
-    let fwd = pow(max(dot(V, -g.sun_dir.xyz), 0.0), 4.0);
-    let sh = sun_shadow(in.wpos, vec3<f32>(0.0, 1.0, 0.0)) * cloud_shadow(in.wpos.xz);
-    let lit = g.sun_color.rgb * sh * (0.45 + 0.9 * fwd + 0.25 * in.uva.y) + ambient(vec3<f32>(0.0, 1.0, 0.0)) + headlight(in.wpos, V) * 0.6;
-    var col = mix(vec3<f32>(0.36, 0.295, 0.225), vec3<f32>(0.30, 0.28, 0.26), g.wx.y) * lit;
-    col = apply_fog(col, in.wpos);
-    return vec4<f32>(col, clamp(body * in.uva.z * (1.0 - 0.45 * g.wx.y), 0.0, 1.0));
+    let q = in.uva.xy * 1.6 + vec2<f32>(in.uva.w * 37.0, in.uva.w * 11.0);
+    let n = vnoise(q) * 0.62 + vnoise(q * 2.03 + vec2<f32>(17.1, 9.2)) * 0.38;
+    let body = smoothstep(1.0, 0.15, r + (n - 0.5) * 0.85);
+    return vec4<f32>(in.col, clamp(body * in.uva.z * (1.0 - 0.45 * g.wx.y), 0.0, 1.0));
 }
 
 // ---------------------------------------------------------------- rain

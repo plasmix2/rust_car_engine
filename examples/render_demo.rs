@@ -1,5 +1,5 @@
 //! Render demo: a fake car drifts in circles. Usage:
-//!   cargo run --example render_demo -- [--stage ID] [--tod 0-3] [--secs N] [--screenshot out.png] [--t SECONDS] [--debug] [--no-controls] [--view chase|side|front|top|far] [--size WxH] [--preset NAME]
+//!   cargo run --example render_demo -- [--stage ID] [--tod 0-3] [--secs N] [--screenshot out.png] [--t SECONDS] [--debug] [--no-controls] [--view chase|side|front|top|far] [--size WxH] [--preset NAME] [--bench FRAMES] [--spin]
 #![allow(dead_code)]
 #[path = "../src/car_def.rs"]
 mod car_def;
@@ -40,6 +40,9 @@ struct Args {
     view: String,
     size: (u32, u32),
     preset: Option<String>,
+    bench: u32,
+    /// all four wheels spinning, for the thickest dust cloud
+    spin: bool,
     car: String,
     /// draw the driving HUD
     hud: bool,
@@ -169,6 +172,15 @@ impl ApplicationHandler for App {
             let mut s = fake_state(&self.def, &self.world, 0.0);
             for i in 0..=steps {
                 s = fake_state(&self.def, &self.world, i as f32 / 60.0);
+                if self.args.spin {
+                    for w in &mut s.wheels {
+                        w.slip_ratio = 0.8;
+                        w.slip_speed = 12.0;
+                    }
+                    // at game speed, so the dust cloud builds up as it would in play
+                    r.step_effects_dt(&s, 1.0 / 60.0);
+                    continue;
+                }
                 r.step_effects(&s);
             }
             r.fx.inside = self.args.view == "cockpit";
@@ -200,6 +212,14 @@ impl ApplicationHandler for App {
             let cam = match self.args.eye { Some(e) => Camera { eye: Vec3::new(e[0], e[1], e[2]), target: Vec3::new(e[3], e[4], e[5]), fov_y_deg: 55.0 }, None => cam };
             for _ in 0..40 {
                 let _ = r.capture(&s, &cam);
+            }
+            // --bench N: time N more frames of the same view (each waits for the GPU to finish)
+            if self.args.bench > 0 {
+                let t0 = Instant::now();
+                for _ in 0..self.args.bench {
+                    let _ = r.capture(&s, &cam);
+                }
+                println!("bench: {:.1} ms per frame over {} frames", t0.elapsed().as_secs_f64() * 1000.0 / self.args.bench as f64, self.args.bench);
             }
             let (w, h, px) = r.capture(&s, &cam);
             write_png(&path, w, h, &px);
@@ -247,7 +267,7 @@ impl ApplicationHandler for App {
 
 fn main() {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
-    let mut a = Args { secs: None, shot: None, t: 6.0, debug: false, controls: true, view: "chase".into(), size: (1600, 900), preset: None, car: "assets/cars/rally.toml".into(), stage: None, tod: None, wet: 0.0, mud: 0.0, crash: Vec::new(), hud: true, rain: false, eye: None };
+    let mut a = Args { secs: None, shot: None, t: 6.0, debug: false, controls: true, view: "chase".into(), size: (1600, 900), preset: None, bench: 0, spin: false, car: "assets/cars/rally.toml".into(), stage: None, tod: None, wet: 0.0, mud: 0.0, crash: Vec::new(), hud: true, rain: false, eye: None };
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
         match arg.as_str() {
@@ -273,6 +293,8 @@ fn main() {
             "--tod" => a.tod = it.next().and_then(|v| v.parse().ok()),
             "--view" => a.view = it.next().unwrap_or_default(),
             "--preset" => a.preset = it.next(),
+            "--spin" => a.spin = true,
+            "--bench" => a.bench = it.next().and_then(|v| v.parse().ok()).unwrap_or(20),
             "--size" => {
                 if let Some(v) = it.next() {
                     if let Some((w, h)) = v.split_once('x') {
@@ -305,6 +327,10 @@ fn main() {
                         println!("  --eye {:.1},{:.1},{:.1},{:.1},{:.1},{:.1}", e.x, y, e.z, mid.x, mid.y - 1.0, mid.z);
                     }
                 }
+            }
+            // and where each tarmac section begins (where it breaks up into the gravel)
+            for (a, _) in st.asphalt {
+                println!("tarmac from --t {:.1}", a * w.length / 22.0);
             }
             for g in w.guardrails.iter().filter(|g| g.pts.len() > 25) {
                 let i = w.centerline.iter().enumerate().min_by(|a, b| (*a.1 - g.pts[0]).length().total_cmp(&(*b.1 - g.pts[0]).length())).unwrap().0;

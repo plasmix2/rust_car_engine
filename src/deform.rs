@@ -93,8 +93,15 @@ impl Deform {
             a = b; // teleported (reset): do not draw a line across the map
         }
         let dir = if (b - a).length() > 0.02 { (b - a).normalize() } else { h };
-        a -= dir * 0.09;
-        b += dir * 0.09;
+        // Each frame's mark overlaps the last one by 2 * EXT. Weighting every texel by how much of
+        // the step it belongs to (a soft start minus a soft end) makes the weights of successive
+        // frames add up to exactly one, so a pass leaves the same mark at any speed or frame rate.
+        // Without it the overlaps got two coats and the berms came out as pale dashes.
+        const EXT: f32 = 0.09;
+        let step = (b - a).dot(dir).max(0.0);
+        let ramp = |s: f32| ((s + EXT) / (2.0 * EXT)).clamp(0.0, 1.0);
+        a -= dir * EXT;
+        b += dir * EXT;
         let len = (b - a).length();
         // the footprint is wider when the tyre is sliding sideways
         let cross = (dir.x * h.y - dir.y * h.x).abs();
@@ -115,6 +122,7 @@ impl Deform {
                 if lat > pad {
                     continue;
                 }
+                let w = ramp(along - EXT) - ramp(along - EXT - step);
                 let (ti, tj) = (i as usize / TILE, j as usize / TILE);
                 let slot = &mut self.tiles[tj * SIDE + ti];
                 if slot.is_none() {
@@ -131,17 +139,18 @@ impl Deform {
                     let edge = 0.5 + 0.5 * (std::f32::consts::PI * (lat / hw).powf(1.6)).cos();
                     let target = -roll * press * edge * n * (1.0 + 0.6 * t[1]);
                     if t[0] > target {
-                        t[0] += (target - t[0]) * 0.55;
+                        // 55% of the way per pass, however many frames the pass is split over
+                        t[0] += (target - t[0]) * (1.0 - 0.45f32.powf(w));
                     }
                     t[0] = (t[0] - dig * edge * n).max(-deepest * soft.min(1.4));
-                    t[1] = (t[1] + 0.06 + dig * 4.0).min(1.0);
+                    t[1] = (t[1] + 0.06 * w + dig * 4.0).min(1.0);
                 } else {
                     // the berm rises from the rim and falls away again, with no step at either side
                     let k = (std::f32::consts::PI * (lat - hw) / berm).sin().max(0.0);
-                    let pile = (roll * press * push + dig * 0.9) * k * n;
+                    let pile = (roll * press * push * 2.0 * w + dig * 0.9) * k * n;
                     // ruts already there get partly refilled; fresh ground gains a berm
                     t[0] = (t[0] + pile).min(deepest * 0.3 * k.max(0.3)).max(t[0]);
-                    t[1] *= 0.995;
+                    t[1] *= 1.0 - 0.005 * w;
                 }
             }
         }
@@ -215,6 +224,32 @@ mod tests {
         // berm beside the hole
         let side = spin.get(0.2, -0.15)[0];
         assert!(side > 0.005, "no berm: {side}");
+    }
+
+    /// A straight run at speed leaves an even berm, not a dashed one, at any frame rate.
+    #[test]
+    fn berms_are_even_along_the_track() {
+        for (speed, fps) in [(25.0f32, 60.0f32), (12.0, 144.0), (35.0, 40.0)] {
+            let mut d = Deform::new();
+            let dir = Vec3::new(0.6, 0.0, -0.8);
+            let step = speed / fps;
+            for k in 0..((20.0 / step) as usize) {
+                let from = dir * (k as f32 * step);
+                d.stamp(&Stamp { from, to: from + dir * step, heading: Vec2::new(dir.x, dir.z), half_width: 0.1, load: 4000.0, slip_speed: 0.0, surface: crate::world::SURF_GRAVEL, wet: 0.0, dt: 1.0 / fps });
+            }
+            // along the crest of the berm, beside the tyre
+            let side = Vec3::new(0.8, 0.0, 0.6);
+            let crest: Vec<f32> = (0..200)
+                .map(|i| (0..16).map(|j| { let p = dir * (4.0 + i as f32 * 0.06) + side * (0.1 + j as f32 * 0.01); d.get(p.x, p.z)[0] }).fold(f32::MIN, f32::max))
+                .collect();
+            // (10th and 90th percentiles: single texels dip where the line crosses the grid)
+            let mut c = crest.clone();
+            c.sort_by(f32::total_cmp);
+            let (lo, hi) = (c[20], c[180]);
+            println!("berm at {speed} m/s, {fps} fps: {:.2}..{:.2} mm", lo * 1000.0, hi * 1000.0);
+            assert!(lo > 0.003, "berm too faint to see: {lo}");
+            assert!(hi < lo * 1.35, "dashed berm: {lo}..{hi}");
+        }
     }
 
     #[test]
