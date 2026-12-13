@@ -1004,6 +1004,151 @@ fn rolled_car_rests_on_its_roof() {
     }
 }
 
+/// Flat ground strewn with stones, felt the way the stages feel them.
+struct Stony(crate::world::Stones);
+impl Ground for Stony {
+    fn height(&self, x: f32, z: f32) -> f32 { self.0.at(x, z).0 }
+    fn normal(&self, x: f32, z: f32) -> Vec3 { self.0.tilt(Vec3::Y, x, z) }
+    fn grip(&self, _: f32, _: f32) -> f32 { crate::world::SURF_GRIP[0] }
+    fn body_height(&self, x: f32, z: f32) -> f32 { 0.5 * self.0.at(x, z).0 }
+}
+
+/// Speed kept and worst tilt driving straight at 72 km/h with one wheel (or the middle of the car)
+/// over a stone of `scale`, and the hardest knock.
+fn over_stone(def: &CarDef, scale: f32, x: f32, speed: f32) -> (f32, f32, f32) {
+    let g = Stony(crate::world::Stones::new(&[(Vec3::new(x, 0.0, -14.0), scale, 0.0)]));
+    let mut v = Vehicle::new(def, Vec3::new(0.0, def.body.cg_height, 0.0));
+    set_speed(&mut v, speed, 3);
+    // hold the speed it had, as a driver would: compare against the same run with no stone
+    let base = Input { throttle: 0.35, ..Default::default() };
+    let inp = base;
+    let mut free = Vehicle::new(def, Vec3::new(0.0, def.body.cg_height, 0.0));
+    set_speed(&mut free, speed, 3);
+    let (mut worst, mut knock) = (0.0f32, 0.0f32);
+    for _ in 0..2500 {
+        // the driver keeps it pointing down the road
+        let head = v.quat * Vec3::new(0.0, 0.0, -1.0);
+        let steer = (head.x * 4.0 + v.pos.x * 0.15 + v.vel.x * 0.1).clamp(-1.0, 1.0);
+        let inp = Input { steer: -steer, ..inp };
+        v.step(DT, &inp, &g);
+        free.step(DT, &base, &FlatGround);
+        knock = knock.max(v.impact);
+        v.clear_events();
+        worst = worst.max(1.0 - (v.quat * Vec3::Y).y);
+        assert!(finite(&v));
+    }
+    (v.vel.length() / free.vel.length(), worst, knock)
+}
+
+/// A small stone is driven over: the wheel rides up it on the suspension and the car keeps its
+/// speed (it used to act like a wall and stop the car dead). A bigger one is a real jolt, but
+/// still not a crash.
+#[test]
+fn small_rocks_are_driven_over() {
+    for f in ["rally", "coupe", "truck", "hatch"] {
+        let def = CarDef::load(&format!("assets/cars/{f}.toml")).unwrap();
+        let track = def.body.size[0] * 0.5 - 0.15;
+        for (scale, x) in [(0.4f32, track), (0.6, track), (0.6, 0.0), (0.8, track), (0.9, track), (0.9, 0.0)] {
+            let (kept, tilt, knock) = over_stone(&def, scale, x, 20.0);
+            println!("{f}: stone {:.2} m tall {}: keeps {:.0}% of its speed, worst tilt {tilt:.2}, knock {knock:.1} m/s", scale * 0.58, if x == 0.0 { "under the middle" } else { "under a wheel" }, kept * 100.0);
+            assert!(kept > 0.93, "{f}: a {scale} stone took too much speed ({kept})");
+            assert!(tilt < 0.15, "{f}: a {scale} stone nearly rolled the car ({tilt})");
+        }
+    }
+}
+
+/// In the air, a fresh press of brake lifts the nose and throttle drops it, steering turns the car
+/// and steering with the handbrake rolls it. A pedal held from take-off does nothing, nor does
+/// anything on the ground.
+#[test]
+fn mid_air_adjusting() {
+    let def = rally();
+    let fly = |held: Input, press: Input| {
+        let mut v = Vehicle::new(&def, Vec3::new(0.0, 30.0, 0.0));
+        set_speed(&mut v, 20.0, 3);
+        v.vel.y = 0.0;
+        // take off holding `held`, then after 0.3 s switch to `press`
+        v.air_hold = [held.throttle, held.brake, held.steer];
+        for k in 0..900 {
+            v.step(DT, if k < 300 { &held } else { &press }, &FlatGround);
+        }
+        (v.quat * Vec3::new(0.0, 0.0, -1.0), v.quat * Vec3::X)
+    };
+    let none = Input::default();
+    let (f0, r0) = fly(none, none);
+    let (f_brake, _) = fly(none, Input { brake: 1.0, ..none });
+    let (f_thr, _) = fly(none, Input { throttle: 1.0, ..none });
+    let (f_held, _) = fly(Input { throttle: 1.0, ..none }, Input { throttle: 1.0, ..none });
+    let (f_right, _) = fly(none, Input { steer: 1.0, ..none });
+    let (_, r_roll) = fly(none, Input { steer: 1.0, handbrake: 1.0, ..none });
+    println!("nose: none {:.2}, brake {:.2}, throttle {:.2}, held throttle {:.2}; steer right heading x {:.2}; roll right x.y {:.2}", f0.y, f_brake.y, f_thr.y, f_held.y, f_right.x, r_roll.y);
+    assert!(f0.y.abs() < 0.05 && r0.y.abs() < 0.05);
+    assert!(f_brake.y > 0.4, "brake should lift the nose");
+    assert!(f_thr.y < -0.4, "throttle should drop the nose");
+    assert!(f_held.y.abs() < 0.05, "throttle held from take-off should do nothing");
+    assert!(f_right.x > 0.3, "steering right should turn right");
+    assert!(r_roll.y < -0.4, "steer right + handbrake should roll right side down");
+    // and it is gentle: half a second of full brake is well short of a flip
+    assert!(f_brake.y < 0.85);
+}
+
+/// The Rock Garden is a suspension test: far bumpier than an ordinary stage, the wheels working
+/// hard and leaving the ground now and then, but a car can still drive a full lap at a fair pace
+/// without rolling, rocks and all.
+#[test]
+fn rock_garden_shakes_but_is_drivable() {
+    let drive = |id: &str, f: &str| {
+        let def = CarDef::load(&format!("assets/cars/{f}.toml")).unwrap();
+        let st = crate::stages::STAGES.iter().find(|s| s.id == id).unwrap();
+        let w = crate::world::World::generate_with(st.seed, st.layout());
+        let (p, r) = w.spawn();
+        let mut v = Vehicle::new(&def, p);
+        v.place(p, r);
+        let n = w.centerline.len();
+        let (mut idx, mut travelled, mut t) = (0usize, 0usize, 0.0f32);
+        let (mut min_up, mut air, mut work, mut samples, mut hit, mut dmg) = (1.0f32, 0u32, 0.0f32, 0u32, 0.0f32, 0.0f32);
+        while travelled < n && t < 400.0 {
+            let s = v.state();
+            let dist = |i: usize| { let c = w.centerline[i % n]; Vec3::new(c.x - s.pos.x, 0.0, c.z - s.pos.z).length() };
+            while dist(idx + 1) < dist(idx) { idx = (idx + 1) % n; travelled += 1; }
+            let c = w.centerline[(idx + 4 + (s.speed_kmh / 3.6 * 0.4) as usize) % n];
+            let local = s.rot.inverse() * (c - s.pos);
+            let err = 65.0 - s.speed_kmh;
+            let inp = Input { throttle: (err * 0.1).clamp(0.0, 1.0), brake: (-err * 0.05).clamp(0.0, 1.0), steer: (local.x.atan2(-local.z) * 3.0).clamp(-1.0, 1.0), ..Default::default() };
+            for _ in 0..10 {
+                v.step(DT, &inp, &w);
+                let near: Vec<_> = w.solids_near(v.pos.x, v.pos.z).copied().collect();
+                v.collide(near.iter());
+                t += DT;
+            }
+            // the game takes the hardest knock each frame (here every 10 ms) as damage
+            hit = hit.max(v.impact);
+            if v.impact > 3.0 { dmg += ((v.impact - 3.0) / 32.0).min(0.6); }
+            v.clear_events();
+            assert!(finite(&v));
+            if t > 3.0 {
+                let s = v.state();
+                min_up = min_up.min((s.rot * Vec3::Y).y);
+                if s.wheels.iter().all(|w| !w.on_ground) { air += 1; }
+                work += s.wheels.iter().map(|w| w.susp_vel.abs()).sum::<f32>() * 0.25;
+                samples += 1;
+            }
+        }
+        let work = work / samples.max(1) as f32;
+        println!("{id} with the {f}: {:.0}% of a lap in {t:.0} s, suspension speed {work:.2} m/s avg, airborne {:.1}%, lowest up {min_up:.2}, hardest knock {hit:.1}, damage {dmg:.2}", travelled as f32 / n as f32 * 100.0, air as f32 / samples.max(1) as f32 * 100.0);
+        (travelled >= n, work, min_up, dmg)
+    };
+    let (_, calm, _, _) = drive("stage1", "rally");
+    for f in ["rally", "truck", "hatch"] {
+        let (done, work, up, dmg) = drive("rocks", f);
+        assert!(done, "{f}: did not finish the Rock Garden");
+        assert!(up > 0.5, "{f}: rolled on the Rock Garden");
+        // bumpers clip the bumps and the floor grounds out, but a lap at a steady pace is no wreck
+        assert!(dmg < 1.0, "{f}: a lap of the Rock Garden wrecks the car ({dmg})");
+        assert!(work > 4.0 * calm, "{f}: the Rock Garden should work the suspension far harder ({work} vs {calm})");
+    }
+}
+
 /// A car that runs wide into a guardrail is held on the road, not launched over it or let through.
 #[test]
 fn guardrails_hold_the_car() {
