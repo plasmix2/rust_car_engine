@@ -43,7 +43,8 @@ pub fn apply(base: &CarDef, steps: &[i8]) -> CarDef {
     }
     s.anti_roll_front *= 1.0 + 0.45 * k(3);
     s.anti_roll_rear *= 1.0 - 0.45 * k(3);
-    s.rest_length += 0.025 * k(4);
+    // the body sits up to 4 cm higher or lower on its wheels (the centre of mass goes with it)
+    s.ride_height += 0.04 * k(4);
     let b = &mut d.brakes;
     b.max_torque_front *= 1.0 + 0.15 * k(5);
     b.max_torque_rear *= 1.0 - 0.25 * k(5);

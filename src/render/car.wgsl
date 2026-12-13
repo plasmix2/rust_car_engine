@@ -402,6 +402,27 @@ fn droplets(uv: vec2<f32>, upright: f32, wet: f32, t: f32) -> vec3<f32> {
     return o;
 }
 
+/// The player's decals over the paint at body-space point p (n: body-space normal). Each is
+/// projected straight along its normal, fading out where the panel turns away from it.
+fn apply_decals(base: vec3<f32>, p: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
+    var c = base;
+    for (var k = 0; k < 8; k++) {
+        let a = g.decals[k * 3];
+        let b = g.decals[k * 3 + 1];
+        if (b.w < -0.5) { continue; }
+        let t = g.decals[k * 3 + 2].xyz;
+        let d = p - a.xyz;
+        let face = dot(n, b.xyz);
+        if (face < 0.15 || abs(dot(d, b.xyz)) > 0.3) { continue; }
+        let up = cross(b.xyz, t);
+        let uv = vec2<f32>(dot(d, t), -dot(d, up)) / a.w + vec2<f32>(0.5);
+        if (uv.x < 0.0 || uv.y < 0.0 || uv.x > 1.0 || uv.y > 1.0) { continue; }
+        let s = textureSampleLevel(decal_tex, lin_samp, uv, i32(b.w + 0.5), 0.0);
+        c = mix(c, s.rgb, s.a * smoothstep(0.15, 0.4, face));
+    }
+    return c;
+}
+
 @fragment
 fn fs_mesh(in: MOut) -> @location(0) vec4<f32> {
     // water on our own car (not ghosts: tint.w < 0); worked out before any branching so the
@@ -455,7 +476,9 @@ fn fs_mesh(in: MOut) -> @location(0) vec4<f32> {
     switch mid {
         case 0: {
             let k = livery(in.col.rgb, on, px, rich(in.tint.rgb));
-            col = clearcoat(k.base, k.dirt, Nw, V, sun, amb, ao) * (1.0 - 0.85 * k.seam);
+            var base = k.base;
+            if (in.tint.w > -0.5) { base = apply_decals(base, in.opos, on); }
+            col = clearcoat(base, k.dirt, Nw, V, sun, amb, ao) * (1.0 - 0.85 * k.seam);
         }
         case 1: {
             let kind = i32(in.col.r + 0.5);
@@ -529,7 +552,11 @@ fn fs_mesh(in: MOut) -> @location(0) vec4<f32> {
             let fres = 0.04 + 0.96 * pow(1.0 - nv, 5.0);
             col = base * (sun * nl + amb + hl) + sun * ggx(N, V, L, 0.6, 0.04) * 0.25 + env(R) * fres * 0.1;
         }
-        case 8: { col = clearcoat(in.col.rgb, smoothstep(0.5, 0.1, up) * 0.4, Nw, V, sun, amb, ao); }
+        case 8: {
+            var base = in.col.rgb;
+            if (in.tint.w > -0.5) { base = apply_decals(base, in.opos, on); }
+            col = clearcoat(base, smoothstep(0.5, 0.1, up) * 0.4, Nw, V, sun, amb, ao);
+        }
         case 9: { col = in.col.rgb * (sun * nl + amb * 1.1) + sun * ggx(N, V, L, 0.6, 0.04) * 0.1; }
         case 10: { col = clearcoat(in.col.rgb, 0.35, N, V, sun, amb * 0.6, ao); }
         case 11: {
@@ -569,6 +596,22 @@ fn fs_mesh(in: MOut) -> @location(0) vec4<f32> {
             let foam = clamp(edge * (0.55 + 0.45 * lace) + breakers * (0.45 + 0.55 * lace), 0.0, 1.0) * (1.0 - calm);
             let froth = vec3<f32>(0.80, 0.83, 0.84) * (sun * max(L.y, 0.0) * 0.5 + ambient(vec3<f32>(0.0, 1.0, 0.0)) * 1.4) * (1.0 - 0.6 * night);
             col = mix(col, froth, foam * 0.85);
+        }
+        case 13: {
+            // garage floor and walls: soft shade under the car, and a glossy floor that mirrors
+            // the lights a little
+            var occ = 1.0;
+            var gloss = 0.0;
+            if (N.y > 0.9) {
+                let rel = in.wpos.xz - g.shadow_a.xy;
+                let f = g.shadow_a.zw;
+                let q = abs(vec2<f32>(dot(rel, vec2<f32>(-f.y, f.x)), dot(rel, f))) - (g.shadow_c.xy - vec2<f32>(0.35));
+                let bd = length(max(q, vec2<f32>(0.0))) + min(max(q.x, q.y), 0.0) - 0.35;
+                occ = 1.0 - 0.8 * (1.0 - smoothstep(-0.5, 0.7, bd));
+                gloss = 1.0;
+            }
+            let fres = 0.03 + 0.97 * pow(1.0 - nv, 5.0);
+            col = in.col.rgb * (sun * nl + amb * occ) + env(R) * fres * mix(0.15, 0.3, gloss) * occ + min(sun * ggx(N, V, L, 0.22, 0.04) * 0.35 * gloss, vec3<f32>(4.0));
         }
         case 12: {
             // tunnel lamp: glows, a touch brighter at night

@@ -265,8 +265,9 @@ impl Vehicle {
         let w_rear = b.mass * G * b.cg_to_front_axle / b.wheelbase * 0.5;
         let xs_f = w_front / s.spring_front;
         let xs_r = w_rear / s.spring_rear;
-        let my_f = -b.cg_height + t.radius + s.rest_length - xs_f;
-        let my_r = -b.cg_height + t.radius + s.rest_length - xs_r;
+        // a raised ride height lifts the body on its wheels: the hubs sit that much lower
+        let my_f = -b.cg_height + t.radius + s.rest_length - xs_f - s.ride_height;
+        let my_r = -b.cg_height + t.radius + s.rest_length - xs_r - s.ride_height;
         let zf = -b.cg_to_front_axle;
         let zr = l_rear;
         let mut wheels = [Wheel::default(); 4];
