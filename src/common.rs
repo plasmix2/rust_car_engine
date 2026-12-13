@@ -23,6 +23,9 @@ pub trait Ground {
     fn drag(&self, _x: f32, _z: f32) -> f32 { 0.0 }
     /// Surface id, see `WheelState::surface`.
     fn surface(&self, _x: f32, _z: f32) -> u8 { 0 }
+    /// Height of the ground as the body shell meets it, if that differs from what the tyres feel
+    /// (loose stones get knocked aside by the body).
+    fn body_height(&self, x: f32, z: f32) -> f32 { self.height(x, z) }
 }
 
 pub struct FlatGround;

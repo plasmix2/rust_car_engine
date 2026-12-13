@@ -62,11 +62,14 @@ pub struct Land {
     /// island with water all round. The shore follows the outside of the road at a short distance,
     /// so the road runs along it
     pub sea: f32,
+    /// how broken up the road is: 0 = a graded track, 1 = moguls, whoops, potholes and loose
+    /// rocks the whole way round (a suspension test)
+    pub rough: f32,
 }
 
 impl Default for Land {
     fn default() -> Self {
-        Land { hills: 1.0, ridged: 0.0, sea: 0.0 }
+        Land { hills: 1.0, ridged: 0.0, sea: 0.0, rough: 0.0 }
     }
 }
 
@@ -535,6 +538,9 @@ pub struct World {
     pub rocks: Vec<(Vec3, f32, f32)>,
     /// Solid things: (x, z, radius) bucketed in 10 m cells.
     solid: std::collections::HashMap<(i32, i32), Vec<(f32, f32, f32, f32)>>,
+    /// Rocks small enough for a tyre to climb: (x, z, radius, height), bucketed in
+    /// `BUMP_CELL` cells. They are part of the ground the wheels feel, not walls.
+    pub stones: Stones,
     pub deform: crate::deform::Deform,
     rivers: Vec<River>,
     pub bridges: Vec<Bridge>,
@@ -656,6 +662,97 @@ fn base_height(x: f32, z: f32, seed: u32, land: Land) -> f32 {
     let big = f + (ridge * ridge * 1.25 - f) * land.ridged;
     let hills = land.hills * (38.0 * big + 6.0 * fbm(x * 0.02, z * 0.02, seed ^ 0x55, 3));
     8.0 + hills + rim(r)
+}
+
+/// Rocks up to this scale (about half a metre tall) are driven over; bigger ones are boulders.
+pub const CLIMBABLE_ROCK: f32 = 0.9;
+/// Size of a rock of scale 1, as drawn: half its width, and its top above the ground.
+const ROCK_HALF_WIDTH: f32 = 0.56;
+const ROCK_TOP: f32 = 0.58;
+/// How much of a stone's height the tyre feels: loose stones sink into the gravel and roll aside,
+/// and the tyre wraps round the top.
+const ROCK_FELT: f32 = 0.65;
+/// The most a stone lifts a wheel: about what a rally car's suspension can soak up at speed.
+const ROCK_FELT_MAX: f32 = 0.22;
+/// How far a tyre's curve reaches past a stone's edge as it rolls up onto it.
+const TYRE_ROUND: f32 = 0.42;
+/// The steepest a stone's face is felt to be, as a slope.
+const ROCK_SLOPE_FELT: f32 = 0.35;
+const BUMP_CELL: f32 = 4.0;
+
+/// Rocks small enough for a tyre to climb, as part of the ground the wheels feel rather than walls
+/// to crash into: (x, z, radius, height) bucketed in `BUMP_CELL` cells.
+#[derive(Default, Clone)]
+pub struct Stones {
+    cells: std::collections::HashMap<(i32, i32), Vec<(f32, f32, f32, f32)>>,
+}
+
+impl Stones {
+    /// The climbable ones among (position, scale, yaw) rocks.
+    pub fn new(rocks: &[(Vec3, f32, f32)]) -> Stones {
+        let mut cells: std::collections::HashMap<(i32, i32), Vec<(f32, f32, f32, f32)>> = Default::default();
+        for r in rocks.iter().filter(|r| r.1 <= CLIMBABLE_ROCK) {
+            let (rad, top) = (ROCK_HALF_WIDTH * r.1 + TYRE_ROUND, (ROCK_TOP * ROCK_FELT * r.1).min(ROCK_FELT_MAX));
+            let (x0, x1) = (((r.0.x - rad) / BUMP_CELL).floor() as i32, ((r.0.x + rad) / BUMP_CELL).floor() as i32);
+            let (z0, z1) = (((r.0.z - rad) / BUMP_CELL).floor() as i32, ((r.0.z + rad) / BUMP_CELL).floor() as i32);
+            for cz in z0..=z1 {
+                for cx in x0..=x1 {
+                    cells.entry((cx, cz)).or_default().push((r.0.x, r.0.z, rad, top));
+                }
+            }
+        }
+        Stones { cells }
+    }
+
+    /// Height of any stone at a point, and its slope (d/dx, d/dz). The stone is felt through a
+    /// tyre, so its rounded top is widened by the tyre's curve into a smooth hump.
+    pub fn at(&self, x: f32, z: f32) -> (f32, Vec2) {
+        let Some(list) = self.cells.get(&((x / BUMP_CELL).floor() as i32, (z / BUMP_CELL).floor() as i32)) else { return (0.0, Vec2::ZERO) };
+        let mut best = (0.0f32, Vec2::ZERO);
+        for &(rx, rz, rad, top) in list {
+            let (dx, dz) = (x - rx, z - rz);
+            let d2 = dx * dx + dz * dz;
+            if d2 >= rad * rad { continue; }
+            let d = d2.sqrt();
+            let a = std::f32::consts::PI * d / rad;
+            let h = top * 0.5 * (1.0 + a.cos());
+            if h > best.0 {
+                let slope = -top * 0.5 * a.sin() * std::f32::consts::PI / rad;
+                best = (h, if d > 1e-4 { Vec2::new(dx / d, dz / d) * slope } else { Vec2::ZERO });
+            }
+        }
+        best
+    }
+
+    /// The ground normal with a stone's face added: the wheel is lifted over it, and the slope
+    /// pushes back only as much as a rolling tyre feels it, not like a step.
+    pub fn tilt(&self, n: Vec3, x: f32, z: f32) -> Vec3 {
+        let g = self.at(x, z).1.clamp_length_max(ROCK_SLOPE_FELT);
+        if g == Vec2::ZERO { return n; }
+        (n / n.y.max(0.1) - Vec3::new(g.x, 0.0, g.y)).normalize()
+    }
+}
+
+/// Moguls, potholes and runs of whoops for a rough road, in metres up from the graded surface,
+/// at `s` metres along the lap.
+fn rough_road(x: f32, z: f32, s: f32, seed: u32) -> f32 {
+    use std::f32::consts::TAU;
+    // humps and holes a car-length apart, and smaller lumps between them
+    let moguls = (fbm(x * 0.17, z * 0.17, seed ^ 0xB0B, 2) - 0.5) * 0.6 + (fbm(x * 0.55, z * 0.55, seed ^ 0xB0C, 2) - 0.5) * 0.16;
+    // whoops: a run of evenly spaced rollers across the road, on some stretches of the lap
+    let run = smoothstep(0.48, 0.62, fbm(s * 0.006, 0.5, seed ^ 0x3A9, 2));
+    let whoops = 0.10 * (s * TAU / 9.0).sin() * run;
+    // and the odd stretch of washboard
+    let wash = smoothstep(0.55, 0.68, fbm(s * 0.009, 3.5, seed ^ 0x3AA, 2));
+    let washboard = 0.045 * (s * TAU / 2.2).sin() * wash;
+    moguls + whoops + washboard
+}
+
+/// 0 round the start line, rising to 1 a little way off it either side: the grid lines up and gets
+/// away on smooth ground.
+fn calm_start(i: usize, n: usize) -> f32 {
+    let d = i.abs_diff(GATE_INDEX).min(n - i.abs_diff(GATE_INDEX));
+    smoothstep(22.0, 40.0, d as f32)
 }
 
 /// The ring of high ground round the edge of the map.
@@ -832,6 +929,8 @@ impl World {
         let mut dist = vec![f32::MAX; N * N];
         let mut ry = vec![0.0f32; N * N];
         let mut seg = vec![0u32; N * N];
+        // where along the lap each cell sits, in road points (only the rough stage needs it)
+        let mut along = vec![0.0f32; if land.rough > 0.0 { N * N } else { 0 }];
         let to_i = |v: f32| ((v + HALF_EXTENT) / CELL);
         for si in 0..n_pts {
             let a = centerline[si];
@@ -857,6 +956,7 @@ impl World {
                         dist[idx] = d;
                         ry[idx] = a.y + (b.y - a.y) * t;
                         seg[idx] = si as u32;
+                        if let Some(a) = along.get_mut(idx) { *a = si as f32 + t; }
                     }
                 }
             }
@@ -915,6 +1015,11 @@ impl World {
                 }
                 // fine bumpiness, bigger off-road
                 h += (fbm(x * 0.35, z * 0.35, seed ^ 0xAB, 2) - 0.5) * (0.07 * (1.0 - 0.75 * asphalt[idx]) + 0.35 * w);
+                if land.rough > 0.0 && d < f32::MAX {
+                    // on the road and its verges, fading out into the land beyond
+                    let near = 1.0 - smoothstep(ROAD_HALF_WIDTH + 6.0, 30.0, d);
+                    h += land.rough * near * rough_road(x, z, along[idx] * spacing, seed) * calm_start(seg[idx] as usize, n_pts);
+                }
                 // rivers cut a gorge, right through the road: a bridge carries it over
                 let rd = rivers.iter().map(|r| r.dist(Vec2::new(x, z))).fold(f32::MAX, f32::min);
                 h -= RIVER_DEPTH * (1.0 - smoothstep(RIVER_BANK.0, RIVER_BANK.1, rd));
@@ -976,7 +1081,7 @@ impl World {
         }
 
         // ---- 4. trees -----------------------------------------------------------------------------
-        let mut w = World { heights, surf, asphalt, mud, snow: layout.snow, grip, road_dist: dist.clone(), centerline, trees: Vec::new(), rocks: Vec::new(), solid: Default::default(), deform: crate::deform::Deform::new(), rivers: rivers.clone(), bridges: Vec::new(), tunnels: Vec::new(), guardrails: Vec::new(), rail_solid: Default::default(), water: Vec::new(), jumps, wet: 0.0, length, coast: coast.clone(), n: N, half: HALF_EXTENT, cell: CELL, roads: Vec::new(), towns: Vec::new(), buildings: Vec::new() };
+        let mut w = World { heights, surf, asphalt, mud, snow: layout.snow, grip, road_dist: dist.clone(), centerline, trees: Vec::new(), rocks: Vec::new(), solid: Default::default(), stones: Default::default(), deform: crate::deform::Deform::new(), rivers: rivers.clone(), bridges: Vec::new(), tunnels: Vec::new(), guardrails: Vec::new(), rail_solid: Default::default(), water: Vec::new(), jumps, wet: 0.0, length, coast: coast.clone(), n: N, half: HALF_EXTENT, cell: CELL, roads: Vec::new(), towns: Vec::new(), buildings: Vec::new() };
         // bridge decks follow the road over the gorge, a little past each bank
         for &(st, len) in &spans {
             let deck: Vec<Vec3> = (0..len + 6).map(|o| w.centerline[(st + n_pts + o - 3) % n_pts]).collect();
@@ -1091,12 +1196,35 @@ impl World {
             let scale = 0.35 + 0.65 * rnd() + rnd().powi(6) * 1.8;
             w.rocks.push((Vec3::new(x, w.height(x, z), z), scale, rnd() * 6.28));
         }
+        // the rough stage: loose stones strewn over the road itself (never at the start, on a
+        // bridge or in a tunnel), from a separate random stream so nothing else moves
+        if land.rough > 0.0 {
+            let mut rng = hash2(11, 5, seed ^ 0x5701).to_bits() | 1;
+            let mut rnd = move || {
+                rng ^= rng << 13;
+                rng ^= rng >> 17;
+                rng ^= rng << 5;
+                (rng & 0x00FF_FFFF) as f32 / 16_777_216.0
+            };
+            for i in 0..n_pts {
+                if rnd() > 0.55 * land.rough || calm_start(i, n_pts) < 1.0 || near_bridge(i, 6) || near_tunnel(i, 4) { continue; }
+                let (a, b) = (w.centerline[i], w.centerline[(i + 1) % n_pts]);
+                let d = (b - a).normalize();
+                let off = (rnd() * 2.0 - 1.0) * (ROAD_HALF_WIDTH + 0.5);
+                let along_ = rnd() * 2.0;
+                let (x, z) = (a.x + d.x * along_ - d.z * off, a.z + d.z * along_ + d.x * off);
+                let scale = 0.28 + 0.5 * rnd() * rnd();
+                w.rocks.push((Vec3::new(x, w.height(x, z), z), scale, rnd() * 6.28));
+            }
+        }
+        // stones a tyre can climb are part of the ground; bigger boulders are crashed into
+        w.stones = Stones::new(&w.rocks);
 
         // what the car can crash into
         // (x, z, radius, top): trees and posts are taller than any car; a boulder is low enough to
         // catch the car under its sill and throw it over
         let mut solids: Vec<(f32, f32, f32, f32)> = w.trees.iter().map(|t| (t.pos.x, t.pos.z, 0.20 * t.scale + 0.04, f32::INFINITY)).collect();
-        solids.extend(w.rocks.iter().filter(|r| r.1 > 0.55).map(|r| (r.0.x, r.0.z, 0.45 * r.1, r.0.y + 0.58 * r.1)));
+        solids.extend(w.rocks.iter().filter(|r| r.1 > CLIMBABLE_ROCK).map(|r| (r.0.x, r.0.z, 0.45 * r.1, r.0.y + 0.58 * r.1)));
         let (p, q) = (w.centerline[GATE_INDEX], w.centerline[GATE_INDEX + 1]);
         let d = (q - p).normalize();
         for s in [-1.0, 1.0] {
@@ -1301,7 +1429,15 @@ impl Ground for World {
     fn height(&self, x: f32, z: f32) -> f32 {
         match self.deck_height(x, z) {
             Some(y) => y,
-            None => World::height(self, x, z) + self.deform.felt(x, z),
+            None => World::height(self, x, z) + self.deform.felt(x, z) + self.stones.at(x, z).0,
+        }
+    }
+
+    fn body_height(&self, x: f32, z: f32) -> f32 {
+        match self.deck_height(x, z) {
+            Some(y) => y,
+            // a loose stone mostly scrapes along under the floor and is shoved aside
+            None => World::height(self, x, z) + self.deform.felt(x, z) + 0.5 * self.stones.at(x, z).0,
         }
     }
 
@@ -1321,7 +1457,7 @@ impl Ground for World {
         let d = &self.deform;
         let rx = ((d.felt(x + E, z) - d.felt(x - E, z)) / (2.0 * E)).clamp(-0.25, 0.25) * 0.5;
         let rz = ((d.felt(x, z + E) - d.felt(x, z - E)) / (2.0 * E)).clamp(-0.25, 0.25) * 0.5;
-        Vec3::new(-dx - rx, 1.0, -dz - rz).normalize()
+        self.stones.tilt(Vec3::new(-dx - rx, 1.0, -dz - rz).normalize(), x, z)
     }
 
     fn surface(&self, x: f32, z: f32) -> u8 {

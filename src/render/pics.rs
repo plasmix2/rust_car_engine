@@ -19,7 +19,7 @@ macro_rules! pics {
 }
 
 /// (stage id, its pictures)
-const PICS: &[(&str, [&[u8]; PER_STAGE])] = pics!["stage1", "ridge", "sunset", "midnight", "storm", "frozen", "coast", "island", "horseshoe", "serpent", "openworld"];
+const PICS: &[(&str, [&[u8]; PER_STAGE])] = pics!["stage1", "ridge", "sunset", "midnight", "storm", "frozen", "coast", "island", "horseshoe", "serpent", "rocks", "openworld"];
 
 /// The pictures as one RGBA texture, ATLAS_W x ATLAS_H; a stage without pictures stays dark grey.
 pub fn build_atlas() -> Vec<u8> {

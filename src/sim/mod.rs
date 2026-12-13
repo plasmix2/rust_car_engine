@@ -25,6 +25,17 @@ const G: f32 = 9.81;
 const RPM_PER_RAD: f32 = 60.0 / std::f32::consts::TAU;
 const RAD_PER_RPM: f32 = std::f32::consts::TAU / 60.0;
 const MAX_SUBSTEP: f32 = 0.0011;
+/// Mid-air control: how long the wheels must be off the ground before it starts (s), the spin
+/// rates it steers towards (rad/s), and how quickly it can change the spin (rad/s^2).
+/// Shell points from here on are the floor pan.
+const SKID_PLATE: usize = 13;
+/// How hard a bumper corner (the first four shell points) must hit the ground to count as a crash.
+const BUMPER_KNOCK: f32 = 5.0;
+const AIR_DELAY: f32 = 0.12;
+const AIR_PITCH_RATE: f32 = 1.5;
+const AIR_YAW_RATE: f32 = 1.2;
+const AIR_ROLL_RATE: f32 = 2.0;
+const AIR_ACCEL: f32 = 4.0;
 /// Mud ploughing drag per wheel, as a fraction of its load per m/s of speed, and its cap.
 const MUD_PLOUGH: f32 = 0.0045;
 const MUD_PLOUGH_MAX: f32 = 0.09;
@@ -151,7 +162,12 @@ pub struct Vehicle {
     /// metal on the ground: sum of normal force x sliding speed (for audio)
     scrape: f32,
     /// points on the body shell that can touch the ground (body axes)
-    shell: [Vec3; 13],
+    shell: [Vec3; 16],
+    /// how long all four wheels have been off the ground
+    air_t: f32,
+    /// throttle, brake and steer as they were on take-off: held on through a jump they do
+    /// nothing, only a fresh press steers the car in the air
+    air_hold: [f32; 3],
     hand_out: f32,
     // engine / drivetrain
     omega_e: f32,
@@ -304,8 +320,12 @@ impl Vehicle {
                     Vec3::new(-hx, belt, zc - hz), Vec3::new(hx, belt, zc - hz), Vec3::new(-hx, belt, zc + hz), Vec3::new(hx, belt, zc + hz),
                     Vec3::new(-rx, roof, zc + rf), Vec3::new(rx, roof, zc + rf), Vec3::new(-rx, roof, zc + rr), Vec3::new(rx, roof, zc + rr),
                     Vec3::new(0.0, roof, zc),
+                    // the floor pan between the wheels, which grounds out on a big stone or crest
+                    Vec3::new(0.0, sill, zc - 0.25 * l), Vec3::new(0.0, sill, zc), Vec3::new(0.0, sill, zc + 0.25 * l),
                 ]
             },
+            air_t: 0.0,
+            air_hold: [0.0; 3],
             hand_out: 0.0,
             omega_e: c.idle,
             idle_i: 0.12,
@@ -1038,9 +1058,9 @@ impl Vehicle {
         let mut scrape = 0.0;
         let k_sh = c.mass * G * 25.0;
         let c_sh = 2.0 * 0.8 * (k_sh * c.mass / 6.0).sqrt() / 2.0;
-        for p_b in self.shell {
+        for (k, p_b) in self.shell.into_iter().enumerate() {
             let p = self.pos + rot * p_b;
-            let gy = ground.height(p.x, p.z);
+            let gy = ground.body_height(p.x, p.z);
             if p.y >= gy + 0.05 { continue; }
             let n = ground.normal(p.x, p.z);
             let depth = (gy - p.y) * n.y;
@@ -1058,6 +1078,10 @@ impl Vehicle {
             f_tot += f;
             tq_tot += r.cross(f);
             scrape += fn_ * st;
+            // the floor pan has a skid plate: grounding out on a rough road scrapes and thumps but
+            // does no damage
+            // nor does a bumper corner clipping a bump, unless it is driven in hard
+            if k >= SKID_PLATE || (k < 4 && -vn < BUMPER_KNOCK) { continue; }
             if -vn > 1.5 && -vn > self.hit.0 {
                 self.hit = (-vn, p_b);
             }
@@ -1080,9 +1104,49 @@ impl Vehicle {
         let iw_b = self.ang * c.inertia;
         let gyro = self.ang.cross(iw_b);
         self.ang += (tq_b - gyro) * c.inv_inertia * h;
+        self.air_control(h, input);
         self.pos += self.vel * h;
         let dq = Quat::from_scaled_axis(self.ang * h);
         self.quat = (self.quat * dq).normalize();
+    }
+
+    /// Mid-air adjusting: after a moment with all four wheels off the ground, a fresh press of
+    /// throttle or brake tips the nose down or up, steering turns the car, and steering with the
+    /// handbrake held rolls it. Arcade help, kept gentle: it nudges the body's spin towards a
+    /// modest rate and leaves it be when nothing is pressed.
+    fn air_control(&mut self, h: f32, input: &Input) {
+        let airborne = self.wheels.iter().all(|w| !w.on_ground);
+        let now = [input.throttle, input.brake, input.steer];
+        if !airborne {
+            self.air_t = 0.0;
+            self.air_hold = now;
+            return;
+        }
+        self.air_t += h;
+        // a pedal let go of since take-off counts afresh the next time it is pressed
+        let hold = &mut self.air_hold;
+        hold[0] = hold[0].min(now[0]);
+        hold[1] = hold[1].min(now[1]);
+        hold[2] = if hold[2] * now[2] > 0.0 { hold[2].signum() * hold[2].abs().min(now[2].abs()) } else { 0.0 };
+        let fresh = [(now[0] - hold[0]).max(0.0), (now[1] - hold[1]).max(0.0), now[2] - hold[2]];
+        // a hop over a bump is not a jump
+        let on = smoothstep(AIR_DELAY, AIR_DELAY + 0.1, self.air_t);
+        if on <= 0.0 { return; }
+        // body axes: +x pitches the nose up, +y turns left, +z rolls to the left
+        let roll = input.handbrake.clamp(0.0, 1.0);
+        let pitch = fresh[1] - fresh[0];
+        let steer = fresh[2];
+        let want = Vec3::new(pitch * AIR_PITCH_RATE, -steer * (1.0 - roll) * AIR_YAW_RATE, -steer * roll * AIR_ROLL_RATE);
+        let active = [pitch.abs() > 0.05, steer.abs() * (1.0 - roll) > 0.05, steer.abs() * roll > 0.05];
+        let step = AIR_ACCEL * h * on;
+        let a = self.ang.to_array();
+        let mut out = a;
+        for k in 0..3 {
+            if active[k] {
+                out[k] = a[k] + (want[k] - a[k]).clamp(-step, step);
+            }
+        }
+        self.ang = Vec3::from_array(out);
     }
 
     fn write_state(&mut self) {
