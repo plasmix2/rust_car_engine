@@ -32,7 +32,7 @@ use winit::window::{CursorGrabMode, Fullscreen, Window, WindowId};
 use car_def::CarDef;
 use common::{Env, Input, Sfx, VehicleState};
 use quality::Preset;
-use render::hud::{CarCard, Front, Hit, HudMode, MenuHud, MenuRow, Paint, StageCard, Tile, TuneHud, TuneRow, UpdateNote};
+use render::hud::{CarCard, Front, Hit, HudMode, LobbyPlayer, MenuHud, MenuRow, OnlineHud, Paint, StageCard, Tile, TuneHud, TuneRow, UpdateNote};
 use render::{Camera, Renderer};
 use stage::{Event, Stage};
 use world::World;
@@ -136,17 +136,16 @@ enum Item {
 const PAUSE_ITEMS: [Item; 14] = [Item::Resume, Item::Restart, Item::Mode, Item::Graphics, Item::Hud, Item::Camera, Item::TimeOfDay, Item::Weather, Item::Sound, Item::Music, Item::Fullscreen, Item::Controls, Item::MainMenu, Item::Quit];
 const SETTINGS_ITEMS: [Item; 10] = [Item::Graphics, Item::Hud, Item::Camera, Item::TimeOfDay, Item::Weather, Item::Sound, Item::Music, Item::Fullscreen, Item::Controls, Item::Back];
 
-/// Rows of the multiplayer screen.
-#[derive(Clone, Copy, PartialEq, Debug)]
-enum NetRow {
-    Name,
-    Create,
-    Join,
-    Code,
-    Drive,
-    Mode,
-    Leave,
-    Back,
+/// Buttons on the multiplayer screen, by their hit id (`Hit::Net`).
+mod net_btn {
+    pub const CREATE: u8 = 0;
+    pub const JOIN: u8 = 1;
+    pub const NAME: u8 = 2;
+    pub const PASTE: u8 = 3;
+    pub const DRIVE: u8 = 4;
+    pub const MODE: u8 = 5;
+    pub const LEAVE: u8 = 6;
+    pub const COPY: u8 = 7;
 }
 
 /// Another player's car to crash into, for one frame of physics.
@@ -241,6 +240,11 @@ struct Settings {
     wheel: Option<wheel::WheelCfg>,
     /// show what Spotify / the music app is playing
     music: Option<bool>,
+    /// prize money in the bank
+    money: Option<u32>,
+    /// cars bought in the garage (file names without .toml); free cars are always owned
+    #[serde(default)]
+    owned: Vec<String>,
 }
 
 fn settings_path() -> Option<PathBuf> {
@@ -252,6 +256,8 @@ fn settings_path() -> Option<PathBuf> {
 struct Demo {
     /// open the tuning screen on this setting
     tune: Option<usize>,
+    /// open the stage details on this stage
+    detail: Option<usize>,
     secs: f32,
     shot: String,
     tod: usize,
@@ -284,6 +290,8 @@ struct Demo {
     waypoint: Option<f32>,
     /// pretend a song is playing (to screenshot the music card)
     music: bool,
+    /// prize money to show
+    money: u32,
 }
 
 fn smoothstep(a: f32, b: f32, x: f32) -> f32 {
@@ -293,6 +301,16 @@ fn smoothstep(a: f32, b: f32, x: f32) -> f32 {
 
 /// Seconds added for being put back on the road in Time Attack.
 const RECOVER_PENALTY: f32 = 5.0;
+
+/// Steering offset a wrecked car's bent front end adds (at full damage). Kept small: at speed even
+/// 1% of lock curves the car several metres off line in a few seconds.
+const PULL_STEER: f32 = 0.012;
+
+/// Which way a hit bends the steering: only a blow to a front corner does (-1 left .. 1 right).
+/// Landings, scrapes along the floor, head-on and rear hits leave the steering true.
+fn steering_pull(at: Vec3, width: f32) -> f32 {
+    if at.z < 0.0 && at.x.abs() > 0.3 * width { at.x.signum() } else { 0.0 }
+}
 
 /// What crashes have done to the car.
 #[derive(Default, Clone, Copy)]
@@ -321,7 +339,15 @@ struct Game {
     /// when the network last ticked: it runs on real time, paused or not
     net_last: Instant,
     /// multiplayer screen: highlighted row, the name and code being typed, the last problem
-    net_sel: usize,
+    net_focus: u8,
+    /// typing a new name
+    name_edit: bool,
+    /// shift / ctrl held, for Ctrl+V and Ctrl+C
+    mods: winit::keyboard::ModifiersState,
+    /// kept open: on Linux a copied code only stays copied while its owner lives
+    clipboard: Option<arboard::Clipboard>,
+    /// clock time the room code was last copied
+    copied_at: f32,
     player_name: String,
     code_input: String,
     net_note: String,
@@ -392,6 +418,12 @@ struct Game {
     // stages
     stage_idx: usize,
     stage_sel: usize,
+    /// the stage details view, open on this picture
+    stage_detail: Option<usize>,
+    /// painted maps of each stage for the details view, drawn in the background on first look
+    stage_maps: Vec<Option<Arc<map::MapData>>>,
+    map_jobs: (std::sync::mpsc::Sender<(usize, map::MapData)>, std::sync::mpsc::Receiver<(usize, map::MapData)>),
+    map_pending: Vec<bool>,
     /// per stage: road outline for the menu card and lap length
     previews: Vec<(Vec<([f32; 2], f32, f32)>, f32)>,
     bests: Vec<Option<f32>>,
@@ -411,6 +443,13 @@ struct Game {
     map_data: Option<Arc<map::MapData>>,
     /// where the car has been on this stage (x, z), for the map
     trail: Vec<[f32; 2]>,
+    /// prize money, and the cars bought with it (file stems)
+    money: u32,
+    owned: std::collections::BTreeSet<String>,
+    /// the last car driven that we own: the garage falls back to it after looking at one for sale
+    last_owned: usize,
+    /// metres driven in free roam towards the next payout
+    roam_m: f32,
 }
 
 /// Name and details from a car's name, e.g. "Apex Coupe (RWD, 1350 kg)" -> ("Apex Coupe", "RWD, 1350 kg").
@@ -444,6 +483,20 @@ fn load_cars(first: &str, def: &CarDef) -> (Vec<(String, CarDef)>, usize) {
     (out, idx)
 }
 
+/// Free cars, and the ones bought, can be driven.
+fn owns(cars: &[(String, CarDef)], owned: &std::collections::BTreeSet<String>, i: usize) -> bool {
+    cars.get(i).is_some_and(|(p, d)| d.price == 0 || std::path::Path::new(p).file_stem().is_some_and(|s| owned.contains(&*s.to_string_lossy())))
+}
+
+/// Prize for finishing a timed run: by the stage's length, half as much again for a new best.
+fn stage_prize(len_m: f32, record: bool) -> u32 {
+    let base = (len_m / 1000.0 * 250.0).max(200.0);
+    let p = if record { base * 1.5 } else { base };
+    ((p / 10.0).round() * 10.0) as u32
+}
+/// Free roam pays this much per kilometre driven.
+const ROAM_PER_KM: u32 = 40;
+
 /// Performance figures for the garage.
 fn car_card(def: &CarDef) -> CarCard {
     let (name, sub) = split_car_name(&def.name);
@@ -457,6 +510,7 @@ fn car_card(def: &CarDef) -> CarCard {
         car_def::DriveLayout::FWD => ("Front-wheel drive", 0.45),
     };
     CarCard {
+        price: None,
         name: name.to_uppercase(),
         sub,
         stats: vec![
@@ -508,6 +562,10 @@ impl Game {
                 car_idx = i;
             }
         }
+        let owned: std::collections::BTreeSet<String> = saved.as_ref().map(|s| s.owned.iter().cloned().collect()).unwrap_or_default();
+        if !owns(&cars, &owned, car_idx) {
+            car_idx = (0..cars.len()).find(|&i| owns(&cars, &owned, i)).unwrap_or(0);
+        }
         if let Some(i) = demo.as_ref().and_then(|d| d.car) {
             car_idx = i % cars.len();
         }
@@ -554,7 +612,11 @@ impl Game {
             damage: Damage::default(),
             net: net::Session::offline(),
             net_last: Instant::now(),
-            net_sel: 0,
+            net_focus: net_btn::CREATE,
+            name_edit: false,
+            mods: Default::default(),
+            clipboard: None,
+            copied_at: -10.0,
             player_name: default_name(),
             code_input: String::new(),
             net_note: String::new(),
@@ -616,6 +678,10 @@ impl Game {
             home_sel: 0,
             stage_idx,
             stage_sel: stage_idx,
+            stage_detail: None,
+            stage_maps: vec![None; stages::STAGES.len()],
+            map_jobs: std::sync::mpsc::channel(),
+            map_pending: vec![false; stages::STAGES.len()],
             previews,
             bests,
             cars,
@@ -629,6 +695,10 @@ impl Game {
             map: map::MapView::default(),
             map_data: None,
             trail: Vec::new(),
+            money: 0,
+            owned: Default::default(),
+            last_owned: car_idx,
+            roam_m: 0.0,
         };
         g.tod = sd.tod;
         g.rain_on = sd.rain;
@@ -636,6 +706,8 @@ impl Game {
             g.rain = 1.0;
             g.wet = 1.0;
         }
+        g.owned = owned;
+        g.money = saved.as_ref().and_then(|s| s.money).unwrap_or(0);
         if let Some(st) = saved {
             if let Some(n) = st.name.as_deref().map(clean_name).filter(|n| !n.is_empty()) {
                 g.player_name = n;
@@ -656,6 +728,11 @@ impl Game {
         }
         if let Some(d) = g.demo.clone() {
             g.screen = d.screen.unwrap_or(Screen::Playing);
+            if let Some(k) = d.detail {
+                g.stage_sel = k % stages::STAGES.len();
+                g.stage_detail = Some(0);
+                g.request_stage_map(g.stage_sel);
+            }
             if let Some(k) = d.tune {
                 g.tuning = true;
                 g.tune_sel = k % tuning::KNOBS.len();
@@ -673,6 +750,7 @@ impl Game {
                 g.paint = p % PAINTS.len();
             }
             g.mouse = d.mouse;
+            g.money = d.money;
             g.server = d.server.clone();
             g.camera = d.camera;
             if d.stage.is_none() {
@@ -741,7 +819,7 @@ impl Game {
             return;
         }
         let car = std::path::Path::new(&self.cars[self.car_idx].0).file_stem().map(|s| s.to_string_lossy().into_owned());
-        let st = Settings { graphics: Some(self.preset.name().into()), hud: Some(self.hud_mode.name().into()), camera: Some(self.camera), car, paint: Some(self.paint), stage: Some(stages::STAGES[self.stage_idx].id.into()), tunes: self.tunes.clone(), name: Some(self.player_name.clone()), server: self.server.clone(), wheel: Some(self.wheel.cfg.clone()), music: Some(self.music_on) };
+        let st = Settings { graphics: Some(self.preset.name().into()), hud: Some(self.hud_mode.name().into()), camera: Some(self.camera), car, paint: Some(self.paint), stage: Some(stages::STAGES[self.stage_idx].id.into()), tunes: self.tunes.clone(), name: Some(self.player_name.clone()), server: self.server.clone(), wheel: Some(self.wheel.cfg.clone()), music: Some(self.music_on), money: Some(self.money), owned: self.owned.iter().cloned().collect() };
         if let (Some(p), Ok(t)) = (settings_path(), toml::to_string(&st)) {
             let _ = std::fs::write(p, t);
         }
@@ -1049,7 +1127,7 @@ impl Game {
             let moved = match hit {
                 Some(Hit::Tile(i)) if self.screen == Screen::Home => std::mem::replace(&mut self.home_sel, i as usize) != i as usize,
                 Some(Hit::Card(i)) if self.screen == Screen::Stages => std::mem::replace(&mut self.stage_sel, i as usize) != i as usize,
-                Some(Hit::Row(i) | Hit::Arrow(i, _)) if self.screen == Screen::Online => std::mem::replace(&mut self.net_sel, i as usize) != i as usize,
+                Some(Hit::Net(b)) if self.net_buttons().contains(&b) => std::mem::replace(&mut self.net_focus, b) != b,
                 Some(Hit::Row(i) | Hit::Arrow(i, _)) if (i as usize) < self.items().len() => std::mem::replace(&mut self.menu_sel, i as usize) != i as usize,
                 Some(Hit::Tune(i) | Hit::TuneArrow(i, _)) => std::mem::replace(&mut self.tune_sel, i as usize) != i as usize,
                 Some(Hit::Tab(_) | Hit::Car(_) | Hit::Paint(_) | Hit::TuneOpen) => true,
@@ -1079,16 +1157,13 @@ impl Game {
                 self.stage_sel = i as usize;
                 self.command(Cmd::Select);
             }
-            Hit::Row(i) | Hit::Arrow(i, _) if self.screen == Screen::Online => {
-                if let Some(&row) = self.net_rows().get(i as usize) {
-                    self.net_sel = i as usize;
-                    if row == NetRow::Mode {
-                        self.toggle_mode();
-                    } else {
-                        self.net_activate(row);
-                    }
-                    self.sfx(Sfx::UiTick);
-                }
+            Hit::Net(b) => {
+                self.net_press(b);
+                self.sfx(Sfx::UiTick);
+            }
+            Hit::Pic(k) => {
+                self.stage_detail = Some(k as usize);
+                self.sfx(Sfx::UiTick);
             }
             Hit::Row(i) => {
                 if let Some(&item) = self.items().get(i as usize) {
@@ -1112,8 +1187,12 @@ impl Game {
             }
             Hit::TuneOpen => {
                 self.garage_row = 2;
-                self.tuning = true;
-                self.sfx(Sfx::UiTick);
+                if !self.owns(self.car_idx) {
+                    self.buy_car();
+                } else {
+                    self.tuning = true;
+                    self.sfx(Sfx::UiTick);
+                }
             }
             Hit::Map(id) => self.map_button(id),
             Hit::Media(k) => {
@@ -1159,6 +1238,7 @@ impl Game {
         match self.screen {
             Screen::Stages => {
                 self.stage_sel = self.stage_idx;
+                self.stage_detail = None;
                 self.bests = (0..stages::STAGES.len()).map(|k| save_file(k, &self.def).and_then(|p| stage::saved_time(&p))).collect();
             }
             Screen::Settings => self.menu_sel = 0,
@@ -1197,10 +1277,30 @@ impl Game {
         self.save_settings();
     }
 
+    /// Start painting stage `i`'s map in the background, unless it is done or under way.
+    fn request_stage_map(&mut self, i: usize) {
+        if self.stage_maps[i].is_some() || self.map_pending[i] {
+            return;
+        }
+        if i == self.stage_idx {
+            self.stage_maps[i] = Some(self.map_data());
+            return;
+        }
+        self.map_pending[i] = true;
+        let tx = self.map_jobs.0.clone();
+        std::thread::spawn(move || {
+            let sd = &stages::STAGES[i];
+            let w = World::generate_with(sd.seed, sd.layout());
+            let _ = tx.send((i, map::MapData::build(&w, &[], sd.name)));
+        });
+    }
+
     /// Make the renderer for the window and current stage.
     fn build_renderer(&mut self) {
         let Some(window) = self.window.clone() else { return };
+        let painted = self.map_data();
         let mut r = Renderer::new(window, &self.def, &self.world);
+        r.hud_mut().mini = Some(painted);
         r.set_controls(&CONTROLS);
         r.set_preset(self.preset);
         r.set_controls_visible(false);
@@ -1241,12 +1341,45 @@ impl Game {
         self.save_settings();
     }
 
+    fn owns(&self, i: usize) -> bool {
+        owns(&self.cars, &self.owned, i)
+    }
+
+    /// Buy the car on show in the garage, if there is the money for it.
+    fn buy_car(&mut self) {
+        let i = self.car_idx;
+        if self.owns(i) {
+            return;
+        }
+        let price = self.cars[i].1.price;
+        if self.money < price {
+            self.sfx(Sfx::UiTick);
+            return;
+        }
+        self.money -= price;
+        if let Some(st) = std::path::Path::new(&self.cars[i].0).file_stem() {
+            self.owned.insert(st.to_string_lossy().into_owned());
+        }
+        self.last_owned = i;
+        self.sfx(Sfx::NewRecord);
+        self.save_settings();
+    }
+
+    /// Pay out prize money and say so.
+    fn earn(&mut self, amount: u32) {
+        self.money = self.money.saturating_add(amount);
+        self.save_settings();
+    }
+
     fn set_car(&mut self, i: usize) {
         let i = i % self.cars.len();
         if i == self.car_idx {
             return;
         }
         self.car_idx = i;
+        if self.owns(i) {
+            self.last_owned = i;
+        }
         self.def = tuning::apply(&self.cars[i].1, &self.tune());
         let st = self.vehicle.state();
         self.vehicle = sim::Vehicle::new(&self.def, st.pos);
@@ -1346,10 +1479,37 @@ impl Game {
                         4 => self.go_tab(3),
                         5 => {
                             self.screen = Screen::Online;
-                            self.net_sel = if self.net.in_room() { 1 } else { 0 };
+                            self.name_edit = false;
+                            self.net_focus = self.net_buttons()[0];
                         }
                         _ => self.quit = true,
                     },
+                    _ => return true,
+                }
+                self.sfx(Sfx::UiTick);
+                true
+            }
+            Screen::Stages if self.stage_detail.is_some() => {
+                let n = stages::STAGES.len();
+                let pic = self.stage_detail.unwrap_or(0);
+                let np = render::pics::PER_STAGE;
+                match c {
+                    Cmd::Left => self.stage_detail = Some((pic + np - 1) % np),
+                    Cmd::Right => self.stage_detail = Some((pic + 1) % np),
+                    Cmd::Up | Cmd::Down => {
+                        self.stage_sel = (self.stage_sel + if c == Cmd::Up { n - 1 } else { 1 }) % n;
+                        self.stage_detail = Some(0);
+                        self.request_stage_map(self.stage_sel);
+                    }
+                    Cmd::Pause => self.stage_detail = None,
+                    Cmd::Select | Cmd::Restart => {
+                        self.stage_detail = None;
+                        self.load_stage(self.stage_sel);
+                        // everyone in the room follows
+                        self.net.pick_stage(stages::STAGES[self.stage_idx].id);
+                        self.screen = Screen::Home;
+                        self.home_sel = 0;
+                    }
                     _ => return true,
                 }
                 self.sfx(Sfx::UiTick);
@@ -1370,11 +1530,9 @@ impl Game {
                     Cmd::Down => self.stage_sel = (self.stage_sel + 1) % n,
                     Cmd::Pause => self.screen = Screen::Home,
                     Cmd::Select | Cmd::Restart => {
-                        self.load_stage(self.stage_sel);
-                        // everyone in the room follows
-                        self.net.pick_stage(stages::STAGES[self.stage_idx].id);
-                        self.screen = Screen::Home;
-                        self.home_sel = 0;
+                        // a closer look first: pictures, the map and a button to drive it
+                        self.stage_detail = Some(0);
+                        self.request_stage_map(self.stage_sel);
                     }
                     _ => return true,
                 }
@@ -1407,6 +1565,7 @@ impl Game {
                         self.garage_row = (self.garage_row + if c == Cmd::Up { 2 } else { 1 }) % 3;
                         self.sfx(Sfx::UiTick);
                     }
+                    Cmd::Select if (self.garage_row == 0 || self.garage_row == 2) && !self.owns(self.car_idx) => self.buy_car(),
                     Cmd::Select if self.garage_row == 2 => {
                         self.tuning = true;
                         self.sfx(Sfx::UiTick);
@@ -1430,14 +1589,14 @@ impl Game {
                 true
             }
             Screen::Online => {
-                let rows = self.net_rows();
-                let n = rows.len();
-                self.net_sel = self.net_sel.min(n - 1);
+                let btns = self.net_buttons();
+                let n = btns.len();
+                let i = btns.iter().position(|b| *b == self.net_focus).unwrap_or(0);
                 match c {
-                    Cmd::Up => self.net_sel = (self.net_sel + n - 1) % n,
-                    Cmd::Down => self.net_sel = (self.net_sel + 1) % n,
-                    Cmd::Left | Cmd::Right if rows[self.net_sel] == NetRow::Mode => self.toggle_mode(),
-                    Cmd::Select | Cmd::Restart => self.net_activate(rows[self.net_sel]),
+                    _ if self.name_edit && matches!(c, Cmd::Select | Cmd::Restart | Cmd::Pause) => self.finish_name(),
+                    Cmd::Left | Cmd::Up => self.net_focus = btns[(i + n - 1) % n],
+                    Cmd::Right | Cmd::Down => self.net_focus = btns[(i + 1) % n],
+                    Cmd::Select | Cmd::Restart => self.net_press(btns[i]),
                     Cmd::Pause => self.screen = Screen::Home,
                     _ => return true,
                 }
@@ -1530,113 +1689,36 @@ impl Game {
 
     // ------------------------------------------------------------------ multiplayer
 
-    fn net_rows(&self) -> &'static [NetRow] {
-        use NetRow::*;
+    /// 0 not in a room, 1 connecting, 2 in a room
+    fn net_phase(&self) -> u8 {
         if self.net.in_room() {
-            &[Code, Drive, Mode, Leave, Back]
+            2
         } else if self.net.active() {
-            &[Leave, Back]
+            1
         } else {
-            &[Name, Create, Join, Back]
+            0
         }
     }
 
-    /// The row being typed into, if any.
-    fn typing(&self) -> Option<NetRow> {
-        if self.screen != Screen::Online || self.controls_open() {
-            return None;
-        }
-        self.net_rows().get(self.net_sel).copied().filter(|r| matches!(r, NetRow::Name | NetRow::Join))
-    }
-
-    fn type_text(&mut self, text: &str) {
-        match self.typing() {
-            Some(NetRow::Name) => {
-                for ch in text.chars().filter(|c| !c.is_control()) {
-                    if self.player_name.chars().count() < NAME_LEN {
-                        self.player_name.push(ch);
-                    }
-                }
-            }
-            Some(NetRow::Join) => {
-                for ch in text.chars().filter(|c| c.is_ascii_alphanumeric()) {
-                    if self.code_input.len() < CODE_LEN {
-                        self.code_input.push(ch.to_ascii_uppercase());
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-
-    fn type_backspace(&mut self) {
-        match self.typing() {
-            Some(NetRow::Name) => {
-                self.player_name.pop();
-            }
-            Some(NetRow::Join) => {
-                self.code_input.pop();
-            }
-            _ => {}
+    /// The buttons on the multiplayer screen right now, in the order the arrow keys move.
+    fn net_buttons(&self) -> &'static [u8] {
+        use net_btn::*;
+        match self.net_phase() {
+            2 => &[DRIVE, MODE, COPY, LEAVE],
+            1 => &[LEAVE],
+            _ => &[CREATE, JOIN, NAME],
         }
     }
 
     fn net_status(&self) -> String {
-        if self.net.in_room() {
-            let n = self.net.remotes.len() + 1;
-            format!("Room {}  \u{00b7}  {n} {}", self.net.room.as_deref().unwrap_or(""), if n == 1 { "driver" } else { "drivers" })
-        } else if self.net.active() {
-            "Connecting...".into()
-        } else if !self.net_note.is_empty() {
-            self.net_note.clone()
-        } else if ws::server_url(self.server.as_deref()).is_none() {
-            "No multiplayer server set up yet".into()
-        } else {
-            "Drive together online".into()
-        }
-    }
-
-    fn net_row_text(&self, row: NetRow) -> (&'static str, String, bool, String) {
-        let blink = (self.clock * 2.0).fract() < 0.5;
-        let typing = self.typing() == Some(row);
-        let cursor = if typing && blink { "_" } else { " " };
-        let stage = stages::STAGES[self.stage_idx].name.to_string();
-        match row {
-            NetRow::Name => ("Your name", format!("{}{cursor}", self.player_name), false, "Shown over your car to the\nother drivers. Type to change it.".into()),
-            NetRow::Create => {
-                if ws::server_url(self.server.as_deref()).is_none() {
-                    ("Create room", "No server".into(), false, "This game has no multiplayer\nserver set up yet.\nSee docs/multiplayer.md.".into())
-                } else {
-                    ("Create room", stage, false, "Opens a new room on this stage\nand gives you a code to share.\nPick the stage in Stages first.".into())
-                }
+        match self.net_phase() {
+            2 => {
+                let n = self.net.remotes.len() + 1;
+                format!("In room {}  \u{00b7}  {n} {}", self.net.room.as_deref().unwrap_or(""), if n == 1 { "driver" } else { "drivers" })
             }
-            NetRow::Join => (
-                "Join room",
-                if self.code_input.is_empty() && !typing { "Type code".into() } else { format!("{}{cursor}", self.code_input) },
-                false,
-                "Type the 5-letter code a friend\ngave you, then press Enter.".into(),
-            ),
-            NetRow::Code => {
-                let mut desc = String::from("Give this code to your friends.\nThey pick Multiplayer, Join room.\n\nIN THE ROOM");
-                let mut names = vec![format!("{} (you)", self.player_name)];
-                for (_, r, _) in self.net.players(self.vehicle.state().pos) {
-                    names.push(match r.best_lap {
-                        Some(t) => format!("{}  {}", r.info.name, render::hud::fmt_time(t)),
-                        None => r.info.name.clone(),
-                    });
-                }
-                // two to a line so a full room still fits
-                for pair in names.chunks(2) {
-                    desc.push('\n');
-                    desc.push_str(&pair.join(",  "));
-                }
-                ("Room code", self.net.room.clone().unwrap_or_default(), false, desc)
-            }
-            NetRow::Drive => ("Drive", stage, false, "Start driving. Everyone in the\nroom is on this stage with you.\nChanging the stage in Stages\nchanges it for the whole room.".into()),
-            NetRow::Mode => ("Mode", if self.mode == GameMode::TimeAttack { "Time Attack" } else { "Free Roam" }.into(), true, "Free Roam: just drive together.\nTime Attack: timed laps, and\neveryone sees your lap times.".into()),
-            NetRow::Leave if !self.net.in_room() => ("Cancel", String::new(), false, "Stop connecting.".into()),
-            NetRow::Leave => ("Leave room", String::new(), false, "Leave the room and drive alone.".into()),
-            NetRow::Back => ("Back", String::new(), false, if self.net.in_room() { "Back to the main menu.\nYou stay in the room." } else { "Back to the main menu." }.into()),
+            1 => "Connecting...".into(),
+            _ if ws::server_url(self.server.as_deref()).is_none() => "No multiplayer server set up yet".into(),
+            _ => "Drive together online".into(),
         }
     }
 
@@ -1644,29 +1726,156 @@ impl Game {
         self.mode = if self.mode == GameMode::TimeAttack { GameMode::FreeRoam } else { GameMode::TimeAttack };
     }
 
-    fn net_activate(&mut self, row: NetRow) {
-        match row {
-            NetRow::Name => {
-                self.player_name = clean_name(&self.player_name);
-                if self.player_name.is_empty() {
-                    self.player_name = default_name();
+    fn finish_name(&mut self) {
+        self.name_edit = false;
+        self.player_name = clean_name(&self.player_name);
+        if self.player_name.is_empty() {
+            self.player_name = default_name();
+        }
+        self.save_settings();
+    }
+
+    /// A button on the multiplayer screen pressed (Enter, click or pad).
+    fn net_press(&mut self, b: u8) {
+        if self.name_edit && b != net_btn::NAME {
+            self.finish_name();
+        }
+        self.net_focus = b;
+        match b {
+            net_btn::CREATE => self.go_online(None),
+            net_btn::JOIN if self.code_input.len() == CODE_LEN => self.go_online(Some(self.code_input.clone())),
+            net_btn::JOIN => {}
+            net_btn::NAME => {
+                if self.name_edit {
+                    self.finish_name();
+                } else {
+                    self.name_edit = true;
                 }
-                self.save_settings();
-                self.net_sel += 1;
             }
-            NetRow::Create => self.go_online(None),
-            NetRow::Join if self.code_input.len() == CODE_LEN => self.go_online(Some(self.code_input.clone())),
-            NetRow::Join => self.net_note = "Type the 5-letter room code first".into(),
-            NetRow::Code => {}
-            NetRow::Drive => self.start_stage(),
-            NetRow::Mode => self.toggle_mode(),
-            NetRow::Leave => {
+            net_btn::PASTE => {
+                self.net_focus = net_btn::JOIN;
+                self.paste_code();
+            }
+            net_btn::DRIVE => self.start_stage(),
+            net_btn::MODE => self.toggle_mode(),
+            net_btn::COPY => self.copy_code(),
+            net_btn::LEAVE => {
                 // dropping the old session closes its socket
+                let was_in = self.net.in_room();
                 self.net = net::Session::offline();
-                self.net_note = "You left the room".into();
-                self.net_sel = 0;
+                self.net_note = if was_in { "You left the room".into() } else { String::new() };
+                self.net_focus = net_btn::CREATE;
             }
-            NetRow::Back => self.screen = Screen::Home,
+            _ => {}
+        }
+    }
+
+    fn clipboard(&mut self) -> Option<&mut arboard::Clipboard> {
+        if self.clipboard.is_none() {
+            self.clipboard = arboard::Clipboard::new().ok();
+        }
+        self.clipboard.as_mut()
+    }
+
+    fn copy_code(&mut self) {
+        let Some(code) = self.net.room.clone().filter(|_| self.net.in_room()) else { return };
+        if self.clipboard().is_some_and(|c| c.set_text(code).is_ok()) {
+            self.copied_at = self.clock;
+        }
+    }
+
+    /// Ctrl+V: a room code from the clipboard, even from inside a sentence ("join me in K7QXM!").
+    fn paste_code(&mut self) {
+        let Some(text) = self.clipboard().and_then(|c| c.get_text().ok()) else { return };
+        if let Some(code) = find_code(&text) {
+            self.code_input = code;
+            self.net_focus = net_btn::JOIN;
+            self.net_press(net_btn::JOIN);
+        } else {
+            self.net_note = "There is no room code on the clipboard".into();
+        }
+    }
+
+    /// Keys on the multiplayer screen. Letters and digits type the room code (or the name while
+    /// it is being changed), so there is nothing to select first. Returns true if used up.
+    fn net_key(&mut self, code: KeyCode, text: Option<&str>) -> bool {
+        if self.screen != Screen::Online || self.controls_open() {
+            return false;
+        }
+        let ctrl = self.mods.control_key() || self.mods.super_key();
+        if ctrl {
+            match code {
+                KeyCode::KeyV if self.net_phase() == 0 => self.paste_code(),
+                KeyCode::KeyC => self.copy_code(),
+                _ => return false,
+            }
+            return true;
+        }
+        if self.name_edit {
+            match code {
+                KeyCode::Backspace => {
+                    self.player_name.pop();
+                }
+                KeyCode::Enter | KeyCode::NumpadEnter | KeyCode::Escape | KeyCode::Tab => self.finish_name(),
+                _ => {
+                    for ch in text.unwrap_or("").chars().filter(|c| !c.is_control()) {
+                        if self.player_name.chars().count() < NAME_LEN {
+                            self.player_name.push(ch);
+                        }
+                    }
+                }
+            }
+            return true;
+        }
+        if self.net_phase() != 0 {
+            return false;
+        }
+        if code == KeyCode::Backspace {
+            self.code_input.pop();
+            self.net_focus = net_btn::JOIN;
+            self.net_note.clear();
+            return true;
+        }
+        let typed: Vec<char> = text.unwrap_or("").chars().filter(|c| c.is_ascii_alphanumeric()).collect();
+        if typed.is_empty() {
+            return false;
+        }
+        for ch in typed {
+            if self.code_input.len() < CODE_LEN {
+                self.code_input.push(ch.to_ascii_uppercase());
+            }
+        }
+        self.net_focus = net_btn::JOIN;
+        self.net_note.clear();
+        self.sfx(Sfx::UiTick);
+        // the fifth letter joins straight away
+        if self.code_input.len() == CODE_LEN {
+            self.net_press(net_btn::JOIN);
+        }
+        true
+    }
+
+    /// What the multiplayer screen shows.
+    fn online_hud(&self) -> OnlineHud {
+        let phase = self.net_phase();
+        let mut players = vec![LobbyPlayer { name: self.player_name.clone(), car: split_car_name(&self.def.name).0, color: to_srgb(PAINTS[self.paint].1.unwrap_or(self.def.body.color)), best: None, you: true }];
+        for (_, r, _) in self.net.players(self.vehicle.state().pos) {
+            let car = self.cars.iter().find(|(p, _)| std::path::Path::new(p).file_stem().is_some_and(|s| s.to_string_lossy() == r.info.car)).map_or(r.info.car.clone(), |(_, d)| split_car_name(&d.name).0);
+            players.push(LobbyPlayer { name: r.info.name.clone(), car, color: to_srgb(self.paint_of(&r.info)), best: r.best_lap.map(render::hud::fmt_time), you: false });
+        }
+        OnlineHud {
+            sub: self.net_status(),
+            error: if phase == 0 { self.net_note.clone() } else { String::new() },
+            name: self.player_name.clone(),
+            name_edit: self.name_edit,
+            server: ws::server_url(self.server.as_deref()).is_some(),
+            stage: stages::STAGES[self.stage_idx].name.to_string(),
+            phase,
+            code: if phase == 2 { self.net.room.clone().unwrap_or_default() } else { self.code_input.clone() },
+            players,
+            mode: if self.mode == GameMode::TimeAttack { "TIME ATTACK" } else { "FREE ROAM" }.into(),
+            focus: self.net_focus,
+            copied: self.clock - self.copied_at,
         }
     }
 
@@ -1684,7 +1893,8 @@ impl Game {
         s.join(code.as_deref().unwrap_or(""), stages::STAGES[self.stage_idx].id, self.player_info());
         self.net = s;
         self.net_note.clear();
-        self.net_sel = 0;
+        self.name_edit = false;
+        self.net_focus = net_btn::LEAVE;
         self.save_settings();
     }
 
@@ -1701,7 +1911,7 @@ impl Game {
                     if let Some(i) = stage_of(&stage) {
                         self.load_stage(i);
                     }
-                    self.net_sel = 1;
+                    self.net_focus = net_btn::DRIVE;
                     self.note(&format!("ROOM {room}"));
                 }
                 net::NetEvent::Joined(n) => self.note(&format!("{} JOINED", n.to_uppercase())),
@@ -1735,7 +1945,8 @@ impl Game {
                         println!("closed: {why}");
                     }
                     self.net_note = why;
-                    self.net_sel = 0;
+                    // a wrong code stays typed in, ready to fix
+                    self.net_focus = if self.code_input.is_empty() { net_btn::CREATE } else { net_btn::JOIN };
                     self.banner("OFFLINE", 2.0, [1.0, 0.55, 0.2, 1.0]);
                 }
             }
@@ -1963,7 +2174,9 @@ impl Game {
         let mut input = Input {
             throttle: self.throttle.max(self.pad.throttle),
             brake: self.brake.max(self.pad.brake),
-            steer: if self.pad.steer != 0.0 { self.pad.steer } else { self.steer },
+            // whichever is being turned further wins, so a wheel resting a hair off centre (or a
+            // pad's stick) cannot lock the keyboard out, nor the keyboard the pad
+            steer: if self.steer.abs() > self.pad.steer.abs() { self.steer } else { self.pad.steer },
             handbrake: (k.handbrake || self.pad.handbrake) as u8 as f32,
             shift_up: k.shift_up,
             shift_down: k.shift_down,
@@ -1977,7 +2190,7 @@ impl Game {
         // a battered car has less power and pulls to one side
         let d = self.damage;
         input.throttle *= 1.0 - 0.4 * smoothstep(0.15, 1.0, d.amount);
-        input.steer = (input.steer + d.pull * 0.07 * smoothstep(0.2, 1.0, d.amount)).clamp(-1.0, 1.0);
+        input.steer = (input.steer + d.pull * PULL_STEER * smoothstep(0.2, 1.0, d.amount)).clamp(-1.0, 1.0);
         let in_menu = self.screen != Screen::Playing;
         if (self.stage.held() && self.mode == GameMode::TimeAttack) || in_menu {
             input = Input { handbrake: 1.0, ..Default::default() };
@@ -2046,7 +2259,7 @@ impl Game {
             if state.impact > self.damage.worst {
                 self.damage.worst = state.impact;
                 self.damage.angle = state.impact_at.x.atan2(-state.impact_at.z);
-                self.damage.pull = state.impact_at.x.signum();
+                self.damage.pull = steering_pull(state.impact_at, self.def.body.size[0]);
             }
             if before < 0.5 && self.damage.amount >= 0.5 {
                 self.banner("HEAVY DAMAGE", 2.0, [1.0, 0.3, 0.25, 1.0]);
@@ -2102,6 +2315,19 @@ impl Game {
 
         // ---- stage
         let speed = state.vel.length();
+        // free roam pays by the kilometre
+        if self.mode == GameMode::FreeRoam && self.screen == Screen::Playing && !self.paused && self.demo.is_none() {
+            self.roam_m += speed.min(120.0) * dt;
+            if self.roam_m >= 1000.0 {
+                self.roam_m -= 1000.0;
+                self.earn(ROAM_PER_KM);
+                self.banner(&format!("+{}", render::hud::fmt_money(ROAM_PER_KM)), 1.5, [0.25, 0.95, 0.45, 1.0]);
+            }
+        }
+        // a car only looked at in the garage goes back for one we own
+        if self.screen != Screen::Garage && !self.owns(self.car_idx) && self.demo.is_none() {
+            self.set_car(self.last_owned);
+        }
         let events = self.stage.update(&self.world, state.pos, state.rot, speed, dt);
         // free roam and the menus get no countdown, splits or calls
         let events = if self.mode == GameMode::FreeRoam || self.screen != Screen::Playing { Vec::new() } else { events };
@@ -2127,7 +2353,9 @@ impl Game {
                 }
                 Event::Finish { time, record } => {
                     self.net.finished_lap(time);
-                    self.banner(&format!("{}{}:{:05.2}", if record { "NEW BEST  " } else { "FINISH  " }, (time / 60.0) as u32, time % 60.0), 4.0, if record { green } else { white });
+                    let prize = stage_prize(self.previews[self.stage_idx].1, record);
+                    self.earn(prize);
+                    self.banner(&format!("{}{}:{:05.2}   +{}", if record { "NEW BEST  " } else { "FINISH  " }, (time / 60.0) as u32, time % 60.0, render::hud::fmt_money(prize)), 4.0, if record { green } else { white });
                     self.sfx(if record { Sfx::NewRecord } else { Sfx::Finish });
                     if let Some(a) = self.audio.as_mut() { a.say(if record { &["finish", "well_done"] } else { &["finish"] }); }
                 }
@@ -2182,19 +2410,13 @@ impl Game {
                 })
                 .collect();
             Some(MenuHud { title: if self.screen == Screen::Settings { "SETTINGS".into() } else { "PAUSED".into() }, sub: String::new(), rows, sel: self.menu_sel })
-        } else if self.screen == Screen::Online && !self.controls_open() {
-            let rows = self
-                .net_rows()
-                .iter()
-                .map(|&row| {
-                    let (label, value, adjust, desc) = self.net_row_text(row);
-                    MenuRow { label: label.into(), value, adjust, desc }
-                })
-                .collect();
-            Some(MenuHud { title: "MULTIPLAYER".into(), sub: self.net_status(), rows, sel: self.net_sel.min(self.net_rows().len() - 1) })
         } else {
             None
         };
+        while let Ok((i, md)) = self.map_jobs.1.try_recv() {
+            self.stage_maps[i] = Some(Arc::new(md));
+            self.map_pending[i] = false;
+        }
         let front = match self.screen {
             Screen::Title => Some(Front::Title),
             Screen::Home => Some(Front::Home {
@@ -2206,11 +2428,13 @@ impl Game {
                 },
             }),
             Screen::Stages => Some(Front::Stages {
+                detail: self.stage_detail,
                 cards: stages::STAGES
                     .iter()
                     .zip(&self.previews)
                     .zip(&self.bests)
-                    .map(|((st, (outline, len)), best)| StageCard {
+                    .enumerate()
+                    .map(|(i, ((st, (outline, len)), best))| StageCard {
                         name: st.name.into(),
                         blurb: st.blurb.into(),
                         length: format!("{:.1} KM", len / 1000.0),
@@ -2222,13 +2446,15 @@ impl Game {
                         sea: st.land.sea > 0.0,
                         best: best.map(render::hud::fmt_time),
                         outline: outline.clone(),
+                        map: self.stage_maps[i].clone(),
                     })
                     .collect(),
                 sel: self.stage_sel,
                 current: self.stage_idx,
             }),
             Screen::Garage => Some(Front::Garage {
-                cars: self.cars.iter().map(|(_, d)| car_card(d)).collect(),
+                cars: self.cars.iter().enumerate().map(|(i, (_, d))| CarCard { price: (!self.owns(i)).then_some(d.price), ..car_card(d) }).collect(),
+                money: self.money,
                 sel: self.car_idx,
                 paints: PAINTS.iter().map(|(n, c)| Paint { color: to_srgb(c.unwrap_or(self.def.body.color)), name: n.to_uppercase() }).collect(),
                 paint: self.paint,
@@ -2254,7 +2480,8 @@ impl Game {
                     }
                 }),
             }),
-            Screen::Settings | Screen::Online | Screen::Playing => None,
+            Screen::Online => Some(Front::Online(self.online_hud())),
+            Screen::Settings | Screen::Playing => None,
         };
         let tab = self.tab();
         // the update card stays out of the way while actually driving
@@ -2384,6 +2611,7 @@ impl Game {
             h.menu = menu;
             h.front = front;
             h.tab = tab;
+            h.money = tab.map(|_| render::hud::fmt_money(self.money));
             h.update = upd;
         }
         self.mouse_hover();
@@ -2464,7 +2692,7 @@ impl Game {
     /// Run the demo drive and save the picture.
     fn run_demo(&mut self, d: Demo) {
         if let Some(v) = d.damage {
-            self.damage = Damage { amount: v.x, angle: v.y, worst: 99.0, pull: v.y.signum(), stuck: 0.0 };
+            self.damage = Damage { amount: v.x, angle: v.y, worst: 99.0, pull: if v.y.abs() > 0.3 { v.y.signum() } else { 0.0 }, stuck: 0.0 };
         }
         if let Some(r) = self.renderer.as_mut() {
             r.set_controls_visible(false);
@@ -2652,6 +2880,7 @@ impl ApplicationHandler for Game {
                 _ => {}
             },
             WindowEvent::CursorLeft { .. } => self.mouse = None,
+            WindowEvent::ModifiersChanged(m) => self.mods = m.state(),
             WindowEvent::MouseWheel { delta, .. } if self.in_menus() => {
                 let dy = match delta {
                     MouseScrollDelta::LineDelta(_, y) => y,
@@ -2691,24 +2920,9 @@ impl ApplicationHandler for Game {
             WindowEvent::KeyboardInput { event, .. } => {
                 let down = event.state == ElementState::Pressed;
                 let PhysicalKey::Code(code) = event.physical_key else { return };
-                // typing a name or room code: letters are letters, not driving keys
-                if down && self.typing().is_some() {
-                    match code {
-                        KeyCode::Backspace => self.type_backspace(),
-                        KeyCode::Enter | KeyCode::NumpadEnter => self.command(Cmd::Select),
-                        KeyCode::Escape => self.command(Cmd::Pause),
-                        KeyCode::ArrowUp => self.command(Cmd::Up),
-                        KeyCode::ArrowDown | KeyCode::Tab => self.command(Cmd::Down),
-                        KeyCode::F1 | KeyCode::F11 => {}
-                        _ => {
-                            if let Some(t) = event.text.as_ref() {
-                                self.type_text(t);
-                            }
-                        }
-                    }
-                    if !matches!(code, KeyCode::F1 | KeyCode::F11) {
-                        return;
-                    }
+                // multiplayer screen: letters type the room code (or the name), not driving keys
+                if down && self.net_key(code, event.text.as_deref()) {
+                    return;
                 }
                 if self.map.open && self.map_key(code, down, event.repeat) {
                     return;
@@ -2759,6 +2973,16 @@ impl ApplicationHandler for Game {
             el.exit();
         }
     }
+}
+
+/// The first 5-letter word in `text` (a room code), else its first 5 letters and digits.
+fn find_code(text: &str) -> Option<String> {
+    let word = text.split(|c: char| !c.is_ascii_alphanumeric()).find(|w| w.len() == CODE_LEN);
+    let code: String = match word {
+        Some(w) => w.to_string(),
+        None => text.chars().filter(|c| c.is_ascii_alphanumeric()).take(CODE_LEN).collect(),
+    };
+    (code.len() == CODE_LEN).then(|| code.to_ascii_uppercase())
 }
 
 /// The emblem for the title bar (64 x 64 RGBA, made by packaging/icon/make_icon.py).
@@ -2812,7 +3036,7 @@ fn main() {
             car = Some(a);
             continue;
         }
-        let d = demo.get_or_insert(Demo { secs: 12.0, shot: "shot.png".into(), tod: 0, rain: false, camera: 0, speed: 24.0, weave: 0.0, look: Vec2::ZERO, menu: false, wander: 0.0, quality: None, hud: None, free: false, screen: None, at: None, stage: None, car: None, paint: None, mouse: None, damage: None, tune: None, map: None, waypoint: None, music: false, net: None, server: None });
+        let d = demo.get_or_insert(Demo { money: 0, secs: 12.0, shot: "shot.png".into(), tod: 0, rain: false, camera: 0, speed: 24.0, weave: 0.0, look: Vec2::ZERO, menu: false, wander: 0.0, quality: None, hud: None, free: false, screen: None, at: None, stage: None, car: None, paint: None, mouse: None, damage: None, tune: None, detail: None, map: None, waypoint: None, music: false, net: None, server: None });
         let mut num = || it.next().and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.0);
         match a.as_str() {
             "--secs" => d.secs = num(),
@@ -2833,6 +3057,10 @@ fn main() {
             "--home" => d.screen = Some(Screen::Home),
             "--settings" => d.screen = Some(Screen::Settings),
             "--stages" => d.screen = Some(Screen::Stages),
+            "--detail" => {
+                d.screen = Some(Screen::Stages);
+                d.detail = Some(num() as usize);
+            }
             "--garage" => d.screen = Some(Screen::Garage),
             "--online" => d.screen = Some(Screen::Online),
             "--create" => d.net = Some(None),
@@ -2850,6 +3078,7 @@ fn main() {
             "--map" => d.map = Some(num()),
             "--waypoint" => d.waypoint = Some(num()),
             "--music" => d.music = true,
+            "--money" => d.money = num() as u32,
             _ => {}
         }
     }
@@ -2874,4 +3103,57 @@ fn main() {
     el.set_control_flow(ControlFlow::Poll);
     let mut game = Game::new(def, &path, chosen, demo);
     el.run_app(&mut game).expect("run");
+}
+
+#[cfg(test)]
+mod pull_tests {
+    use super::*;
+
+    #[test]
+    fn only_front_corner_hits_bend_the_steering() {
+        let w = 1.8;
+        assert_eq!(steering_pull(Vec3::new(0.85, 0.0, -1.9), w), 1.0);
+        assert_eq!(steering_pull(Vec3::new(-0.85, 0.2, -1.2), w), -1.0);
+        // head-on, landing flat on the floor, rear corner: steering stays true
+        assert_eq!(steering_pull(Vec3::new(0.0, 0.0, -2.2), w), 0.0);
+        assert_eq!(steering_pull(Vec3::new(0.1, -0.4, 0.3), w), 0.0);
+        assert_eq!(steering_pull(Vec3::new(0.85, 0.0, 1.9), w), 0.0);
+    }
+}
+
+#[cfg(test)]
+mod money_tests {
+    use super::*;
+
+    #[test]
+    fn five_starter_cars_are_free_and_the_rest_are_for_sale() {
+        let def = CarDef::load("assets/cars/rally.toml").unwrap();
+        let (cars, _) = load_cars("assets/cars/rally.toml", &def);
+        let none = Default::default();
+        let free = (0..cars.len()).filter(|&i| owns(&cars, &none, i)).count();
+        assert_eq!(free, 5, "players start with five cars");
+        let vortex = cars.iter().position(|(p, _)| p.ends_with("vortex.toml")).unwrap();
+        assert!(!owns(&cars, &none, vortex) && cars[vortex].1.price > 0);
+        let bought: std::collections::BTreeSet<String> = ["vortex".to_string()].into();
+        assert!(owns(&cars, &bought, vortex));
+    }
+
+    #[test]
+    fn prizes_and_money_text() {
+        assert_eq!(render::hud::fmt_money(0), "$0");
+        assert_eq!(render::hud::fmt_money(950), "$950");
+        assert_eq!(render::hud::fmt_money(12000), "$12,000");
+        assert_eq!(render::hud::fmt_money(1234567), "$1,234,567");
+        let p = stage_prize(2600.0, false);
+        assert_eq!(p, 650);
+        assert!(stage_prize(2600.0, true) > p);
+        assert_eq!(stage_prize(100.0, false), 200);
+    }
+
+    #[test]
+    fn old_settings_files_still_load() {
+        let st: Settings = toml::from_str("car = \"rally\"\npaint = 2\n").unwrap();
+        assert_eq!(st.money, None);
+        assert!(st.owned.is_empty());
+    }
 }

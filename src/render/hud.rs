@@ -199,6 +199,12 @@ impl HudBuilder {
         let s = self.solid;
         self.tri_uv(p, [s; 3], c, 0.0);
     }
+    /// A stage picture (see `pics`), from texture coordinates `uv0` to `uv1`, tinted by `c`.
+    pub fn pic(&mut self, p: [[f32; 2]; 4], uv0: [f32; 2], uv1: [f32; 2], c: Col) {
+        let uv = [uv0, [uv1[0], uv0[1]], uv1, [uv0[0], uv1[1]]];
+        self.tri_uv([p[0], p[1], p[2]], [uv[0], uv[1], uv[2]], [c; 3], -1.0);
+        self.tri_uv([p[0], p[2], p[3]], [uv[0], uv[2], uv[3]], [c; 3], -1.0);
+    }
     pub fn quad(&mut self, p: [[f32; 2]; 4], c: [Col; 4]) {
         self.tri([p[0], p[1], p[2]], [c[0], c[1], c[2]]);
         self.tri([p[0], p[2], p[3]], [c[0], c[2], c[3]]);
@@ -367,6 +373,8 @@ pub struct StageHud {
     pub front: Option<Front>,
     /// tab strip along the top (main menu screens), with this tab lit
     pub tab: Option<usize>,
+    /// prize money, shown under the tabs
+    pub money: Option<String>,
     /// update notice: (headline, detail, key hint, progress 0..1 or negative for none)
     pub update: Option<UpdateNote>,
 }
@@ -429,15 +437,52 @@ pub struct TuneHud {
     pub anchor: Option<[f32; 2]>,
 }
 
+/// Someone in a multiplayer room.
+pub struct LobbyPlayer {
+    pub name: String,
+    pub car: String,
+    /// their paint (sRGB)
+    pub color: Col,
+    /// best lap, if they have set one
+    pub best: Option<String>,
+    pub you: bool,
+}
+
+/// The multiplayer screen.
+pub struct OnlineHud {
+    /// line under the title
+    pub sub: String,
+    /// why the last try failed, if it did
+    pub error: String,
+    pub name: String,
+    /// the name is being typed
+    pub name_edit: bool,
+    /// a server address is set up
+    pub server: bool,
+    pub stage: String,
+    /// 0 create or join, 1 connecting, 2 in a room
+    pub phase: u8,
+    /// the code being typed, or the room's code
+    pub code: String,
+    pub players: Vec<LobbyPlayer>,
+    pub mode: String,
+    /// the highlighted button (its `Hit::Net` id)
+    pub focus: u8,
+    /// seconds since the room code was copied
+    pub copied: f32,
+}
+
 /// Screens before the stage starts.
 pub enum Front {
+    /// create or join a room, and the room's lobby
+    Online(OnlineHud),
     /// logo and "press enter"
     Title,
     /// the main menu; `sub` is the line under the logo
     Home { tiles: Vec<Tile>, sel: usize, sub: String },
-    Stages { cards: Vec<StageCard>, sel: usize, current: usize },
+    Stages { cards: Vec<StageCard>, sel: usize, current: usize, detail: Option<usize> },
     /// `row`: 0 car list, 1 paint, 2 the tune button; `tune` while the setup screen is open
-    Garage { cars: Vec<CarCard>, sel: usize, paints: Vec<Paint>, paint: usize, row: u8, tune: Option<TuneHud> },
+    Garage { cars: Vec<CarCard>, money: u32, sel: usize, paints: Vec<Paint>, paint: usize, row: u8, tune: Option<TuneHud> },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -540,6 +585,19 @@ pub fn logo_mark(b: &mut HudBuilder, cx: f32, cy: f32, s: f32, a: f32) {
     }
 }
 
+/// Money as "$12,500".
+pub fn fmt_money(m: u32) -> String {
+    let d = m.to_string();
+    let mut out = String::from("$");
+    for (i, c) in d.chars().enumerate() {
+        if i > 0 && (d.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
 pub fn fmt_time(t: f32) -> String {
     format!("{}:{:05.2}", (t / 60.0) as u32, t % 60.0)
 }
@@ -550,6 +608,8 @@ pub struct Hud {
     pub free_roam: bool,
     /// road centreline (x, z) for the minimap
     pub track: Vec<[f32; 2]>,
+    /// the painted stage map, which the minimap shows the land from
+    pub mini: Option<std::sync::Arc<crate::map::MapData>>,
     pub car_xz: [f32; 2],
     /// the stage map, while it is open
     pub map: Option<MapFrame>,
@@ -603,6 +663,7 @@ impl Hud {
             mode: HudMode::Minimal,
             free_roam: false,
             track: Vec::new(),
+            mini: None,
             car_xz: [0.0; 2],
             map: None,
             route: Vec::new(),
@@ -685,7 +746,7 @@ impl Hud {
         let u = (h / 1080.0).max(0.5);
         let m = 30.0 * u;
         let (disp_rpm, gear_flash, time, steer, throttle, brake, g_head, g_trail, g_s, debug, controls_visible) = (self.disp_rpm, self.gear_flash, self.time, self.steer, self.throttle, self.brake, self.g_head, self.g_trail, self.g_s, self.debug, self.controls_visible);
-        let Hud { b, car, scratch, controls, stage, mode, free_roam, track, car_xz, fwd, quality, hits, hover, wheel, music, anim, clocks, tab_slide, tags, map, route, waypoint, .. } = &mut *self;
+        let Hud { b, car, scratch, controls, stage, mode, free_roam, track, car_xz, fwd, quality, hits, hover, wheel, music, anim, clocks, tab_slide, tags, map, route, waypoint, mini, .. } = &mut *self;
         b.clear();
         hits.clear();
 
@@ -744,16 +805,69 @@ impl Hud {
 
             // =============== Minimap (bottom left) ===============
             {
-                let r = 118.0 * u;
+                let r = 124.0 * u;
                 let (mx, my) = (m + r + 6.0 * u, h - m - r - 6.0 * u);
-                b.disc_g(mx, my, r, [0.04, 0.05, 0.07, 0.62], [0.02, 0.03, 0.04, 0.62]);
-                let reach = 230.0;
+                b.disc_g(mx, my, r, [0.04, 0.05, 0.07, 0.75], [0.02, 0.03, 0.04, 0.75]);
+                // sees further ahead the faster you go; the car sits below the middle
+                let reach = 200.0 + (s.speed_kmh.abs() * 1.1).min(140.0);
                 let k = r / reach;
+                let lift = r * 0.22;
                 let to_map = |p: &[f32; 2]| -> [f32; 2] {
                     let (dx, dz) = (p[0] - car_xz[0], p[1] - car_xz[1]);
                     let (sx, up) = (-dx * fwd[1] + dz * fwd[0], dx * fwd[0] + dz * fwd[1]);
-                    [mx + sx * k, my - up * k]
+                    [mx + sx * k, my + lift - up * k]
                 };
+                // the land, painted as on the stage map and turned to the car's heading
+                if let Some(md) = mini.as_deref() {
+                    let he = crate::world::HALF_EXTENT;
+                    let gn = crate::map::GRID + 1;
+                    let stride = if md.cell * k < 3.5 * u { 2isize } else { 1 };
+                    let cs = md.cell * stride as f32;
+                    let ix = |v: f32| ((v + he) / md.cell).floor() as isize;
+                    let span = reach * 1.45 + cs;
+                    let snap = |v: isize| v.div_euclid(stride) * stride;
+                    let (i0, i1) = (snap(ix(car_xz[0] - span)), ix(car_xz[0] + span));
+                    let (j0, j1) = (snap(ix(car_xz[1] - span)), ix(car_xz[1] + span));
+                    let deep = [0.08, 0.22, 0.40, 1.0];
+                    let edge = r - 1.0 * u;
+                    let fade = |q: [f32; 2]| {
+                        let d = ((q[0] - mx).powi(2) + (q[1] - my).powi(2)).sqrt();
+                        (1.0 - ((d - (edge - 12.0 * u)) / (12.0 * u)).clamp(0.0, 1.0)) * 0.95
+                    };
+                    let mut j = j0;
+                    while j <= j1 {
+                        let mut i = i0;
+                        while i <= i1 {
+                            let c = [[i, j], [i + stride, j], [i + stride, j + stride], [i, j + stride]];
+                            let pts = c.map(|[a, bb]| to_map(&[-he + a as f32 * md.cell, -he + bb as f32 * md.cell]));
+                            let cx = (pts[0][0] + pts[2][0]) * 0.5 - mx;
+                            let cy = (pts[0][1] + pts[2][1]) * 0.5 - my;
+                            if cx * cx + cy * cy < (r + cs * k).powi(2) {
+                                let inside = c.iter().all(|&[a, bb]| a >= 0 && bb >= 0 && (a as usize) < gn && (bb as usize) < gn);
+                                if inside || md.sea {
+                                    let col = |n: usize| -> Col {
+                                        let [a, bb] = c[n];
+                                        let base = if a >= 0 && bb >= 0 && (a as usize) < gn && (bb as usize) < gn { md.colors[bb as usize * gn + a as usize] } else { deep };
+                                        [base[0] * 0.8, base[1] * 0.8, base[2] * 0.8, fade(pts[n])]
+                                    };
+                                    b.quad(pts, [col(0), col(1), col(2), col(3)]);
+                                }
+                            }
+                            i += stride;
+                        }
+                        j += stride;
+                    }
+                    // rivers
+                    for run in &md.water {
+                        for pair in run.windows(2) {
+                            let q = [to_map(&pair[0][0]), to_map(&pair[1][0]), to_map(&pair[1][1]), to_map(&pair[0][1])];
+                            let near = q.iter().all(|p| (p[0] - mx).powi(2) + (p[1] - my).powi(2) < edge * edge);
+                            if near {
+                                b.quad(q, [[0.30, 0.62, 0.86, 0.9]; 4]);
+                            }
+                        }
+                    }
+                }
                 let mut prev: Option<[f32; 2]> = None;
                 let r2 = (r - 4.0 * u) * (r - 4.0 * u);
                 for p in track.iter() {
@@ -809,8 +923,14 @@ impl Hud {
                     }
                 }
                 // car marker
-                b.tri([[mx, my - 13.0 * u], [mx + 9.0 * u, my + 10.0 * u], [mx - 9.0 * u, my + 10.0 * u]], [[0.0, 0.0, 0.0, 0.6]; 3]);
-                b.tri([[mx, my - 10.0 * u], [mx + 7.0 * u, my + 7.0 * u], [mx - 7.0 * u, my + 7.0 * u]], [ACC; 3]);
+                let cy = my + lift;
+                b.tri([[mx, cy - 13.0 * u], [mx + 9.0 * u, cy + 10.0 * u], [mx - 9.0 * u, cy + 10.0 * u]], [[0.0, 0.0, 0.0, 0.6]; 3]);
+                b.tri([[mx, cy - 10.0 * u], [mx + 7.0 * u, cy + 7.0 * u], [mx - 7.0 * u, cy + 7.0 * u]], [ACC; 3]);
+                // north
+                let (nx, ny) = (-fwd[0], fwd[1]);
+                let np = [mx + nx * (r - 14.0 * u), my + ny * (r - 14.0 * u)];
+                b.disc(np[0], np[1], 10.0 * u, [0.02, 0.03, 0.04, 0.85]);
+                st(b, np[0], np[1] + 5.5 * u, 13.0 * u, "N", [1.0, 0.45, 0.35, 1.0], Align::Center, false, 0.0, u);
             }
 
             // =============== Timer (top left) ===============
@@ -1038,14 +1158,15 @@ impl Hud {
 
         // =============== Title, main menu tabs, pause menu, update card, controls ===============
         {
-            let mut ui = menus::Ui { b: &mut *b, hits: &mut *hits, anim: &mut *anim, clocks: &mut *clocks, tab_slide: &mut *tab_slide, hover: *hover, wheel: std::mem::take(wheel), t: time, dt, u, w, h };
+            let mut ui = menus::Ui { b: &mut *b, hits: &mut *hits, anim: &mut *anim, clocks: &mut *clocks, tab_slide: &mut *tab_slide, money: stage.money.as_deref(), hover: *hover, wheel: std::mem::take(wheel), t: time, dt, u, w, h };
             match &stage.front {
                 Some(Front::Title) => menus::title(&mut ui),
+                Some(Front::Online(o)) => menus::online::draw(&mut ui, o),
                 Some(Front::Home { tiles, sel, sub }) => menus::home(&mut ui, tiles, *sel, sub),
-                Some(Front::Stages { cards, sel, current }) => menus::stages(&mut ui, cards, *sel, *current),
-                Some(Front::Garage { cars, sel, paints, paint, row, tune }) => match tune {
+                Some(Front::Stages { cards, sel, current, detail }) => menus::stages(&mut ui, cards, *sel, *current, *detail),
+                Some(Front::Garage { cars, money, sel, paints, paint, row, tune }) => match tune {
                     Some(tn) => menus::tuning(&mut ui, tn),
-                    None => menus::garage(&mut ui, cars, *sel, paints, *paint, *row),
+                    None => menus::garage(&mut ui, cars, *money, *sel, paints, *paint, *row),
                 },
                 None => {}
             }

@@ -7,6 +7,8 @@
 use super::*;
 use std::f32::consts::{PI, TAU};
 
+pub(super) mod online;
+
 /// Something on screen the mouse can point at.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Hit {
@@ -30,6 +32,10 @@ pub enum Hit {
     TuneArrow(u8, bool),
     /// a button on the stage map
     Map(u8),
+    /// stage details: one of the stage's pictures
+    Pic(u8),
+    /// a button on the multiplayer screen
+    Net(u8),
     /// music card: 0 previous, 1 play / pause, 2 next
     Media(u8),
 }
@@ -55,6 +61,8 @@ pub struct StageCard {
     pub best: Option<String>,
     /// road from above, fitted into 0..1, with how much tarmac and mud each point has
     pub outline: Vec<([f32; 2], f32, f32)>,
+    /// the painted stage map, once it has been drawn (for the details view)
+    pub map: Option<std::sync::Arc<crate::map::MapData>>,
 }
 
 /// A car in the garage.
@@ -63,6 +71,8 @@ pub struct CarCard {
     pub sub: String,
     /// (label, 0..1, value text)
     pub stats: Vec<(String, f32, String)>,
+    /// for sale at this price; None once owned
+    pub price: Option<u32>,
 }
 
 /// Paint swatch: colour shown and its name.
@@ -79,6 +89,8 @@ pub(super) struct Ui<'a> {
     pub clocks: &'a mut HashMap<Hit, f32>,
     /// sliding underline under the tabs: (x, width)
     pub tab_slide: &'a mut [f32; 2],
+    /// prize money, drawn under the tabs
+    pub money: Option<&'a str>,
     pub hover: Option<Hit>,
     /// mouse wheel notches since the last frame (up is positive), for lists that scroll
     pub wheel: f32,
@@ -89,8 +101,8 @@ pub(super) struct Ui<'a> {
     pub h: f32,
 }
 
-const DARK: Col = [0.04, 0.04, 0.06, 1.0];
-const ORANGE: Col = [1.0, 0.50, 0.05, 1.0];
+pub(super) const DARK: Col = [0.04, 0.04, 0.06, 1.0];
+pub(super) const ORANGE: Col = [1.0, 0.50, 0.05, 1.0];
 const WHITE: Col = [1.0, 1.0, 1.0, 1.0];
 
 impl Ui<'_> {
@@ -153,6 +165,21 @@ impl Ui<'_> {
         let total: f32 = widths.iter().sum::<f32>() + gap * (TABS.len() - 1) as f32;
         let mut x = self.w - 90.0 * u - 40.0 * u - total;
         let y = 92.0 * u;
+        // the bank balance sits left of the tabs
+        let right = x - 54.0 * u - 34.0 * u;
+        if let Some(m) = self.money {
+            // the bank balance, in a pill under the tabs with a coin beside it
+            let px = 22.0 * u;
+            let tw = self.b.text_width_b(m, px, false, 0.08);
+            let (ph, pw) = (42.0 * u, tw + 74.0 * u);
+            let (x, y) = (right - pw, 92.0 * u - ph * 0.5);
+            self.b.rrect(x, y, pw, ph, ph * 0.5, [0.0, 0.0, 0.02, 0.55]);
+            self.b.rrect_g(x + 7.0 * u, y + 7.0 * u, ph - 14.0 * u, ph - 14.0 * u, (ph - 14.0 * u) * 0.5, [1.0, 0.82, 0.25, 1.0], ORANGE);
+            self.b.ring(x + ph * 0.5, y + ph * 0.5, 7.0 * u, 9.0 * u, [0.55, 0.28, 0.02, 0.9]);
+            self.b.slant = 0.21;
+            self.b.text(x + ph + 10.0 * u, y + ph * 0.5, px, m, TEXT, Align::Left, false, 0.08);
+            self.b.slant = 0.0;
+        }
         // Q / E chips either side, like shoulder buttons
         key_chip(self.b, x - 54.0 * u, y, "Q", 18.0 * u, u, 0.55);
         key_chip(self.b, self.w - 90.0 * u - 22.0 * u, y, "E", 18.0 * u, u, 0.55);
@@ -562,8 +589,26 @@ const TARMAC_COL: [f32; 4] = [0.55, 0.60, 0.70, 1.0];
 const MUD_COL: [f32; 4] = [0.50, 0.33, 0.18, 1.0];
 const SNOW_COL: [f32; 4] = [0.95, 0.98, 1.0, 1.0];
 
-pub(super) fn stages(ui: &mut Ui, cards: &[StageCard], sel: usize, current: usize) {
+/// Stage `row`'s picture `k`, cropped to fill the box, pushed in by `zoom` (0 = whole picture).
+fn cover_pic(b: &mut HudBuilder, x: f32, y: f32, w: f32, h: f32, row: usize, k: usize, zoom: f32, c: Col) {
+    let (uv0, uv1) = crate::render::pics::uv(row, k);
+    let pa = crate::render::pics::PIC_W as f32 / crate::render::pics::PIC_H as f32;
+    let ba = w / h.max(1.0);
+    // share of the picture across and down that shows
+    let (fx, fy) = if ba > pa { (1.0, pa / ba) } else { (ba / pa, 1.0) };
+    let (fx, fy) = (fx * (1.0 - zoom), fy * (1.0 - zoom));
+    let (cu, cv) = ((uv0[0] + uv1[0]) * 0.5, (uv0[1] + uv1[1]) * 0.5);
+    let (hu, hv) = ((uv1[0] - uv0[0]) * 0.5 * fx, (uv1[1] - uv0[1]) * 0.5 * fy);
+    b.pic([[x, y], [x + w, y], [x + w, y + h], [x, y + h]], [cu - hu, cv - hv], [cu + hu, cv + hv], c);
+}
+
+pub(super) fn stages(ui: &mut Ui, cards: &[StageCard], sel: usize, current: usize, detail: Option<usize>) {
+    if let Some(pic) = detail {
+        return stage_detail(ui, cards, sel, current, pic);
+    }
     let (w, h, u, t) = (ui.w, ui.h, ui.u, ui.t);
+    // the details view slides in afresh each time it opens
+    ui.anim.insert(Hit::Pic(200), 0.0);
     ui.backdrop(1.0);
     ui.header("STAGES", "Pick where to drive", Some(1));
     let n = cards.len().max(1);
@@ -587,29 +632,10 @@ pub(super) fn stages(ui: &mut Ui, cards: &[StageCard], sel: usize, current: usiz
         let on = ui.ease(id, i == sel, 12.0);
         let (x, y, cwn, chn) = ui.card_frame(rx, ry, cw, ch, on);
         let b = &mut *ui.b;
-        // sky
-        let (s0, s1) = sky_cols(c.tod);
-        b.quad([[x, y], [x + cwn, y], [x + cwn, y + chn], [x, y + chn]], [s0, s0, s1, s1]);
-        // sun or stars
-        match c.tod {
-            3 => {
-                for k in 0..26 {
-                    let sx = x + cwn * ((k as f32 * 0.618).fract());
-                    let sy = y + chn * 0.62 * ((k as f32 * 0.371 + 0.13).fract());
-                    let tw = 0.35 + 0.65 * (0.5 + 0.5 * (t * 2.0 + k as f32 * 1.7).sin());
-                    b.disc(sx, sy, 1.6 * u, [1.0, 1.0, 1.0, 0.8 * tw]);
-                }
-                b.disc_g(x + cwn * 0.78, y + chn * 0.16, 16.0 * u, [0.95, 0.95, 1.0, 0.95], [0.75, 0.8, 1.0, 0.9]);
-            }
-            k => {
-                let sy = y + chn * [0.42, 0.18, 0.50][k];
-                b.disc_g(x + cwn * 0.75, sy, cwn * 0.30, [1.0, 0.95, 0.7, 0.35], [1.0, 0.9, 0.6, 0.0]);
-                b.disc(x + cwn * 0.75, sy, cwn * 0.07, [1.0, 0.96, 0.82, 0.95]);
-            }
-        }
-        // rain
+        // the stage's first picture, filling the card and drifting closer while it is picked
+        cover_pic(b, x, y, cwn, chn, i, 0, 0.04 * on, [1.0, 1.0, 1.0, 1.0]);
+        // rain streaks and falling snow over the picture
         if c.rain {
-            b.quad([[x, y], [x + cwn, y], [x + cwn, y + chn], [x, y + chn]], [[0.2, 0.24, 0.3, 0.55]; 4]);
             for k in 0..40 {
                 let fx = (k as f32 * 0.6180339).fract();
                 let fall = ((t * 1.4 + k as f32 * 0.137).fract()) * 1.2 - 0.1;
@@ -620,9 +646,7 @@ pub(super) fn stages(ui: &mut Ui, cards: &[StageCard], sel: usize, current: usiz
                 }
             }
         }
-        // snow on the ground
         if c.snow {
-            b.quad([[x, y + chn * 0.62], [x + cwn, y + chn * 0.58], [x + cwn, y + chn], [x, y + chn]], [[0.85, 0.9, 0.98, 0.55], [0.85, 0.9, 0.98, 0.55], [0.7, 0.76, 0.86, 0.5], [0.7, 0.76, 0.86, 0.5]]);
             for k in 0..30 {
                 let fx = (k as f32 * 0.6180339 + 0.31).fract();
                 let fall = ((t * 0.18 + k as f32 * 0.237).fract()) * 1.1 - 0.05;
@@ -633,44 +657,27 @@ pub(super) fn stages(ui: &mut Ui, cards: &[StageCard], sel: usize, current: usiz
                 }
             }
         }
-        // the sea out to the horizon, glittering
-        if c.sea {
-            let hz = y + chn * 0.60;
-            b.quad([[x, hz], [x + cwn, hz], [x + cwn, y + chn], [x, y + chn]], [[0.10, 0.34, 0.52, 0.9], [0.10, 0.34, 0.52, 0.9], [0.02, 0.10, 0.20, 0.9], [0.02, 0.10, 0.20, 0.9]]);
-            for k in 0..14 {
-                let fx = (k as f32 * 0.6180339 + 0.2).fract();
-                let fy = (k as f32 * 0.3819 + 0.1).fract();
-                let gl = 0.5 + 0.5 * (t * 1.7 + k as f32 * 2.3).sin();
-                let (gx, gy) = (x + cwn * (0.08 + 0.84 * fx), hz + chn * 0.38 * fy * fy + 3.0 * u);
-                b.stroke([gx - 7.0 * u, gy], [gx + 7.0 * u, gy], 1.5 * u, 1.5 * u, [0.85, 0.93, 1.0, 0.45 * gl]);
-            }
-        }
-        // ground
-        b.quad([[x, y + chn * 0.62], [x + cwn, y + chn * 0.58], [x + cwn, y + chn], [x, y + chn]], [[0.0, 0.0, 0.0, 0.45], [0.0, 0.0, 0.0, 0.45], [0.0, 0.0, 0.0, 0.85], [0.0, 0.0, 0.0, 0.85]]);
-        // the road from above, tarmac in grey, gravel in sand
-        let m = cwn * 0.12;
-        let (bx, by, bw, bh) = (x + m, y + m * 1.2, cwn - 2.0 * m, chn * 0.52);
-        let sc = bw.min(bh);
-        let (ox, oy) = (bx + (bw - sc) * 0.5, by + (bh - sc) * 0.5);
+        // the road from above, in a dark box in the corner, tarmac in grey, gravel in sand
+        let bs = (cwn * 0.36).min(chn * 0.42);
+        let (bx, by) = (x + cwn - bs - 10.0 * u, y + 10.0 * u);
+        b.rrect(bx, by, bs, bs, 8.0 * u, if c.sea { [0.03, 0.12, 0.22, 0.78] } else { [0.02, 0.03, 0.05, 0.72] });
+        let m = bs * 0.12;
+        let sc = bs - 2.0 * m;
+        let (ox, oy) = (bx + m, by + m);
         let p = |q: [f32; 2]| [ox + q[0] * sc, oy + q[1] * sc];
         let k = c.outline.len();
-        for j in 0..k {
-            let (a, bb) = (c.outline[j].0, c.outline[(j + 1) % k].0);
-            b.stroke(p(a), p(bb), 9.0 * u, 9.0 * u, [0.0, 0.0, 0.0, 0.45]);
-        }
+        let lw = (3.2 * u).max(bs * 0.022);
         for j in 0..k {
             let (a, ta, ma) = c.outline[j];
             let bb = c.outline[(j + 1) % k].0;
             let base = if c.snow { SNOW_COL } else { GRAVEL_COL };
             let col = mix(mix(base, TARMAC_COL, ta), MUD_COL, ma);
-            b.stroke(p(a), p(bb), 5.0 * u, 5.0 * u, col);
+            b.stroke(p(a), p(bb), lw, lw, col);
         }
         if k > 0 {
             // start line, then a dot running the lap
             let s0 = p(c.outline[0].0);
-            b.rect(s0[0] - 6.0 * u, s0[1] - 6.0 * u, 12.0 * u, 12.0 * u, WHITE);
-            b.rect(s0[0] - 6.0 * u, s0[1] - 6.0 * u, 6.0 * u, 6.0 * u, DARK);
-            b.rect(s0[0], s0[1], 6.0 * u, 6.0 * u, DARK);
+            b.rect(s0[0] - 4.0 * u, s0[1] - 4.0 * u, 8.0 * u, 8.0 * u, WHITE);
             if on > 0.05 {
                 let f = (t * 0.09).fract() * k as f32;
                 let j = f as usize % k;
@@ -678,8 +685,8 @@ pub(super) fn stages(ui: &mut Ui, cards: &[StageCard], sel: usize, current: usiz
                 let r = c.outline[(j + 1) % k].0;
                 let fr = f.fract();
                 let d = p([q[0] + (r[0] - q[0]) * fr, q[1] + (r[1] - q[1]) * fr]);
-                b.disc_g(d[0], d[1], 16.0 * u, alpha(ACC, 0.6 * on), alpha(ACC, 0.0));
-                b.disc(d[0], d[1], 5.5 * u, alpha(ACC, on));
+                b.disc_g(d[0], d[1], 10.0 * u, alpha(ACC, 0.6 * on), alpha(ACC, 0.0));
+                b.disc(d[0], d[1], 4.0 * u, alpha(ACC, on));
             }
         }
         ui.sheen(x, y, cwn, chn, on * 0.7);
@@ -720,11 +727,11 @@ pub(super) fn stages(ui: &mut Ui, cards: &[StageCard], sel: usize, current: usiz
             ("WEATHER", if c.rain { "Rain".into() } else if c.snow { "Freezing".into() } else { "Dry".into() }),
             ("BEST LAP", c.best.clone().unwrap_or_else(|| "None yet".into())),
         ];
-        let mut fx = w * 0.46;
+        let mut fx = w * 0.40;
         for (k, v) in facts {
             st(b, fx, dy + 20.0 * u, 16.0 * u, k, DIM, Align::Left, false, 0.08, u);
             it(b, fx, dy + 54.0 * u, 28.0 * u, &v, TEXT, Align::Left, false, u);
-            fx += w * 0.13;
+            fx += w * 0.15;
         }
         // legend
         let lx = x0 + 28.0 * u;
@@ -742,14 +749,221 @@ pub(super) fn stages(ui: &mut Ui, cards: &[StageCard], sel: usize, current: usiz
             st(b, kx + 34.0 * u, ly, 16.0 * u, name, DIM, Align::Left, false, 0.0, u);
         }
     }
-    ui.hints(h - 60.0 * u, &[("A D", "Choose", None), ("Q E", "Tabs", None), ("Enter", "Drive here", Some(Hit::Confirm)), ("Esc", "Back", Some(Hit::Back))]);
+    ui.hints(h - 60.0 * u, &[("A D", "Choose", None), ("Q E", "Tabs", None), ("Enter", "Details", Some(Hit::Confirm)), ("Esc", "Back", Some(Hit::Back))]);
 }
 
 // =====================================================================================
 // Garage
 // =====================================================================================
 
-pub(super) fn garage(ui: &mut Ui, cars: &[CarCard], sel: usize, paints: &[Paint], paint: usize, row: u8) {
+fn surface_text(c: &StageCard) -> String {
+    match (c.snow, c.tarmac > 0.001, c.mud > 0.001) {
+        (true, _, _) => "Snow".into(),
+        (_, true, true) => format!("{:.0}% tarmac, mud", c.tarmac * 100.0),
+        (_, true, false) => format!("{:.0}% tarmac", c.tarmac * 100.0),
+        (_, false, true) => "Gravel, mud".into(),
+        _ => "All gravel".into(),
+    }
+}
+
+/// The stage map painted into a box: land, sea, rivers and the road coloured by surface.
+fn painted_map(b: &mut HudBuilder, md: &crate::map::MapData, x: f32, y: f32, w: f32, h: f32, u: f32, t: f32) {
+    let he = crate::world::HALF_EXTENT;
+    // fit the road with a margin of land round it
+    let pad = 70.0;
+    let (lo, hi) = ([md.lo[0] - pad, md.lo[1] - pad], [md.hi[0] + pad, md.hi[1] + pad]);
+    let z = (w / (hi[0] - lo[0])).min(h / (hi[1] - lo[1]));
+    let c = [(lo[0] + hi[0]) * 0.5, (lo[1] + hi[1]) * 0.5];
+    let sp = |p: [f32; 2]| [x + w * 0.5 + (p[0] - c[0]) * z, y + h * 0.5 + (p[1] - c[1]) * z];
+    b.rect(x, y, w, h, if md.sea { [0.09, 0.24, 0.43, 1.0] } else { [0.05, 0.07, 0.06, 1.0] });
+    let gn = crate::map::GRID + 1;
+    let mut stride = 1usize;
+    while md.cell * stride as f32 * z < 5.0 * u && stride < 8 {
+        stride *= 2;
+    }
+    let to_i = |v: f32| (((v + he) / md.cell).floor().max(0.0) as usize).min(crate::map::GRID);
+    let (i0, i1) = (to_i(c[0] - w * 0.5 / z) / stride * stride, to_i(c[0] + w * 0.5 / z));
+    let (j0, j1) = (to_i(c[1] - h * 0.5 / z) / stride * stride, to_i(c[1] + h * 0.5 / z));
+    let clip = |q: [f32; 2]| [q[0].clamp(x, x + w), q[1].clamp(y, y + h)];
+    let mut j = j0;
+    while j < j1 {
+        let jn = (j + stride).min(crate::map::GRID);
+        let mut i = i0;
+        while i < i1 {
+            let inn = (i + stride).min(crate::map::GRID);
+            let p = |a: usize, bb: usize| clip(sp([-he + a as f32 * md.cell, -he + bb as f32 * md.cell]));
+            let col = |a: usize, bb: usize| md.colors[bb.min(gn - 1) * gn + a.min(gn - 1)];
+            b.quad([p(i, j), p(inn, j), p(inn, jn), p(i, jn)], [col(i, j), col(inn, j), col(inn, jn), col(i, jn)]);
+            i += stride;
+        }
+        j += stride;
+    }
+    let inside = |q: [f32; 2]| q[0] >= x && q[1] >= y && q[0] <= x + w && q[1] <= y + h;
+    for run in &md.water {
+        for pair in run.windows(2) {
+            let q = [sp(pair[0][0]), sp(pair[1][0]), sp(pair[1][1]), sp(pair[0][1])];
+            if q.iter().all(|p| inside(*p)) {
+                b.quad(q, [[0.30, 0.62, 0.86, 1.0]; 4]);
+            }
+        }
+    }
+    let n = md.road.len();
+    let lw = (2.6 * u).max(9.0 * z);
+    for k in 0..n {
+        let (a, bb) = (sp(md.road[k]), sp(md.road[(k + 1) % n]));
+        b.stroke(a, bb, lw + 3.0 * u, lw + 3.0 * u, [0.0, 0.0, 0.0, 0.55]);
+    }
+    for k in 0..n {
+        let (a, bb) = (sp(md.road[k]), sp(md.road[(k + 1) % n]));
+        let col = match md.surf.get(k).copied().unwrap_or(0) {
+            crate::map::MS_TARMAC => TARMAC_COL,
+            crate::map::MS_MUD => MUD_COL,
+            crate::map::MS_SNOW => SNOW_COL,
+            _ => GRAVEL_COL,
+        };
+        b.stroke(a, bb, lw, lw, col);
+    }
+    for deck in &md.bridges {
+        for pair in deck.windows(2) {
+            b.stroke(sp(pair[0]), sp(pair[1]), lw * 1.6, lw * 1.6, [0.85, 0.85, 0.88, 1.0]);
+        }
+    }
+    if n > 0 {
+        // start gate, and a dot running the lap
+        let s0 = sp(md.road[md.start % n]);
+        b.rect(s0[0] - 6.0 * u, s0[1] - 6.0 * u, 12.0 * u, 12.0 * u, WHITE);
+        b.rect(s0[0] - 6.0 * u, s0[1] - 6.0 * u, 6.0 * u, 6.0 * u, DARK);
+        b.rect(s0[0], s0[1], 6.0 * u, 6.0 * u, DARK);
+        let f = (t * 0.04).fract() * n as f32;
+        let k = (md.start + f as usize) % n;
+        let (q, r) = (md.road[k], md.road[(k + 1) % n]);
+        let d = sp([q[0] + (r[0] - q[0]) * f.fract(), q[1] + (r[1] - q[1]) * f.fract()]);
+        b.disc_g(d[0], d[1], 16.0 * u, alpha(ACC, 0.6), alpha(ACC, 0.0));
+        b.disc(d[0], d[1], 5.5 * u, ACC);
+    }
+}
+
+/// One stage up close: a big picture with thumbnails to flick through, the description, its facts,
+/// the painted map and a button to drive it.
+fn stage_detail(ui: &mut Ui, cards: &[StageCard], sel: usize, current: usize, pic: usize) {
+    let (w, h, u, t) = (ui.w, ui.h, ui.u, ui.t);
+    let Some(c) = cards.get(sel) else { return };
+    let open = ui.ease(Hit::Pic(200), true, 9.0);
+    ui.backdrop(1.0);
+    ui.b.rect(0.0, 0.0, w, h, [0.0, 0.0, 0.02, 0.45 * open]);
+    ui.header("STAGES", "Pick where to drive", Some(1));
+    let x0 = 90.0 * u;
+    let top = 180.0 * u;
+    let bottom = h - 110.0 * u;
+    let gap = 28.0 * u;
+    let slide = (1.0 - open) * 60.0 * u;
+    // ---- left: the big picture and its thumbnails
+    let lw = ((w - 2.0 * x0) * 0.60).min((bottom - top) * 1.42);
+    let thumb_h = lw / 3.0 * 9.0 / 16.0 * 0.72;
+    let hero_h = (lw * 9.0 / 16.0).min(bottom - top - thumb_h - 16.0 * u);
+    let (hx, hy) = (x0 - slide, top);
+    let b = &mut *ui.b;
+    b.rrect(hx + 8.0 * u, hy + 12.0 * u, lw, hero_h, 8.0 * u, [0.0, 0.0, 0.0, 0.4]);
+    // the picture drifts slowly, like a camera panning
+    let since = *ui.anim.get(&Hit::Pic(100 + pic as u8)).unwrap_or(&0.0);
+    let drift = 0.03 + 0.05 * since;
+    cover_pic(&mut *ui.b, hx, hy, lw, hero_h, sel, pic, drift, [1.0, 1.0, 1.0, open]);
+    ui.ease(Hit::Pic(100 + pic as u8), true, 0.15);
+    for k in 0..3u8 {
+        if k as usize != pic {
+            ui.anim.insert(Hit::Pic(100 + k), 0.0);
+        }
+    }
+    let b = &mut *ui.b;
+    // name over the bottom of the picture
+    b.quad([[hx, hy + hero_h * 0.62], [hx + lw, hy + hero_h * 0.62], [hx + lw, hy + hero_h], [hx, hy + hero_h]], [[0.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.75], [0.0, 0.0, 0.0, 0.75]]);
+    it(b, hx + 28.0 * u, hy + hero_h - 58.0 * u, 54.0 * u, &c.name, TEXT, Align::Left, false, u);
+    let info = format!("{}  \u{00b7}  {}{}", c.length, crate::stages::TOD_NAMES[c.tod.min(3)].to_uppercase(), if c.rain { "  \u{00b7}  RAIN" } else if c.snow { "  \u{00b7}  SNOW" } else { "" });
+    st(b, hx + 30.0 * u, hy + hero_h - 24.0 * u, 19.0 * u, &info, ACC, Align::Left, false, 0.08, u);
+    if sel == current {
+        let bw = b.text_width_b("CURRENT", 15.0 * u, false, 0.08) + 20.0 * u;
+        para(b, hx + 18.0 * u, hy + 18.0 * u, bw, 28.0 * u, 6.0 * u, ACC, ORANGE);
+        b.text(hx + 18.0 * u + bw * 0.5 + 3.0 * u, hy + 32.0 * u, 15.0 * u, "CURRENT", DARK, Align::Center, false, 0.08);
+    }
+    // picture dots
+    for k in 0..3 {
+        let dx = hx + lw - 30.0 * u - (2 - k) as f32 * 22.0 * u;
+        b.disc(dx, hy + 26.0 * u, 6.0 * u, if k == pic { ACC } else { [1.0, 1.0, 1.0, 0.5] });
+    }
+    let ty = hy + hero_h + 16.0 * u;
+    let tw = (lw - 2.0 * 16.0 * u) / 3.0;
+    for k in 0..3usize {
+        let id = Hit::Pic(k as u8);
+        let tx = hx + k as f32 * (tw + 16.0 * u);
+        ui.hit(tx, ty, tw, thumb_h, id);
+        let hv = ui.ease(id, ui.hovered(id) || k == pic, 14.0);
+        let (fx, fy, fw, fh) = ui.card_frame(tx, ty, tw, thumb_h, if k == pic { 1.0 } else { hv * 0.5 });
+        cover_pic(&mut *ui.b, fx, fy, fw, fh, sel, k, 0.0, mix([0.55, 0.55, 0.6, 1.0], [1.0, 1.0, 1.0, 1.0], hv));
+    }
+    // ---- right: description, facts, map, play
+    let rx = hx + lw + gap + slide * 2.0;
+    let rw = w - x0 - rx;
+    let b = &mut *ui.b;
+    let mut y = top + 6.0 * u;
+    para(b, rx, y, 6.0 * u, 70.0 * u, 0.0, ACC, ORANGE);
+    for line in c.blurb.split('\n') {
+        st(b, rx + 24.0 * u, y + 24.0 * u, 22.0 * u, line, [0.88, 0.91, 0.96, open], Align::Left, false, 0.0, u);
+        y += 32.0 * u;
+    }
+    y = y.max(top + 80.0 * u) + 18.0 * u;
+    let facts = [
+        ("LENGTH", c.length.clone()),
+        ("SURFACE", surface_text(c)),
+        ("WEATHER", if c.rain { "Rain".into() } else if c.snow { "Freezing".into() } else if c.sea { "Sea breeze".into() } else { "Dry".into() }),
+        ("BEST LAP", c.best.clone().unwrap_or_else(|| "None yet".into())),
+    ];
+    let fw = rw / 2.0;
+    for (k, (label, v)) in facts.iter().enumerate() {
+        let (fx, fy) = (rx + (k % 2) as f32 * fw, y + (k / 2) as f32 * 64.0 * u);
+        st(b, fx, fy + 14.0 * u, 15.0 * u, label, DIM, Align::Left, false, 0.08, u);
+        it(b, fx, fy + 44.0 * u, 25.0 * u, v, TEXT, Align::Left, false, u);
+    }
+    y += 2.0 * 64.0 * u + 14.0 * u;
+    // the map fills what is left above the button
+    let bh = 74.0 * u;
+    let mh = (bottom - y - bh - 22.0 * u).max(80.0 * u);
+    let mw = rw;
+    b.rrect(rx + 6.0 * u, y + 8.0 * u, mw, mh, 8.0 * u, [0.0, 0.0, 0.0, 0.35]);
+    match &c.map {
+        Some(md) => painted_map(b, md, rx, y, mw, mh, u, t),
+        None => {
+            b.rect(rx, y, mw, mh, [0.04, 0.05, 0.07, 0.9]);
+            let sc = mw.min(mh) * 0.8;
+            let (ox, oy) = (rx + (mw - sc) * 0.5, y + (mh - sc) * 0.5);
+            let k = c.outline.len();
+            for j in 0..k {
+                let (a, bb) = (c.outline[j].0, c.outline[(j + 1) % k].0);
+                b.stroke([ox + a[0] * sc, oy + a[1] * sc], [ox + bb[0] * sc, oy + bb[1] * sc], 4.0 * u, 4.0 * u, [1.0, 1.0, 1.0, 0.35]);
+            }
+            let dots = ".".repeat(1 + (t * 3.0) as usize % 3);
+            st(b, rx + mw * 0.5, y + mh * 0.5, 18.0 * u, &format!("DRAWING THE MAP{dots}"), DIM, Align::Center, false, 0.08, u);
+        }
+    }
+    b.rrect_ring(rx, y, mw, mh, 6.0 * u, 2.0 * u, [1.0, 1.0, 1.0, 0.18]);
+    // play
+    let by = bottom - bh;
+    let id = Hit::Confirm;
+    ui.hit(rx, by, rw, bh, id);
+    let hv = ui.ease(id, ui.hovered(id), 14.0);
+    let pulse = 0.5 + 0.5 * (t * 3.0).sin();
+    let b = &mut *ui.b;
+    let g = 4.0 * u * hv;
+    b.rrect(rx + 6.0 * u, by + 10.0 * u, rw, bh, 8.0 * u, [0.0, 0.0, 0.0, 0.35]);
+    para(b, rx - g, by - g, rw + 2.0 * g - 14.0 * u, bh + 2.0 * g, 14.0 * u, mix(ACC, [1.0, 0.85, 0.4, 1.0], 0.25 * pulse + 0.4 * hv), ORANGE);
+    // play triangle and label
+    let cy = by + bh * 0.5;
+    let px = rx + 36.0 * u;
+    b.tri([[px, cy - 15.0 * u], [px + 24.0 * u, cy], [px, cy + 15.0 * u]], [DARK; 3]);
+    it(b, px + 44.0 * u, cy + 13.0 * u, 36.0 * u, "DRIVE THIS STAGE", DARK, Align::Left, false, u);
+    ui.hints(h - 60.0 * u, &[("A D", "Pictures", None), ("W S", "Other stages", None), ("Enter", "Drive", Some(Hit::Confirm)), ("Esc", "Back", Some(Hit::Back))]);
+}
+
+pub(super) fn garage(ui: &mut Ui, cars: &[CarCard], money: u32, sel: usize, paints: &[Paint], paint: usize, row: u8) {
     let (h, u, t) = (ui.h, ui.u, ui.t);
     // keep the right of the screen clear for the car itself
     let w = ui.w;
@@ -825,6 +1039,14 @@ pub(super) fn garage(ui: &mut Ui, cars: &[CarCard], sel: usize, paints: &[Paint]
         b.text(x0 + 24.0 * u + lift, y + 22.0 * u, 25.0 * u, &c.name, tc, Align::Left, false, 0.08);
         b.slant = 0.0;
         b.text(x0 + 26.0 * u + lift, y + 44.0 * u, 15.0 * u, &c.sub, alpha(mix(DIM, [0.15, 0.12, 0.05, 1.0], on), a), Align::Left, false, 0.0);
+        if let Some(p) = c.price {
+            // a price tag on cars for sale (left of the arrows when picked)
+            let tx = x0 + pw - if on > 0.5 && row == 0 { 86.0 } else { 22.0 } * u;
+            let tag = super::fmt_money(p);
+            let tw = b.text_width_b(&tag, 18.0 * u, false, 0.08) + 20.0 * u;
+            b.rrect(tx - tw, y + row_h * 0.5 - 15.0 * u, tw, 30.0 * u, 6.0 * u, alpha(if on > 0.5 { DARK } else { [0.0, 0.0, 0.0, 0.45] }, a));
+            b.text(tx - tw * 0.5, y + row_h * 0.5, 18.0 * u, &tag, alpha([1.0, 0.82, 0.25, 1.0], a), Align::Center, false, 0.08);
+        }
         if on > 0.5 && row == 0 {
             let ax = x0 + pw - 30.0 * u;
             let ay = y + row_h * 0.5;
@@ -889,7 +1111,8 @@ pub(super) fn garage(ui: &mut Ui, cars: &[CarCard], sel: usize, paints: &[Paint]
 
     // ---- the way into the setup screen
     let y = setup_y;
-    section(ui.b, x0, y - 26.0 * u, "SETUP", row == 2, u);
+    let for_sale = cars.get(sel).and_then(|c| c.price);
+    section(ui.b, x0, y - 26.0 * u, if for_sale.is_some() { "SHOP" } else { "SETUP" }, row == 2, u);
     ui.hit(x0, y, bw, bh, Hit::TuneOpen);
     let hv = ui.ease(Hit::TuneOpen, ui.hovered(Hit::TuneOpen), 14.0);
     let on = ui.ease(Hit::Tune(200), row == 2, 12.0).max(hv);
@@ -899,19 +1122,32 @@ pub(super) fn garage(ui: &mut Ui, cars: &[CarCard], sel: usize, paints: &[Paint]
         let ww = bw * (0.3 + 0.7 * on);
         b.rrect_g(x0, y, ww, bh, 6.0 * u, alpha(ACC, on), alpha(ORANGE, on));
     }
-    // a little spanner: handle and open jaw
     let (ix, iy) = (x0 + 34.0 * u, y + bh * 0.5);
     let ic = mix(TEXT, DARK, on);
-    b.stroke([ix - 10.0 * u, iy + 10.0 * u], [ix + 4.0 * u, iy - 4.0 * u], 5.0 * u, 5.0 * u, ic);
-    b.ring(ix + 6.0 * u, iy - 6.0 * u, 4.0 * u, 8.0 * u, ic);
-    b.slant = 0.21;
-    b.text(x0 + 60.0 * u, iy, 24.0 * u, "TUNE CAR", ic, Align::Left, false, 0.08);
-    b.slant = 0.0;
-    if max_scroll > 0.5 {
-        ui.hints(h - 60.0 * u, &[("W S", "Car / paint / setup", None), ("A D", "Change", None), ("Wheel", "Scroll cars", None), ("Q E", "Tabs", None), ("Esc", "Back", Some(Hit::Back))]);
+    if let Some(p) = for_sale {
+        // a coin, and the price or how much more is needed
+        b.ring(ix, iy, 7.0 * u, 11.0 * u, ic);
+        let label = if money >= p { format!("BUY  {}", super::fmt_money(p)) } else { format!("NEED {} MORE", super::fmt_money(p - money)) };
+        b.slant = 0.21;
+        b.text(x0 + 60.0 * u, iy, 24.0 * u, &label, if money >= p { ic } else { alpha(ic, 0.6) }, Align::Left, false, 0.08);
+        b.slant = 0.0;
     } else {
-        ui.hints(h - 60.0 * u, &[("W S", "Car / paint / setup", None), ("A D", "Change", None), ("Q E", "Tabs", None), ("Esc", "Back", Some(Hit::Back))]);
+        // a little spanner: handle and open jaw
+        b.stroke([ix - 10.0 * u, iy + 10.0 * u], [ix + 4.0 * u, iy - 4.0 * u], 5.0 * u, 5.0 * u, ic);
+        b.ring(ix + 6.0 * u, iy - 6.0 * u, 4.0 * u, 8.0 * u, ic);
+        b.slant = 0.21;
+        b.text(x0 + 60.0 * u, iy, 24.0 * u, "TUNE CAR", ic, Align::Left, false, 0.08);
+        b.slant = 0.0;
     }
+    let mut hints = vec![("W S", "Car / paint / setup", None), ("A D", "Change", None)];
+    if for_sale.is_some() {
+        hints.push(("Enter", "Buy", Some(Hit::TuneOpen)));
+    }
+    if max_scroll > 0.5 {
+        hints.push(("Wheel", "Scroll cars", None));
+    }
+    hints.extend([("Q E", "Tabs", None), ("Esc", "Back", Some(Hit::Back))]);
+    ui.hints(h - 60.0 * u, &hints);
 }
 
 /// A paint swatch as a glossy ball: lit from the upper left, darker towards the rim, with a

@@ -16,6 +16,7 @@
 use std::time::Instant;
 
 use crate::common::VehicleState;
+use glam::Vec3;
 
 const LOGITECH: u16 = 0x046d;
 /// G920 (Xbox mode, and the PC mode it starts in), G29, G923 (Xbox and PS).
@@ -210,7 +211,10 @@ pub fn feedback(s: &VehicleState, steer: f32) -> f32 {
         let a = w.slip_angle;
         // rises to a peak around 6 degrees and falls off past it (pneumatic trail collapsing)
         align += a.signum() * (a.abs() / 0.1).min(1.0) * (1.0 - ((a.abs() - 0.1) / 0.3).clamp(0.0, 0.6)) * load * 0.5;
-        bump += (w.susp_vel * 0.08).clamp(-0.3, 0.3) * if w.pos.x > s.pos.x { 1.0 } else { -1.0 };
+        // which side of the car the wheel is on (in the car's frame: comparing world x flips with
+        // the road's direction and, driving east or west, put both front wheels on the same side)
+        let side = (w.pos - s.pos).dot(s.rot * Vec3::X);
+        bump += (w.susp_vel * 0.08).clamp(-0.3, 0.3) * if side > 0.0 { 1.0 } else { -1.0 };
     }
     let v = s.vel.length();
     let spring = -steer * 0.25 * (v / 15.0).min(1.0);
@@ -472,5 +476,31 @@ mod imp {
             None
         }
         pub fn force(&mut self, _: f32) {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::common::WheelState;
+    use glam::Quat;
+
+    /// Both front wheels hitting the same bump must not kick the rim to one side, whichever way
+    /// the car is pointing.
+    #[test]
+    fn even_bump_does_not_pull_the_rim() {
+        for k in 0..16 {
+            let rot = Quat::from_rotation_y(k as f32 * std::f32::consts::TAU / 16.0);
+            let pos = Vec3::new(3.0, 1.0, -7.0);
+            let mut s = VehicleState { pos, rot, vel: rot * Vec3::new(0.0, 0.0, -25.0), ..Default::default() };
+            for (i, x) in [(0, -0.75f32), (1, 0.75)] {
+                s.wheels[i] = WheelState { pos: pos + rot * Vec3::new(x, -0.3, -1.3), on_ground: true, load: 3500.0, susp_vel: 2.0, ..Default::default() };
+            }
+            let f = feedback(&s, 0.0);
+            assert!(f.abs() < 1e-4, "heading {k}/16: rim pushed {f}");
+            // a bump under one wheel kicks the same way for every heading
+            s.wheels[1].susp_vel = 0.0;
+            assert!(feedback(&s, 0.0) < -0.1, "heading {k}/16");
+        }
     }
 }

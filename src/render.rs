@@ -21,8 +21,12 @@ pub mod car;
 pub mod hud;
 #[path = "render/nature.rs"]
 mod nature;
+#[path = "render/pics.rs"]
+pub mod pics;
 #[path = "render/truck.rs"]
 mod truck;
+#[path = "render/supercar.rs"]
+mod supercar;
 
 use geom::{Instance, MeshBuilder, Vertex};
 
@@ -590,8 +594,26 @@ impl Renderer {
             entries: &[
                 wgpu::BindGroupLayoutEntry { binding: 0, visibility: wgpu::ShaderStages::FRAGMENT, ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false }, count: None },
                 wgpu::BindGroupLayoutEntry { binding: 1, visibility: wgpu::ShaderStages::FRAGMENT, ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering), count: None },
+                wgpu::BindGroupLayoutEntry { binding: 2, visibility: wgpu::ShaderStages::FRAGMENT, ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false }, count: None },
             ],
         });
+
+        // ---- stage pictures for the menus
+        let pics_tex = device.create_texture_with_data(
+            &queue,
+            &wgpu::TextureDescriptor {
+                label: Some("stage pictures"),
+                size: wgpu::Extent3d { width: pics::ATLAS_W, height: pics::ATLAS_H, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            },
+            wgpu::util::TextureDataOrder::LayerMajor,
+            &pics::build_atlas(),
+        );
 
         // ---- font atlas
         let atlas = hud::build_atlas();
@@ -614,7 +636,11 @@ impl Renderer {
         let hud_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("hud bg"),
             layout: &hud_bgl,
-            entries: &[wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&atlas_tex.create_view(&Default::default())) }, wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&sampler) }],
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&atlas_tex.create_view(&Default::default())) },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&sampler) },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&pics_tex.create_view(&Default::default())) },
+            ],
         });
 
         // ---- just enough to draw the loading screen, so the slow steps below can show progress

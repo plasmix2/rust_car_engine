@@ -827,7 +827,7 @@ impl World {
             rng ^= rng << 5;
             (rng & 0x00FF_FFFF) as f32 / 16_777_216.0
         };
-        let target = 14_000;
+        let target = if layout.land.sea > 0.0 { 19_000 } else { 14_000 };
         let mut attempts = 0;
         while trees.len() < target && attempts < 400_000 {
             attempts += 1;
@@ -839,16 +839,20 @@ impl World {
             let clear = ROAD_HALF_WIDTH + 5.5 + 6.0 * fbm(x * 0.05, z * 0.05, seed ^ 0x77, 2);
             if d < clear || w.river_dist(x, z) < 26.0 { continue; }
             // forest patches
-            let density = smoothstep(0.38, 0.62, fbm(x * 0.006, z * 0.006, seed ^ 0x31, 3));
+            let mut density = smoothstep(0.38, 0.62, fbm(x * 0.006, z * 0.006, seed ^ 0x31, 3));
+            // the sea air keeps the coast green: woods everywhere, thickest in the hollows
+            if layout.land.sea > 0.0 {
+                density = (density * 0.7 + 0.35).min(1.0);
+            }
             if rnd() > density * 0.9 + 0.04 { continue; }
             let key = ((x / 3.2) as i32, (z / 3.2) as i32);
             if !occ.insert(key) { continue; }
             let h = w.height(x, z);
             if h > 95.0 { continue; }
-            // nothing grows on the beach or in the sea, and the trees thin out towards the shore
+            // nothing grows on the beach or in the sea, and the trees thin out right by the shore
             if let Some(c) = &w.coast {
                 let d = c.place(x, z).0;
-                if h < SEA_LEVEL + 3.0 || c.sand(h, x, z) > 0.1 || rnd() < 0.7 * smoothstep(-150.0, -50.0, d) { continue; }
+                if h < SEA_LEVEL + 2.4 || c.sand(h, x, z) > 0.1 || rnd() < 0.6 * smoothstep(-45.0, -15.0, d) { continue; }
             }
             let kind_r = rnd();
             let alt = fbm(x * 0.01, z * 0.01, seed ^ 0x91, 2);
