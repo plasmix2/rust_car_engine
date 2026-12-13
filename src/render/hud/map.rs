@@ -2,6 +2,7 @@
 //! jumps, corners, trees when zoomed in, your trail, the ghost and other players, the waypoint and
 //! the route to it, plus a legend, scale bar, compass and clickable buttons.
 use super::*;
+use super::menus::{DARK, ORANGE};
 use crate::map::{self, MapData};
 use glam::Vec2;
 use std::sync::Arc;
@@ -32,8 +33,6 @@ pub struct MapFrame {
 }
 
 const ROUTE: Col = [0.25, 0.70, 1.0, 1.0];
-const PANEL_TOP: Col = [0.07, 0.08, 0.11, 0.86];
-const PANEL_BOT: Col = [0.02, 0.025, 0.04, 0.86];
 
 pub fn surf_col(s: u8) -> Col {
     match s {
@@ -80,25 +79,20 @@ fn seg(b: &mut HudBuilder, a: Vec2, c: Vec2, wd: f32, col: Col) {
     b.stroke((a - e * 0.5).into(), (c + e * 0.5).into(), wd, wd, col);
 }
 
-/// A small round button with a symbol, registered as a hit box.
-fn button(b: &mut HudBuilder, hits: &mut Vec<([f32; 4], Hit)>, hover: Option<Hit>, x: f32, y: f32, s: f32, id: u8, label: &str, u: f32) {
+/// A square button with a symbol, registered as a hit box. Lights up in the menus' orange when
+/// pointed at, like a picked row.
+fn button(b: &mut HudBuilder, hits: &mut Vec<([f32; 4], Hit)>, hover: Option<Hit>, x: f32, y: f32, s: f32, id: u8, label: &str, u: f32, a: f32) {
     let hit = Hit::Map(id);
     let on = hover == Some(hit);
-    b.rrect_g(x, y, s, s, 10.0 * u, if on { [0.20, 0.22, 0.28, 0.95] } else { PANEL_TOP }, PANEL_BOT);
-    b.rrect_ring(x, y, s, s, 10.0 * u, 1.2 * u, if on { alpha(ACC, 0.9) } else { [1.0, 1.0, 1.0, 0.14] });
-    b.text(x + s * 0.5, y + s * 0.5, s * 0.46, label, if on { ACC } else { TEXT }, Align::Center, false, 0.08);
+    b.rrect(x + 4.0 * u, y + 6.0 * u, s, s, 6.0 * u, [0.0, 0.0, 0.0, 0.30 * a]);
+    if on {
+        b.rrect_g(x, y, s, s, 6.0 * u, alpha(ACC, a), alpha(ORANGE, a));
+    } else {
+        b.rrect(x, y, s, s, 6.0 * u, [0.01, 0.012, 0.03, 0.78 * a]);
+        b.rrect_g(x, y, s, s, 6.0 * u, [1.0, 1.0, 1.0, 0.10 * a], [1.0, 1.0, 1.0, 0.04 * a]);
+    }
+    b.text(x + s * 0.5, y + s * 0.5, s * 0.46, label, alpha(if on { DARK } else { TEXT }, a), Align::Center, false, 0.08);
     hits.push(([x, y, s, s], hit));
-}
-
-/// A key cap and what it does, for the hint bar. Returns the width used.
-fn hint(b: &mut HudBuilder, x: f32, y: f32, key: &str, what: &str, u: f32) -> f32 {
-    let px = 15.0 * u;
-    let kw = b.text_width_b(key, px, false, 0.08) + 16.0 * u;
-    b.rrect(x, y - 13.0 * u, kw, 26.0 * u, 6.0 * u, [1.0, 1.0, 1.0, 0.14]);
-    b.text(x + kw * 0.5, y, px, key, TEXT, Align::Center, false, 0.08);
-    let ww = b.text_width(what, px, false);
-    b.text(x + kw + 8.0 * u, y, px, what, DIM, Align::Left, false, 0.0);
-    kw + 8.0 * u + ww + 22.0 * u
 }
 
 pub fn draw(b: &mut HudBuilder, hits: &mut Vec<([f32; 4], Hit)>, hover: Option<Hit>, f: &MapFrame, w: f32, h: f32, t: f32) {
@@ -115,48 +109,58 @@ pub fn draw(b: &mut HudBuilder, hits: &mut Vec<([f32; 4], Hit)>, hover: Option<H
     let fa = |c: Col| alpha(c, fade);
 
     // ---------------- ground ----------------
-    b.rect(0.0, 0.0, w, h, fa(if d.sea { [0.09, 0.24, 0.43, 1.0] } else { [0.035, 0.045, 0.06, 1.0] }));
+    // Outside the painted land the map fades into the same deep navy as the menus (or the open
+    // sea), instead of stopping at a hard black edge.
+    let bg = if d.sea { [0.10, 0.27, 0.48, 1.0] } else { [0.025, 0.03, 0.05, 1.0] };
+    b.rect(0.0, 0.0, w, h, fa(bg));
     {
-        let gn = map::GRID + 1;
+        let gn = map::GRID as isize + 1;
+        let he = crate::world::HALF_EXTENT;
         // coarser cells when zoomed out, so a cell is never much under 7 px
-        let mut stride = 1usize;
+        let mut stride = 1isize;
         while d.cell * stride as f32 * z < 7.0 && stride < 16 {
             stride *= 2;
         }
-        let ix = |x: f32| ((x + crate::world::HALF_EXTENT) / d.cell).floor() as isize;
-        let (i0, i1) = ((ix(view_lo.x) - 1).max(0) as usize, (ix(view_hi.x) + 2).clamp(0, map::GRID as isize) as usize);
-        let (j0, j1) = ((ix(view_lo.y) - 1).max(0) as usize, (ix(view_hi.y) + 2).clamp(0, map::GRID as isize) as usize);
-        let (i0, j0) = (i0 / stride * stride, j0 / stride * stride);
-        let p = |i: usize, j: usize| -> [f32; 2] {
-            let s = half + (Vec2::new(-crate::world::HALF_EXTENT + i as f32 * d.cell, -crate::world::HALF_EXTENT + j as f32 * d.cell) - ctr) * z;
-            [s.x, s.y]
+        // how far past the edge the land fades out, in cells
+        let feather = (160.0 / d.cell).ceil() as isize;
+        let ix = |x: f32| ((x + he) / d.cell).floor() as isize;
+        let (i0, i1) = ((ix(view_lo.x) - 1).max(-feather), (ix(view_hi.x) + 2).min(map::GRID as isize + feather));
+        let (j0, j1) = ((ix(view_lo.y) - 1).max(-feather), (ix(view_hi.y) + 2).min(map::GRID as isize + feather));
+        let (i0, j0) = (i0.div_euclid(stride) * stride, j0.div_euclid(stride) * stride);
+        let p = |i: isize, j: isize| -> [f32; 2] { sp([-he + i as f32 * d.cell, -he + j as f32 * d.cell]).into() };
+        // the average colour round the edge, which the land melts into past it (repeating the
+        // edge cells outwards would smear them into stripes)
+        let edge_mean = if d.sea {
+            bg
+        } else {
+            let mut s = [0.0f32; 4];
+            for k in 0..gn {
+                for c in [d.colors[k as usize], d.colors[((gn - 1) * gn + k) as usize], d.colors[(k * gn) as usize], d.colors[(k * gn + gn - 1) as usize]] {
+                    for n in 0..4 {
+                        s[n] += c[n] / (4 * gn) as f32;
+                    }
+                }
+            }
+            s
         };
-        let col = |i: usize, j: usize| fa(d.colors[j.min(gn - 1) * gn + i.min(gn - 1)]);
+        let col = |i: isize, j: isize| {
+            let c = d.colors[(j.clamp(0, gn - 1) * gn + i.clamp(0, gn - 1)) as usize];
+            let out = (-i).max(i - (gn - 1)).max(-j).max(j - (gn - 1)).max(0) as f32 / feather as f32;
+            let c = mix(c, edge_mean, (out * 3.0).min(1.0));
+            let k = (1.0 - out).clamp(0.0, 1.0);
+            let k = k * k * (3.0 - 2.0 * k);
+            fa(mix(bg, c, k))
+        };
         let mut j = j0;
         while j < j1 {
-            let jn = (j + stride).min(map::GRID);
+            let jn = j + stride;
             let mut i = i0;
             while i < i1 {
-                let inn = (i + stride).min(map::GRID);
+                let inn = i + stride;
                 b.quad([p(i, j), p(inn, j), p(inn, jn), p(i, jn)], [col(i, j), col(inn, j), col(inn, jn), col(i, jn)]);
                 i += stride;
             }
             j += stride;
-        }
-        // grid every 100 m (250 m when far out)
-        let step = if z < 0.9 * u { 250.0 } else { 100.0 };
-        let gc = fa([1.0, 1.0, 1.0, 0.07]);
-        let mut x = (view_lo.x / step).ceil() * step;
-        while x < view_hi.x {
-            let s = sp([x, 0.0]).x;
-            b.rect(s - 0.5 * u, 0.0, 1.0 * u, h, gc);
-            x += step;
-        }
-        let mut y = (view_lo.y / step).ceil() * step;
-        while y < view_hi.y {
-            let s = sp([0.0, y]).y;
-            b.rect(0.0, s - 0.5 * u, w, 1.0 * u, gc);
-            y += step;
         }
     }
 
@@ -293,9 +297,15 @@ pub fn draw(b: &mut HudBuilder, hits: &mut Vec<([f32; 4], Hit)>, hover: Option<H
                 b.quad([o.into(), (o + sd * cw).into(), (o + sd * cw + fw * cw).into(), (o + fw * cw).into()], [fa(c0); 4]);
             }
         }
-        if visible(a, 0.0) {
-            let lx = a + sd * (road_w * 0.5 + 18.0 * u);
-            st(b, lx.x, lx.y, 15.0 * u, "START / FINISH", fa(TEXT), Align::Center, false, 0.08, u);
+        // a tag beside the line, on whichever side faces away from the middle of the stage, and
+        // only while the car is not sitting on it
+        let mid = sp([(d.lo[0] + d.hi[0]) * 0.5, (d.lo[1] + d.hi[1]) * 0.5]);
+        let side = if (a - mid).dot(sd) >= 0.0 { sd } else { -sd };
+        let tw = b.text_width_b("START / FINISH", 14.0 * u, false, 0.08) + 20.0 * u;
+        let lc = a + side * (road_w * 0.5 + 16.0 * u + tw * 0.5 * side.x.abs());
+        if visible(a, 0.0) && lc.distance(sp(f.car)) > tw * 0.5 + 30.0 * u {
+            b.rrect(lc.x - tw * 0.5, lc.y - 13.0 * u, tw, 26.0 * u, 4.0 * u, fa([0.01, 0.012, 0.03, 0.80]));
+            b.text(lc.x, lc.y, 14.0 * u, "START / FINISH", fa(TEXT), Align::Center, false, 0.08);
         }
     }
 
@@ -372,44 +382,56 @@ pub fn draw(b: &mut HudBuilder, hits: &mut Vec<([f32; 4], Hit)>, hover: Option<H
     }
 
     // ---------------- panels ----------------
-    let m = 30.0 * u;
-    // title and stage info, top left
+    // Laid out like the menus: the title block top left with the orange bar, facts in small
+    // caps over italic values, white key caps along the bottom, and the scene darkened behind
+    // the text rather than boxed in.
+    let x0 = 90.0 * u;
+    let open = 1.0 - (1.0 - fade).powi(3);
+    let slide = (1.0 - open) * -50.0 * u;
+    let lx = x0 + slide;
+    // shade the left column and the top so the text reads on any ground
     {
-        let (x, y, pw) = (m, m, 400.0 * u);
-        let ph = if f.free { 150.0 * u } else { 204.0 * u };
-        b.rrect_g(x, y, pw, ph, 16.0 * u, fa(PANEL_TOP), fa(PANEL_BOT));
-        b.rrect_ring(x, y, pw, ph, 16.0 * u, 1.2 * u, fa([1.0, 1.0, 1.0, 0.10]));
-        para(b, x + 20.0 * u, y + 20.0 * u, 6.0 * u, 52.0 * u, 0.0, fa(ACC), fa(ACC));
-        it(b, x + 40.0 * u, y + 34.0 * u, 34.0 * u, "STAGE MAP", fa(TEXT), Align::Left, false, u);
-        st(b, x + 40.0 * u, y + 64.0 * u, 18.0 * u, &d.name.to_uppercase(), fa(ACC), Align::Left, false, 0.08, u);
-        let mut ly = y + 100.0 * u;
-        let line = |b: &mut HudBuilder, ly: f32, k: &str, v: &str| {
-            b.text(x + 40.0 * u, ly, 15.0 * u, k, fa(DIM), Align::Left, false, 0.0);
-            b.text(x + pw - 24.0 * u, ly, 16.0 * u, v, fa(TEXT), Align::Right, true, 0.08);
-        };
-        line(b, ly, "LENGTH", &format!("{:.2} KM", d.length / 1000.0));
-        ly += 26.0 * u;
-        line(b, ly, "YOU ARE AT", &format!("KM {:.2}", d.km_at(f.car_idx) / 1000.0));
-        if !f.free {
-            ly += 26.0 * u;
-            line(b, ly, &format!("LAP {}", f.lap), &format!("{}   {:.0}%", fmt_time(f.time), f.progress.clamp(0.0, 1.0) * 100.0));
-            ly += 26.0 * u;
-            line(b, ly, "BEST", &f.best.map(fmt_time).unwrap_or_else(|| "--:--.--".into()));
-        }
+        let sh = |a: f32| [0.01, 0.012, 0.03, a * fade];
+        let cw = 560.0 * u;
+        b.quad([[0.0, 0.0], [cw, 0.0], [cw, h], [0.0, h]], [sh(0.80), sh(0.0), sh(0.0), sh(0.86)]);
+        b.quad([[0.0, 0.0], [w, 0.0], [w, 220.0 * u], [0.0, 220.0 * u]], [sh(0.55), sh(0.45), sh(0.0), sh(0.0)]);
+        // and a little on the right, behind the buttons
+        let rw = 240.0 * u;
+        b.quad([[w - rw, 0.0], [w, 0.0], [w, h], [w - rw, h]], [sh(0.0), sh(0.45), sh(0.55), sh(0.0)]);
     }
-    // waypoint card under it
+    // title
+    para(b, lx, 64.0 * u, 8.0 * u, 92.0 * u, 0.0, fa(ACC), fa(ORANGE));
+    it(b, lx + 30.0 * u, 92.0 * u, 56.0 * u, "STAGE MAP", fa(TEXT), Align::Left, false, u);
+    st(b, lx + 32.0 * u, 138.0 * u, 22.0 * u, &d.name.to_uppercase(), fa(ACC), Align::Left, false, 0.08, u);
+    // facts, two to a row, as on the stage details page
+    let mut facts: Vec<(String, String)> = vec![
+        ("LENGTH".into(), format!("{:.2} KM", d.length / 1000.0)),
+        ("YOU ARE AT".into(), format!("KM {:.2}", d.km_at(f.car_idx) / 1000.0)),
+    ];
+    if !f.free {
+        facts.push((format!("LAP {}  \u{00b7}  {:.0}%", f.lap, f.progress.clamp(0.0, 1.0) * 100.0), fmt_time(f.time)));
+        facts.push(("BEST LAP".into(), f.best.map(fmt_time).unwrap_or_else(|| "None yet".into())));
+    }
+    let fy0 = 196.0 * u;
+    let fw = 210.0 * u;
+    for (k, (label, v)) in facts.iter().enumerate() {
+        let (fx, fy) = (lx + (k % 2) as f32 * fw, fy0 + (k / 2) as f32 * 64.0 * u);
+        st(b, fx, fy + 14.0 * u, 15.0 * u, label, fa(DIM), Align::Left, false, 0.08, u);
+        it(b, fx, fy + 44.0 * u, 25.0 * u, v, fa(TEXT), Align::Left, false, u);
+    }
+    let mut y = fy0 + facts.len().div_ceil(2) as f32 * 64.0 * u + 26.0 * u;
+    // waypoint: a row with a blue edge, like a picked row in the settings
     if let (Some(wp), Some((steps, _))) = (f.waypoint, f.route) {
-        let (x, y, pw, ph) = (m, m + (if f.free { 150.0 } else { 204.0 } + 14.0) * u, 400.0 * u, 92.0 * u);
-        b.rrect_g(x, y, pw, ph, 16.0 * u, fa(PANEL_TOP), fa(PANEL_BOT));
-        b.rrect_ring(x, y, pw, ph, 16.0 * u, 1.4 * u, fa(alpha(ROUTE, 0.6)));
-        b.disc(x + 34.0 * u, y + 30.0 * u, 9.0 * u, fa(ROUTE));
-        b.disc(x + 34.0 * u, y + 30.0 * u, 3.5 * u, fa([1.0, 1.0, 1.0, 1.0]));
-        st(b, x + 54.0 * u, y + 30.0 * u, 17.0 * u, "WAYPOINT", fa(ROUTE), Align::Left, false, 0.08, u);
+        let (pw, ph) = (410.0 * u, 84.0 * u);
+        b.rrect_g(lx, y, pw, ph, 6.0 * u, fa([1.0, 1.0, 1.0, 0.09]), fa([1.0, 1.0, 1.0, 0.04]));
+        b.rrect(lx, y, 6.0 * u, ph, 3.0 * u, fa(ROUTE));
+        st(b, lx + 24.0 * u, y + 24.0 * u, 15.0 * u, "WAYPOINT", fa(ROUTE), Align::Left, false, 0.08, u);
         let dist = steps as f32 * d.step_len();
         let dist_s = if dist >= 1000.0 { format!("{:.2} KM", dist / 1000.0) } else { format!("{:.0} M", dist) };
-        b.text(x + pw - 24.0 * u, y + 30.0 * u, 17.0 * u, &dist_s, fa(TEXT), Align::Right, true, 0.08);
+        it(b, lx + pw - 20.0 * u, y + 28.0 * u, 25.0 * u, &dist_s, fa(TEXT), Align::Right, false, u);
         let sub = format!("KM {:.2}  \u{00b7}  {}  \u{00b7}  {:.0} M HIGH", d.km_at(wp) / 1000.0, surf_name(d.surf[wp % n.max(1)]), d.elev[wp % n.max(1)]);
-        b.text(x + 34.0 * u, y + 64.0 * u, 14.0 * u, &sub, fa(DIM), Align::Left, false, 0.0);
+        st(b, lx + 24.0 * u, y + 60.0 * u, 15.0 * u, &sub, fa(DIM), Align::Left, false, 0.0, u);
+        y += ph + 26.0 * u;
     }
 
     // legend, bottom left
@@ -420,49 +442,49 @@ pub fn draw(b: &mut HudBuilder, hits: &mut Vec<([f32; 4], Hit)>, hover: Option<H
             ("Mud", surf_col(map::MS_MUD), 0),
             ("Snow", surf_col(map::MS_SNOW), 0),
             ("Water", [0.30, 0.58, 0.78, 1.0], 0),
+            ("Route", ROUTE, 0),
             ("Jump", AMBER, 1),
-            ("Corner (1 tightest)", RED, 1),
-            ("Route to waypoint", ROUTE, 0),
+            ("Corner, 1 tightest", RED, 1),
         ];
-        let (pw, rh) = (250.0 * u, 26.0 * u);
-        let ph = rows.len() as f32 * rh + 52.0 * u;
-        let (x, y) = (m, h - m - ph - 56.0 * u);
-        b.rrect_g(x, y, pw, ph, 16.0 * u, fa(PANEL_TOP), fa(PANEL_BOT));
-        b.rrect_ring(x, y, pw, ph, 16.0 * u, 1.2 * u, fa([1.0, 1.0, 1.0, 0.10]));
-        st(b, x + 20.0 * u, y + 24.0 * u, 14.0 * u, "LEGEND", fa(DIM), Align::Left, false, 0.08, u);
+        // two columns, so it stays short
+        let rh = 32.0 * u;
+        let colw = 160.0 * u;
+        let top = (h - 130.0 * u - 4.0 * rh).max(y + 40.0 * u);
+        b.rect(lx, top - 9.0 * u, 4.0 * u, 18.0 * u, fa(DIM));
+        st(b, lx + 14.0 * u, top, 18.0 * u, "LEGEND", fa(DIM), Align::Left, false, 0.08, u);
         for (k, (name, c, kind)) in rows.iter().enumerate() {
-            let ry = y + 52.0 * u + k as f32 * rh;
+            let (cx, ry) = (lx + (k / 4) as f32 * colw, top + 38.0 * u + (k % 4) as f32 * rh);
             if *kind == 1 {
-                b.disc(x + 32.0 * u, ry, 8.0 * u, fa(*c));
+                b.disc(cx + 12.0 * u, ry, 9.0 * u, fa([0.0, 0.0, 0.0, 0.6]));
+                b.disc(cx + 12.0 * u, ry, 7.5 * u, fa(*c));
             } else {
-                b.rrect(x + 20.0 * u, ry - 5.0 * u, 26.0 * u, 10.0 * u, 4.0 * u, fa(*c));
+                b.rrect(cx, ry - 6.0 * u, 24.0 * u, 12.0 * u, 3.0 * u, fa([0.0, 0.0, 0.0, 0.6]));
+                b.rrect(cx + 1.5 * u, ry - 4.5 * u, 21.0 * u, 9.0 * u, 2.5 * u, fa(*c));
             }
-            b.text(x + 58.0 * u, ry, 15.0 * u, name, fa(TEXT), Align::Left, false, 0.0);
+            st(b, cx + 36.0 * u, ry, 17.0 * u, name, fa(TEXT), Align::Left, false, 0.0, u);
         }
     }
 
     // compass and buttons, top right
     {
-        let s = 48.0 * u;
-        let x = w - m - s;
-        let mut y = m;
-        let (cx, cy, r) = (x + s * 0.5, y + s * 0.5, s * 0.5);
-        b.disc_g(cx, cy, r, fa(PANEL_TOP), fa(PANEL_BOT));
-        b.ring(cx, cy, r - 1.2 * u, r, fa([1.0, 1.0, 1.0, 0.14]));
-        b.tri([[cx, cy - r * 0.72], [cx + r * 0.22, cy], [cx - r * 0.22, cy]], [fa(RED); 3]);
-        b.tri([[cx, cy + r * 0.72], [cx - r * 0.22, cy], [cx + r * 0.22, cy]], [fa([0.85, 0.87, 0.9, 1.0]); 3]);
-        b.text(cx, cy - r - 12.0 * u, 14.0 * u, "N", fa(TEXT), Align::Center, false, 0.08);
-        y += s + 34.0 * u;
-        let btns: [(u8, &str); 5] = [(map::BTN_ZOOM_IN, "+"), (map::BTN_ZOOM_OUT, "\u{2212}"), (map::BTN_CENTRE, "\u{25ce}"), (map::BTN_FIT, "\u{2922}"), (map::BTN_CLOSE, "\u{00d7}")];
-        for (id, label) in btns {
-            // the font may lack a symbol: fall back to a letter
-            let lbl = match label {
-                "\u{25ce}" => "C",
-                "\u{2922}" => "F",
-                l => l,
-            };
-            button(b, hits, hover, x, y, s, id, lbl, u);
-            y += s + 10.0 * u;
+        let s = 52.0 * u;
+        let x = w - x0 - s - slide;
+        let mut by = 64.0 * u;
+        let (cx, cy, r) = (x + s * 0.5, by + s * 0.5, s * 0.5);
+        b.disc(cx, cy, r, fa([0.01, 0.012, 0.03, 0.75]));
+        b.ring(cx, cy, r - 1.5 * u, r, fa([1.0, 1.0, 1.0, 0.18]));
+        b.tri([[cx, cy - r * 0.68], [cx + r * 0.2, cy], [cx - r * 0.2, cy]], [fa(ACC), fa(ORANGE), fa(ORANGE)]);
+        b.tri([[cx, cy + r * 0.68], [cx - r * 0.2, cy], [cx + r * 0.2, cy]], [fa([0.85, 0.87, 0.9, 1.0]); 3]);
+        st(b, cx, by - 14.0 * u, 15.0 * u, "N", fa(TEXT), Align::Center, false, 0.08, u);
+        by += s + 30.0 * u;
+        let btns: [(u8, &str); 5] = [(map::BTN_ZOOM_IN, "+"), (map::BTN_ZOOM_OUT, "\u{2212}"), (map::BTN_CENTRE, "C"), (map::BTN_FIT, "F"), (map::BTN_CLOSE, "\u{00d7}")];
+        for (k, (id, label)) in btns.into_iter().enumerate() {
+            // a gap between the zoom pair, the view pair and close
+            if k == 2 || k == 4 {
+                by += 14.0 * u;
+            }
+            button(b, hits, hover, x, by, s, id, label, u, fade);
+            by += s + 8.0 * u;
         }
     }
 
@@ -472,40 +494,36 @@ pub fn draw(b: &mut HudBuilder, hits: &mut Vec<([f32; 4], Hit)>, hover: Option<H
         let nice = [10.0, 20.0, 50.0, 100.0, 200.0, 250.0, 500.0, 1000.0];
         let len = nice.iter().copied().rev().find(|v| *v <= target).unwrap_or(10.0);
         let px = len * z;
-        let (x1, y) = (w - m, h - m - 82.0 * u);
-        let x0 = x1 - px;
-        b.rect(x0 - 2.0 * u, y - 2.0 * u, px + 4.0 * u, 8.0 * u, fa([0.0, 0.0, 0.0, 0.6]));
-        b.rect(x0, y, px * 0.5, 4.0 * u, fa(TEXT));
-        b.rect(x0 + px * 0.5, y, px * 0.5, 4.0 * u, fa([0.4, 0.42, 0.46, 1.0]));
+        let (x1, sy) = (w - x0, h - 128.0 * u);
+        let x0s = x1 - px;
+        b.rrect(x0s - 2.0 * u, sy - 2.0 * u, px + 4.0 * u, 10.0 * u, 3.0 * u, fa([0.0, 0.0, 0.0, 0.55]));
+        b.rrect_g(x0s, sy, px, 6.0 * u, 2.0 * u, fa([1.0, 1.0, 1.0, 0.95]), fa([0.80, 0.82, 0.86, 0.95]));
+        b.rect(x0s + px * 0.5 - 0.75 * u, sy, 1.5 * u, 6.0 * u, fa(alpha(DARK, 0.6)));
         let label = if len >= 1000.0 { format!("{:.0} KM", len / 1000.0) } else { format!("{len:.0} M") };
-        st(b, x1, y - 16.0 * u, 15.0 * u, &label, fa(TEXT), Align::Right, true, 0.08, u);
-        if !f.follow {
-            st(b, x1, y - 40.0 * u, 13.0 * u, "C to follow the car", fa(DIM), Align::Right, false, 0.0, u);
-        }
+        it(b, x1, sy - 20.0 * u, 20.0 * u, &label, fa(TEXT), Align::Right, false, u);
     }
 
-    // hint bar, bottom
+    // key hints along the bottom, the same as in the menus; the view ones can be clicked
     {
-        let (by, bh) = (h - m - 22.0 * u, 44.0 * u);
-        b.rrect_g(m, by - bh * 0.5, w - 2.0 * m, bh, 12.0 * u, fa(PANEL_TOP), fa(PANEL_BOT));
-        let mut x = m + 18.0 * u;
-        let hints: &[(&str, &str)] = &[
-            ("DRAG", "Pan"),
-            ("WHEEL", "Zoom"),
-            ("CLICK ROAD", "Waypoint"),
-            ("RIGHT CLICK", "Clear"),
-            ("C", "Follow car"),
-            ("F", "Whole stage"),
+        let hy = h - 60.0 * u;
+        b.quad([[0.0, hy - 46.0 * u], [w, hy - 46.0 * u], [w, h], [0.0, h]], [[0.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.02, 0.55 * fade], [0.0, 0.0, 0.02, 0.55 * fade]]);
+        let mut list: Vec<(&str, &str, Option<u8>)> = vec![
+            ("Drag", "Pan", None),
+            ("Wheel", "Zoom", None),
+            ("Click", "Set waypoint", None),
+            ("Right click", "Clear", None),
+            ("C", "Follow car", Some(map::BTN_CENTRE)),
+            ("F", "Whole stage", Some(map::BTN_FIT)),
         ];
-        for (k, v) in hints {
-            x += hint(b, x, by, k, v, u);
-        }
         if f.free && f.waypoint.is_some() {
-            x += hint(b, x, by, "ENTER", "Drive there now", u);
+            list.push(("Enter", "Drive there now", Some(map::BTN_TRAVEL)));
         }
-        let _ = x;
-        let cw = hint_width(b, "M", "Close", u);
-        hint(b, w - m - 18.0 * u - cw, by, "M", "Close", u);
+        let mut hx = lx;
+        for (k, dsc, id) in list {
+            hx += key_hint(b, hits, hover, hx, hy, k, dsc, id, u, fade);
+        }
+        let cw = key_hint_width(b, "M", "Close", u);
+        key_hint(b, hits, hover, w - x0 - cw - slide, hy, "M", "Close", Some(map::BTN_CLOSE), u, fade);
     }
 
     // tooltip at the pointer
@@ -514,22 +532,41 @@ pub fn draw(b: &mut HudBuilder, hits: &mut Vec<([f32; 4], Hit)>, hover: Option<H
         let corner = d.notes.iter().find(|(at, _, _)| (*at as i32 - i as i32).abs() < 6).map(|(_, side, sev)| format!("  \u{00b7}  {} {}", if *side < 0.0 { "LEFT" } else { "RIGHT" }, sev));
         let line1 = format!("KM {:.2}", d.km_at(i) / 1000.0);
         let line2 = format!("{}  \u{00b7}  {:.0} M HIGH{}", surf_name(d.surf[i]), d.elev[i], corner.unwrap_or_default());
-        let tw = b.text_width(&line2, 14.0 * u, false).max(b.text_width_b(&line1, 18.0 * u, true, 0.08)) + 32.0 * u;
+        let tw = b.text_width_b(&line2, 15.0 * u, false, 0.08).max(b.text_width_b(&line1, 22.0 * u, false, 0.08)) + 44.0 * u;
+        let th = 70.0 * u;
         let (mut x, mut y) = (ms[0] + 22.0 * u, ms[1] + 18.0 * u);
-        if x + tw > w - m {
+        if x + tw > w - 20.0 * u {
             x = ms[0] - 22.0 * u - tw;
         }
-        if y + 70.0 * u > h - m {
-            y = ms[1] - 88.0 * u;
+        if y + th > h - 110.0 * u {
+            y = ms[1] - 18.0 * u - th;
         }
-        b.rrect_g(x, y, tw, 66.0 * u, 10.0 * u, fa(PANEL_TOP), fa(PANEL_BOT));
-        b.rrect_ring(x, y, tw, 66.0 * u, 10.0 * u, 1.2 * u, fa(alpha(surf_col(d.surf[i]), 0.7)));
-        b.text(x + 16.0 * u, y + 22.0 * u, 18.0 * u, &line1, fa(TEXT), Align::Left, true, 0.08);
-        b.text(x + 16.0 * u, y + 46.0 * u, 14.0 * u, &line2, fa(DIM), Align::Left, false, 0.0);
+        b.rrect(x + 5.0 * u, y + 8.0 * u, tw, th, 6.0 * u, fa([0.0, 0.0, 0.0, 0.35]));
+        b.rrect(x, y, tw, th, 6.0 * u, fa([0.02, 0.025, 0.05, 0.92]));
+        b.rrect(x, y, 6.0 * u, th, 3.0 * u, fa(surf_col(d.surf[i])));
+        it(b, x + 22.0 * u, y + 25.0 * u, 22.0 * u, &line1, fa(TEXT), Align::Left, false, u);
+        st(b, x + 22.0 * u, y + 52.0 * u, 15.0 * u, &line2, fa(DIM), Align::Left, false, 0.08, u);
     }
 }
 
-fn hint_width(b: &HudBuilder, key: &str, what: &str, u: f32) -> f32 {
-    let px = 15.0 * u;
-    b.text_width_b(key, px, false, 0.08) + 16.0 * u + 8.0 * u + b.text_width(what, px, false)
+/// A white key cap and what it does, as in the menus' hint bar. Returns the width used.
+fn key_hint(b: &mut HudBuilder, hits: &mut Vec<([f32; 4], Hit)>, hover: Option<Hit>, x: f32, y: f32, k: &str, what: &str, id: Option<u8>, u: f32, a: f32) -> f32 {
+    let kw = b.text_width_b(k, 20.0 * u, false, 0.08) + 24.0 * u;
+    let dw = b.text_width_b(what, 21.0 * u, false, 0.0);
+    let on = id.is_some_and(|id| hover == Some(Hit::Map(id)));
+    if let Some(id) = id {
+        hits.push(([x - 8.0 * u, y - 24.0 * u, kw + dw + 28.0 * u, 48.0 * u], Hit::Map(id)));
+    }
+    if on {
+        b.rrect(x - 8.0 * u, y - 24.0 * u, kw + dw + 28.0 * u, 48.0 * u, 8.0 * u, [1.0, 1.0, 1.0, 0.10 * a]);
+    }
+    let (c0, c1) = if on { (ACC, ORANGE) } else { ([1.0, 1.0, 1.0, 0.95], [0.80, 0.82, 0.86, 0.95]) };
+    b.rrect_g(x, y - 17.0 * u, kw, 34.0 * u, 6.0 * u, alpha(c0, c0[3] * a), alpha(c1, c1[3] * a));
+    b.text(x + kw * 0.5, y, 20.0 * u, k, alpha(DARK, a), Align::Center, false, 0.08);
+    st(b, x + kw + 12.0 * u, y, 21.0 * u, what, alpha(TEXT, a), Align::Left, false, 0.0, u);
+    kw + 12.0 * u + dw + 36.0 * u
+}
+
+fn key_hint_width(b: &HudBuilder, k: &str, what: &str, u: f32) -> f32 {
+    b.text_width_b(k, 20.0 * u, false, 0.08) + 24.0 * u + 12.0 * u + b.text_width_b(what, 21.0 * u, false, 0.0)
 }

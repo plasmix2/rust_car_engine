@@ -101,8 +101,8 @@ pub(super) struct Ui<'a> {
     pub h: f32,
 }
 
-const DARK: Col = [0.04, 0.04, 0.06, 1.0];
-const ORANGE: Col = [1.0, 0.50, 0.05, 1.0];
+pub(super) const DARK: Col = [0.04, 0.04, 0.06, 1.0];
+pub(super) const ORANGE: Col = [1.0, 0.50, 0.05, 1.0];
 const WHITE: Col = [1.0, 1.0, 1.0, 1.0];
 
 impl Ui<'_> {
