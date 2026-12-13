@@ -382,6 +382,26 @@ pub struct StageHud {
 }
 
 /// One row of the pause menu.
+/// The Doomsday cutscene's overlay.
+#[derive(Clone, Default)]
+pub struct CineHud {
+    /// letterbox bars 0..1
+    pub bars: f32,
+    /// seconds to the flash, and how much the countdown shows
+    pub countdown: f32,
+    pub countdown_a: f32,
+    /// title card, its line underneath, opacity and size (1 = settled)
+    pub title: String,
+    pub sub: String,
+    pub title_a: f32,
+    pub title_scale: f32,
+    /// small caption in the lower bar (time since the flash), and how much of it shows
+    pub caption: String,
+    pub caption_a: f32,
+    /// show "ENTER  SKIP"
+    pub skip: bool,
+}
+
 pub struct MenuRow {
     pub label: String,
     /// current value, empty for plain actions
@@ -664,6 +684,8 @@ pub struct Hud {
     pub wheel: f32,
     /// other players' names over their cars: (screen position, name, opacity)
     pub tags: Vec<([f32; 2], String, f32)>,
+    /// a cutscene is playing: only its letterbox and captions are drawn
+    pub cine: Option<CineHud>,
     anim: HashMap<Hit, f32>,
     clocks: HashMap<Hit, f32>,
     tab_slide: [f32; 2],
@@ -718,6 +740,7 @@ impl Hud {
             wheel: 0.0,
             music: None,
             tags: Vec::new(),
+            cine: None,
             anim: HashMap::new(),
             clocks: HashMap::new(),
             tab_slide: [0.0; 2],
@@ -731,6 +754,46 @@ impl Hud {
             g_head: 0,
             g_timer: 0.0,
             scratch: String::with_capacity(128),
+        }
+    }
+
+    /// The cutscene: black bars top and bottom, the arming countdown, captions, the title card.
+    fn cine(b: &mut HudBuilder, c: &CineHud, w: f32, h: f32, time: f32) {
+        let u = (h / 1080.0).max(0.5);
+        let bar = h * 0.115 * c.bars;
+        let red = [1.0, 0.16, 0.10, 1.0];
+        if c.title_a > 0.0 {
+            let a = c.title_a;
+            let px = 150.0 * u * c.title_scale;
+            // spaced-out capitals, a hot glow behind them, a thin rule and the line underneath
+            let spaced: String = c.title.chars().flat_map(|ch| [ch, ' ']).collect::<String>().trim_end().to_string();
+            let y = h * 0.46;
+            b.disc_g(w * 0.5, y, 480.0 * u * c.title_scale, [1.0, 0.40, 0.06, 0.10 * a], [1.0, 0.40, 0.06, 0.0]);
+            b.text(w * 0.5 + 4.0 * u, y + 4.0 * u, px, &spaced, [0.0, 0.0, 0.0, 0.55 * a], Align::Center, false, 0.18);
+            b.text(w * 0.5, y, px, &spaced, [1.0, 0.96, 0.90, a], Align::Center, false, 0.18);
+            let lw = 560.0 * u;
+            b.rect(w * 0.5 - lw * 0.5, y + px * 0.55, lw, 2.0 * u, [1.0, 0.45, 0.08, 0.9 * a]);
+            st(b, w * 0.5, y + px * 0.55 + 42.0 * u, 30.0 * u, &c.sub, [0.92, 0.93, 0.95, 0.9 * a], Align::Center, false, 0.08, u);
+        }
+        if c.countdown_a > 0.0 {
+            let secs = c.countdown.max(0.0);
+            let txt = format!("00:{:02}.{:02}", secs as u32, ((secs.fract()) * 100.0) as u32);
+            st(b, w * 0.5, h - bar - 90.0 * u, 64.0 * u, &txt, [1.0, 1.0, 1.0, c.countdown_a], Align::Center, true, 0.06, u);
+        }
+        // the bars go over the picture, their captions over the bars
+        if bar > 0.5 {
+            b.rect(0.0, 0.0, w, bar, [0.0, 0.0, 0.0, 1.0]);
+            b.rect(0.0, h - bar, w, bar, [0.0, 0.0, 0.0, 1.0]);
+        }
+        if c.countdown_a > 0.0 {
+            let blink = if (time * 6.0).fract() < 0.5 { 1.0 } else { 0.35 };
+            st(b, w * 0.5, bar * 0.5, 26.0 * u, "WARHEAD ARMED", [red[0], red[1], red[2], c.countdown_a * blink], Align::Center, false, 0.12, u);
+        }
+        if c.caption_a > 0.0 && !c.caption.is_empty() {
+            b.text(64.0 * u, h - bar * 0.5, 18.0 * u, &c.caption, [0.85, 0.87, 0.9, 0.8 * c.caption_a], Align::Left, true, 0.0);
+        }
+        if c.skip {
+            b.text(w - 64.0 * u, h - bar * 0.5, 16.0 * u, "ENTER  SKIP", [0.75, 0.77, 0.8, 0.55 * c.bars], Align::Right, false, 0.0);
         }
     }
 
@@ -770,7 +833,7 @@ impl Hud {
         let u = (h / 1080.0).max(0.5);
         let m = 30.0 * u;
         let (disp_rpm, gear_flash, time, steer, throttle, brake, g_head, g_trail, g_s, debug, controls_visible) = (self.disp_rpm, self.gear_flash, self.time, self.steer, self.throttle, self.brake, self.g_head, self.g_trail, self.g_s, self.debug, self.controls_visible);
-        let Hud { b, car, scratch, controls, stage, mode, free_roam, track, car_xz, fwd, quality, hits, hover, wheel, music, anim, clocks, tab_slide, tags, map, route, waypoint, mini, .. } = &mut *self;
+        let Hud { b, car, scratch, controls, stage, mode, free_roam, track, car_xz, fwd, quality, hits, hover, wheel, music, anim, clocks, tab_slide, tags, map, route, waypoint, mini, cine, .. } = &mut *self;
         b.clear();
         hits.clear();
 
@@ -782,6 +845,11 @@ impl Hud {
         let (track, car_xz, fwd, quality_label) = (&*track, *car_xz, *fwd, &*quality);
         let map_open = map.is_some();
         let menu_open = stage.menu.is_some() || stage.front.is_some() || map_open;
+
+        if let Some(c) = cine.as_ref() {
+            Self::cine(b, c, w, h, time);
+            return;
+        }
 
 
         if !off && !menu_open {

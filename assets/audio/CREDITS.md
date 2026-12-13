@@ -98,3 +98,31 @@ played fast and pitched up under each tyre.
 | `sfx/snow_14.wav` | [snow.wav](https://freesound.org/s/261615/) | mannhawks | 13.99–14.33 s |
 | `sfx/snow_15.wav` | [footsteps in fresh snow](https://freesound.org/s/453168/) | florianreichelt | 7.12–7.46 s |
 | `sfx/snow_16.wav` | [footsteps in fresh snow](https://freesound.org/s/453168/) | florianreichelt | 15.4–15.74 s |
+
+## Doomsday cutscene (`nuke/`)
+
+Saved as 44.1 kHz stereo Ogg Vorbis, loudness-normalised.
+
+### Music
+
+`nuke/music.ogg` is **"Dream Raid (Cinematic Action Soundtrack)"** by **Matthew Pablo**
+([matthewpablo.com](http://www.matthewpablo.com)), from
+[OpenGameArt](https://opengameart.org/content/dream-raid-cinematic-action-soundtrack), licensed
+[CC-BY 3.0](https://creativecommons.org/licenses/by/3.0/). We used Part I from 24.4 s to 51.4 s, faded
+and normalised. The game's credits must keep this attribution.
+
+### Effects
+
+All from [Freesound](https://freesound.org), released under
+[CC0 1.0](https://creativecommons.org/publicdomain/zero/1.0/).
+
+| file | source | by | part used |
+|---|---|---|---|
+| `nuke/riser.ogg` | [Huge Cinematic Explosion.wav](https://freesound.org/s/486551/) | musicace17 | from 3.45 s |
+| `nuke/beep.ogg` | [FX - Beep bomb countdown 2](https://freesound.org/s/488813/) | TILIADESIGN | first 1.69 s, +20 dB |
+| `nuke/flash.ogg` | [Impact-Sub Drop 2-#C](https://freesound.org/s/873707/) | CAT-FOX_ALEX | whole |
+| `nuke/ringing.ogg` | [Ear Ringing Long (Extended Falloff)](https://freesound.org/s/456698/) | (deleted Freesound user 9482149) | whole |
+| `nuke/rumble.ogg` | [Nuclear distant.wav](https://freesound.org/s/322365/) | Svarvarn | whole |
+| `nuke/boom.ogg` | [Massive Explosion](https://freesound.org/s/741175/) | qubodup | whole |
+| `nuke/whoosh.ogg` | [Cinematic Woosh SFX-003.wav](https://freesound.org/s/648536/) | AudioPapkin | whole |
+| `nuke/debris.ogg` | [Explosion and Rubble/Debris](https://freesound.org/s/132929/) | (deleted Freesound user 1887925) | whole |

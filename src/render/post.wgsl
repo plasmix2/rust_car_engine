@@ -15,6 +15,12 @@ fn vs_post(@builtin(vertex_index) i: u32) -> PV {
 @fragment
 fn fs_post(in: PV) -> @location(0) vec4<f32> {
     var c = textureSampleLevel(hdr, post_s, in.uv, 0.0).rgb;
+    // cutscene lens: red and blue pulled apart towards the edges after the flash and the shockwave
+    let fringe = g.cine.x;
+    if (fringe > 0.002) {
+        let d = (in.uv - 0.5) * fringe * 0.018;
+        c = vec3<f32>(textureSampleLevel(hdr, post_s, in.uv + d, 0.0).r, c.g, textureSampleLevel(hdr, post_s, in.uv - d, 0.0).b);
+    }
     // supersampled (Ultra): four bilinear taps spread over the output pixel make a tent filter
     // across the extra source pixels, so nothing is skipped and edges come out smooth
     if (g.qual2.z > 1.01) {
@@ -79,6 +85,17 @@ fn fs_post(in: PV) -> @location(0) vec4<f32> {
         }
     }
     let q = in.uv - 0.5;
-    c *= 1.0 - dot(q, q) * 0.45;
-    return vec4<f32>(tonemap(c, in.pos.xy), 1.0);
+    c *= 1.0 - dot(q, q) * (0.45 + 1.2 * g.cine.y);
+    // the flash: everything burns out to white, the middle first
+    let wo = g.blast_d.w;
+    if (wo > 0.0) {
+        c = c * (1.0 + 6.0 * wo) + vec3<f32>(1.0, 0.97, 0.92) * 40.0 * wo * wo * (1.0 - 0.5 * length(q));
+    }
+    var o = tonemap(c, in.pos.xy);
+    // film grain and the fade to black at the end of the cutscene
+    if (g.cine.y > 0.0) {
+        o += (hash21(in.pos.xy * 0.73 + vec2<f32>(g.eye.w * 91.0, g.eye.w * 37.0)) - 0.5) * g.cine.y;
+    }
+    o *= 1.0 - g.cine.w;
+    return vec4<f32>(o, 1.0);
 }

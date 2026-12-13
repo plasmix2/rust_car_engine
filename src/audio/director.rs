@@ -70,6 +70,12 @@ pub enum Event {
     Handbrake(bool),
     Clunk(f32),
     Shift,
+    /// play a cutscene clip (cine::Clip as u8) at this gain
+    Cine(u8, f32),
+    /// push the game's own sound down under a cutscene, 0..1
+    CineDuck(f32),
+    /// fade the cutscene out over this many seconds
+    CineStop(f32),
 }
 const SFX: [Sfx; 9] =
     [Sfx::CountBeep, Sfx::CountGo, Sfx::Checkpoint, Sfx::Finish, Sfx::NewRecord, Sfx::Thunder, Sfx::UiTick, Sfx::Reset, Sfx::ThunderFar];
@@ -88,6 +94,9 @@ impl Event {
             Event::Clunk(a) => (8, 0, a),
             Event::Shift => (9, 0, 0.0),
             Event::Impact(m, a) => (10, m, a),
+            Event::Cine(c, g) => (11, c, g),
+            Event::CineDuck(d) => (12, 0, d),
+            Event::CineStop(t) => (13, 0, t),
         };
         code << 40 | (b as u64) << 32 | f.to_bits() as u64
     }
@@ -106,6 +115,9 @@ impl Event {
             8 => Event::Clunk(a),
             9 => Event::Shift,
             10 => Event::Impact(b, a),
+            11 => Event::Cine(b, a),
+            12 => Event::CineDuck(a),
+            13 => Event::CineStop(a),
             _ => return None,
         })
     }

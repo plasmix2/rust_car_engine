@@ -304,6 +304,11 @@ struct Demo {
     money: u32,
     /// open the console and run this command
     console: Option<String>,
+    /// drive the Doomsday, set it off, and take the screenshot this many seconds into the cutscene
+    nuke: Option<f32>,
+    /// also save frames of the cutscene into this folder, this many a second
+    clip: Option<String>,
+    clip_fps: f32,
 }
 
 fn smoothstep(a: f32, b: f32, x: f32) -> f32 {
@@ -337,6 +342,33 @@ struct Damage {
     /// seconds the car has been on its roof or side, stuck
     stuck: f32,
 }
+
+/// The Doomsday going off, ours or another player's: the cutscene's clock and where it happens.
+struct NukeScene {
+    /// seconds since it was armed, real time
+    t: f32,
+    /// ground zero
+    origin: Vec3,
+    /// the way the bomb car was heading when armed
+    fwd: Vec3,
+    /// our own warhead (our car goes with it)
+    ours: bool,
+    /// the other player who set it off
+    by: Option<net::PlayerId>,
+    /// title card's line underneath
+    sub: String,
+    /// our car is close enough to be wrecked
+    wrecked: bool,
+    /// sound cues already played (bits)
+    cues: u32,
+}
+
+/// F pressed this many times in quick succession sets the Doomsday's warhead off.
+const NUKE_TAPS: usize = 3;
+/// ... within this many seconds.
+const NUKE_TAP_WINDOW: f32 = 1.6;
+/// Arming beeps before the flash (seconds into the cutscene): closer and closer together.
+const NUKE_BEEPS: [f32; 13] = [0.0, 0.5, 0.92, 1.27, 1.56, 1.79, 1.98, 2.13, 2.25, 2.35, 2.43, 2.50, 2.555];
 
 struct Game {
     def: CarDef,
@@ -486,6 +518,11 @@ struct Game {
     /// the command console (backquote key): what is being typed while open, and recent replies
     console: Option<String>,
     console_log: Vec<String>,
+    /// a nuclear cutscene playing, and recent presses of F arming ours
+    nuke: Option<NukeScene>,
+    nuke_taps: Vec<f32>,
+    /// scratch for the blast's puffs
+    nuke_puffs: Vec<render::blast::Puff>,
 }
 
 /// Name and details from a car's name, e.g. "Apex Coupe (RWD, 1350 kg)" -> ("Apex Coupe", "RWD, 1350 kg").
@@ -521,7 +558,7 @@ fn load_cars(first: &str, def: &CarDef) -> (Vec<(String, CarDef)>, usize) {
 
 /// Free cars, and the ones bought, can be driven.
 fn owns(cars: &[(String, CarDef)], owned: &std::collections::BTreeSet<String>, i: usize) -> bool {
-    cars.get(i).is_some_and(|(p, d)| d.price == 0 || std::path::Path::new(p).file_stem().is_some_and(|s| owned.contains(&*s.to_string_lossy())))
+    cars.get(i).is_some_and(|(p, d)| (d.price == 0 && !d.secret) || std::path::Path::new(p).file_stem().is_some_and(|s| owned.contains(&*s.to_string_lossy())))
 }
 
 /// Prize for finishing a timed run: by the stage's length, half as much again for a new best.
@@ -604,8 +641,16 @@ impl Game {
     /// `car_path` is where `def` came from; `chosen` if it was named on the command line.
     fn new(def: CarDef, car_path: &str, chosen: bool, demo: Option<Demo>) -> Self {
         let saved = if demo.is_some() { None } else { settings_path().and_then(|p| std::fs::read_to_string(p).ok()).and_then(|t| toml::from_str::<Settings>(&t).ok()) };
-        let (cars, mut car_idx) = load_cars(car_path, &def);
+        let (mut cars, mut car_idx) = load_cars(car_path, &def);
         let stem = |p: &str| std::path::Path::new(p).file_stem().map(|s| s.to_string_lossy().into_owned());
+        // secret cars stay out of the garage until unlocked (or named on the command line)
+        {
+            let unlocked: std::collections::BTreeSet<String> = saved.as_ref().map(|s| s.owned.iter().cloned().collect()).unwrap_or_default();
+            let first = stem(car_path);
+            let was = cars.get(car_idx).map(|(p, _)| p.clone());
+            cars.retain(|(p, d)| !d.secret || stem(p).is_some_and(|k| unlocked.contains(&k)) || (chosen && stem(p) == first));
+            car_idx = cars.iter().position(|(p, _)| Some(p) == was.as_ref()).unwrap_or(0);
+        }
         if let (false, Some(want)) = (chosen, saved.as_ref().and_then(|s| s.car.clone())) {
             if let Some(i) = cars.iter().position(|(p, _)| stem(p).as_deref() == Some(want.as_str())) {
                 car_idx = i;
@@ -761,6 +806,9 @@ impl Game {
             roam_m: 0.0,
             console: None,
             console_log: Vec::new(),
+            nuke: None,
+            nuke_taps: Vec::new(),
+            nuke_puffs: Vec::new(),
         };
         g.tod = sd.tod;
         g.rain_on = sd.rain;
@@ -1786,6 +1834,7 @@ impl Game {
                 self.save_settings();
                 "Every car is yours".into()
             }
+            ["doomsday"] | ["nuke"] => self.unlock_doomsday(),
             ["help"] | ["?"] => "Commands: money, money 50000, money set 50000, unlock, clear".into(),
             ["clear"] => {
                 self.console_log.clear();
@@ -1793,6 +1842,28 @@ impl Game {
             }
             _ => format!("Unknown command '{}'. Type help", words.first().unwrap_or(&"")),
         }
+    }
+
+    /// The secret car: into the garage, owned, and straight behind the wheel.
+    fn unlock_doomsday(&mut self) -> String {
+        const STEM: &str = "doomsday";
+        let stem_of = |p: &str| std::path::Path::new(p).file_stem().map(|s| s.to_string_lossy().into_owned());
+        let i = match self.cars.iter().position(|(p, _)| stem_of(p).as_deref() == Some(STEM)) {
+            Some(i) => i,
+            None => {
+                let dir = std::path::Path::new(&self.cars[self.car_idx].0).parent().map(|d| d.to_path_buf()).unwrap_or_default();
+                let path = dir.join(format!("{STEM}.toml")).to_string_lossy().into_owned();
+                let Ok(def) = CarDef::load(&path) else { return "The Doomsday is missing from the cars folder".into() };
+                self.cars.push((path, def));
+                self.cars.len() - 1
+            }
+        };
+        self.owned.insert(STEM.into());
+        self.set_car(i);
+        self.thumbs_due = Some(self.clock + 0.2);
+        self.save_settings();
+        self.banner("DOOMSDAY UNLOCKED", 2.5, [1.0, 0.45, 0.08, 1.0]);
+        "The Doomsday is yours. Crash it into someone, or tap F three times".into()
     }
 
     /// Pay out prize money and say so.
@@ -2050,6 +2121,17 @@ impl Game {
     }
 
     fn command(&mut self, c: Cmd) {
+        // a cutscene takes every key but mute and full screen: Enter, Space or Esc skip it
+        if self.nuke.is_some() && self.screen == Screen::Playing {
+            match c {
+                Cmd::Pause | Cmd::Select | Cmd::Restart => {
+                    self.skip_nuke();
+                    return;
+                }
+                Cmd::Mute | Cmd::Fullscreen => {}
+                _ => return,
+            }
+        }
         if self.menu_command(c) {
             return;
         }
@@ -2104,6 +2186,174 @@ impl Game {
             }
             Cmd::Up | Cmd::Down | Cmd::Left | Cmd::Right | Cmd::Select | Cmd::Update => {}
         }
+    }
+
+    // ------------------------------------------------------------------ the Doomsday
+
+    fn driving_doomsday(&self) -> bool {
+        self.def.body.style == car_def::BodyStyle::Nuke
+    }
+
+    /// F: three quick presses in the Doomsday set its warhead off.
+    fn tap_nuke(&mut self) {
+        if !self.driving_doomsday() || self.nuke.is_some() {
+            return;
+        }
+        let now = self.clock;
+        self.nuke_taps.retain(|t| now - t < NUKE_TAP_WINDOW);
+        self.nuke_taps.push(now);
+        let n = self.nuke_taps.len();
+        if n >= NUKE_TAPS {
+            self.arm_nuke(None);
+        } else {
+            self.banner(&format!("ARMING  {n} / {NUKE_TAPS}"), 0.9, [1.0, 0.2, 0.12, 1.0]);
+            if let Some(a) = self.audio.as_mut() {
+                a.cine(audio::cine::Clip::Beep, 0.35);
+            }
+        }
+    }
+
+    /// Our warhead is armed: the cutscene starts, and the room hears about it.
+    fn arm_nuke(&mut self, victim: Option<net::PlayerId>) {
+        if self.nuke.is_some() {
+            return;
+        }
+        let st = self.vehicle.state();
+        let fwd = st.rot * Vec3::NEG_Z;
+        // where the car will be when it goes off (it rolls on a little in slow motion)
+        let p = st.pos + st.vel * render::blast::ARM * 0.12;
+        let origin = Vec3::new(p.x, self.world.height(p.x, p.z), p.z);
+        let who = victim.and_then(|v| self.net.bodies().into_iter().find(|b| b.0 == v).map(|b| b.1.name.to_uppercase()));
+        let sub = match who {
+            Some(n) => format!("{n} NEVER SAW IT COMING"),
+            None => "50 KILOTONS  \u{00b7}  ONE VERY BAD DAY".into(),
+        };
+        self.nuke = Some(NukeScene { t: 0.0, origin, fwd, ours: true, by: None, sub, wrecked: true, cues: 0 });
+        self.nuke_taps.clear();
+        self.net.nuke(origin, fwd);
+        self.cutscene_starts();
+    }
+
+    /// Someone else's warhead went off where we can see it.
+    fn watch_nuke(&mut self, by: net::PlayerId, name: &str, pos: Vec3, fwd: Vec3) {
+        if self.nuke.is_some() || self.screen != Screen::Playing || pos.distance(self.vehicle.state().pos) > render::blast::SEEN_RADIUS {
+            return;
+        }
+        self.nuke = Some(NukeScene { t: 0.0, origin: pos, fwd, ours: false, by: Some(by), sub: format!("{} WENT NUCLEAR", name.to_uppercase()), wrecked: false, cues: 0 });
+        self.cutscene_starts();
+    }
+
+    fn cutscene_starts(&mut self) {
+        self.keys = Keys::default();
+        self.console = None;
+        if self.map.open {
+            self.toggle_map();
+        }
+        if self.paused {
+            self.set_paused(false);
+        }
+    }
+
+    /// Enter / Space / Esc: straight to the fade out (once the flash has happened).
+    fn skip_nuke(&mut self) {
+        let Some(n) = self.nuke.as_mut() else { return };
+        let end = render::blast::LENGTH - 1.6;
+        if n.t > render::blast::ARM + 0.4 && n.t < end {
+            n.t = end;
+            // the cues in between are skipped, the fade out is not
+            n.cues = !0 >> 1;
+            if let Some(a) = self.audio.as_mut() {
+                a.cine_stop(1.4);
+            }
+        }
+    }
+
+    /// Advance the cutscene by `dt` real seconds: play its sounds, wreck what the blast reaches, and
+    /// at the end put cars back on the road. Returns this moment of it, if one is playing.
+    fn nuke_step(&mut self, dt: f32) -> Option<render::blast::Frame> {
+        use audio::cine::Clip;
+        use render::blast::{ARM, LENGTH};
+        let st = self.vehicle.state();
+        let n = self.nuke.as_mut()?;
+        n.t += dt;
+        let t = n.t;
+        // the bomb car while arming: ours, or theirs as the room last showed it
+        let (car, rot) = if n.ours {
+            (st.pos, st.rot)
+        } else {
+            match n.by.and_then(|id| self.net.bodies().into_iter().find(|b| b.0 == id)) {
+                Some((_, _, snap)) => snap.pose(),
+                None => (n.origin + Vec3::Y * 0.8, Quat::from_rotation_arc(Vec3::NEG_Z, Vec3::new(n.fwd.x, 0.0, n.fwd.z).normalize_or(Vec3::NEG_Z))),
+            }
+        };
+        let world = &self.world;
+        let f = render::blast::frame(t, n.origin, car, rot, n.fwd, world.half(), &|x, z| world.height(x, z));
+        // sound: one bit per cue, so each plays once
+        // the shockwave reaches the camera of the first wide shot: that is when the boom lands
+        let shock_at = if f.blast_t >= 0.0 { ARM + (f.eye.distance(n.origin) / (render::blast::SHOCK_SPEED * render::blast::scale_for(world.half()))).min(5.0) } else { f32::MAX };
+        let mut cues: Vec<(f32, u32)> = vec![(0.0, 0), (ARM, 1), (shock_at - 0.65, 2), (shock_at, 3), (shock_at + 1.4, 4), (9.45, 5), (LENGTH - 1.6, 6)];
+        cues.extend(NUKE_BEEPS.iter().enumerate().map(|(i, b)| (*b, 7 + i as u32)));
+        for (at, bit) in cues {
+            if t < at || n.cues & (1 << bit) != 0 {
+                continue;
+            }
+            n.cues |= 1 << bit;
+            let Some(a) = self.audio.as_mut() else { continue };
+            match bit {
+                0 => {
+                    a.cine_duck(0.8);
+                    a.cine(Clip::Music, 1.0);
+                    a.cine(Clip::Riser, 0.8);
+                }
+                1 => {
+                    a.cine_duck(1.0);
+                    a.cine(Clip::Flash, 1.3);
+                    a.cine(Clip::Ringing, 0.4);
+                    a.cine(Clip::Rumble, 1.1);
+                }
+                2 => a.cine(Clip::Whoosh, 1.0),
+                3 => a.cine(Clip::Boom, 1.5),
+                4 => a.cine(Clip::Debris, 0.8),
+                5 => a.cine(Clip::Whoosh, 0.4),
+                6 => a.cine_stop(2.4),
+                _ => a.cine(Clip::Beep, 0.45),
+            }
+        }
+        // the flash: anyone close enough is wrecked
+        if f.blast_t >= 0.0 && n.cues & (1 << 30) == 0 {
+            n.cues |= 1 << 30;
+            if !n.ours && st.pos.distance(n.origin) < render::blast::KILL_RADIUS {
+                n.wrecked = true;
+                self.damage.amount = 1.0;
+            }
+        }
+        if t >= LENGTH {
+            let n = self.nuke.take()?;
+            if n.ours || n.wrecked {
+                self.recover();
+                self.damage = Damage::default();
+                if let Some(r) = self.renderer.as_mut() {
+                    r.set_car(&self.def);
+                    r.set_paint(PAINTS[self.paint].1);
+                }
+                self.last_wheels = None;
+            }
+            if let Some(a) = self.audio.as_mut() {
+                a.cine_duck(0.0);
+            }
+            self.banner(if n.ours { "WARHEAD RELOADED" } else { "STILL STANDING" }, 2.0, [1.0, 0.45, 0.08, 1.0]);
+            return None;
+        }
+        Some(f)
+    }
+
+    /// The cutscene camera, shaken.
+    fn nuke_camera(&self, f: &render::blast::Frame) -> Camera {
+        let t = self.clock * 1.0 + f.blast_t * 3.0;
+        let k = f.shake;
+        let j = Vec3::new((t * 23.0).sin() + 0.6 * (t * 41.0).sin(), (t * 29.0).sin() + 0.5 * (t * 53.0).sin(), (t * 19.0).cos()) * k;
+        let dist = f.eye.distance(f.target);
+        Camera { eye: f.eye + j * 0.4, target: f.target + j * dist * 0.012, fov_y_deg: f.fov }
     }
 
     // ------------------------------------------------------------------ multiplayer
@@ -2346,6 +2596,7 @@ impl Game {
                         self.note(&format!("{} PICKED {}", by.to_uppercase(), stages::STAGES[i].name));
                     }
                 }
+                net::NetEvent::Nuke { by, name, pos, fwd } => self.watch_nuke(by, &name, pos, fwd),
                 net::NetEvent::Bumped(from, dv) => {
                     // they saw the crash first; don't bounce off them again for it
                     if self.demo.is_some() && self.rival_cool.get(&from).is_some_and(|c| *c > 0.0) {
@@ -2586,6 +2837,14 @@ impl Game {
 
     /// Advance everything by `dt` and set up the renderer for this frame.
     fn update(&mut self, dt: f32) -> (VehicleState, Camera) {
+        // a nuclear cutscene runs on real time; the world crawls in slow motion while the warhead
+        // arms, and stands still once it has gone off
+        let cine = if self.screen == Screen::Playing { self.nuke_step(dt) } else { None };
+        let dt = match &cine {
+            Some(f) if f.blast_t < 0.0 => dt * f.time_scale,
+            Some(_) => 0.0,
+            None => dt,
+        };
         self.clock += dt;
 
         // ---- driver input: smooth the keyboard into something like a pedal; a pad is already smooth
@@ -2617,6 +2876,9 @@ impl Game {
         let in_menu = self.screen != Screen::Playing;
         if (self.stage.held() && self.mode == GameMode::TimeAttack) || in_menu {
             input = Input { handbrake: 1.0, ..Default::default() };
+        }
+        if cine.is_some() {
+            input = Input::default();
         }
         let horn = horn && !in_menu;
 
@@ -2652,11 +2914,21 @@ impl Game {
         for r in &rivals {
             self.rival_cool.insert(r.id, r.cool);
         }
+        let mut struck = None;
         for (id, dv) in bumps {
             if self.demo.is_some() {
                 println!("crashed into {id} at {:.1} m/s, sent them {:.1} m/s", self.vehicle.state().vel.length(), dv.length());
             }
-            self.net.bump(id, dv);
+            // the Doomsday hitting anyone properly sets it off, and they go flying
+            if self.driving_doomsday() && self.nuke.is_none() && dv.length() > 1.5 {
+                struck = Some(id);
+                self.net.bump(id, (dv.normalize_or_zero() + Vec3::Y * 0.8).normalize_or_zero() * 38.0);
+            } else {
+                self.net.bump(id, dv);
+            }
+        }
+        if let Some(id) = struck {
+            self.arm_nuke(Some(id));
         }
         let state = self.vehicle.state();
         self.vehicle.clear_events();
@@ -2854,6 +3126,9 @@ impl Game {
             eye.y = eye.y.max(self.world.height(eye.x, eye.z) + 0.5);
             self.cam_init = true;
             Camera { eye, target: focus + Vec3::new(a.cos(), 0.0, -a.sin()) * side, fov_y_deg: 46.0 }
+        } else if let Some(f) = &cine {
+            self.cam_init = true;
+            self.nuke_camera(f)
         } else {
             self.camera(&state, dt)
         };
@@ -3060,6 +3335,44 @@ impl Game {
             });
         }
         let music = self.music_hud();
+        // ---- the blast and its cutscene for the renderer
+        let mut nuke_fx = render::NukeFx::default();
+        let mut cine_hud = None;
+        self.nuke_puffs.clear();
+        if let (Some(f), Some(n)) = (&cine, &self.nuke) {
+            use render::blast;
+            let bt = f.blast_t;
+            let world = &self.world;
+            let sc = blast::scale_for(world.half());
+            blast::puffs(n.origin, bt, sc, &|x, z| world.height(x, z), &mut self.nuke_puffs);
+            let fire = n.origin + Vec3::Y * blast::cap_height(bt.max(0.0)) * sc;
+            nuke_fx = render::NukeFx {
+                fire,
+                fire_r: blast::fireball_radius(bt.max(0.0)) * sc,
+                light_1km: blast::light_at(bt, 1000.0),
+                light_here: blast::light_at(bt, fire.distance(cam.eye)) * 0.12,
+                whiteout: f.whiteout,
+                fringe: f.fringe,
+                grain: f.grain,
+                fade: f.fade,
+                armed: f.armed,
+                haze_clear: if bt >= 0.0 { 0.25 } else { 0.0 },
+                hide_car: n.ours && f.vaporised,
+            };
+            let secs = (blast::ARM - n.t).max(0.0);
+            cine_hud = Some(render::hud::CineHud {
+                bars: f.bars,
+                countdown: secs,
+                countdown_a: f.countdown,
+                title: "DOOMSDAY".into(),
+                sub: n.sub.clone(),
+                title_a: f.title,
+                title_scale: f.title_scale,
+                caption: if bt >= 0.0 { format!("GROUND ZERO  +{:02}:{:05.2}", (bt / 60.0) as u32, bt % 60.0) } else { String::new() },
+                caption_a: if bt > 0.6 && f.title < 0.05 { 1.0 } else { 0.0 },
+                skip: bt > 0.4 && f.fade < 0.05,
+            });
+        }
         // frost the game behind the menus, but not where the scene is the point: the title
         // and the garage, where you look at the car
         let blur = match self.screen {
@@ -3068,7 +3381,9 @@ impl Game {
             _ => 1.0,
         };
         if let Some(r) = self.renderer.as_mut() {
-            r.fx = render::SceneFx { rain: self.rain, wet: self.wet, flash: self.flash, lights, inside, cam_vel: if self.paused || self.screen != Screen::Playing { Vec3::ZERO } else { state.vel } };
+            r.fx = render::SceneFx { rain: self.rain, wet: self.wet, flash: self.flash, lights, inside: inside && cine.is_none(), cam_vel: if self.paused || self.screen != Screen::Playing || cine.is_some() { Vec3::ZERO } else { state.vel }, nuke: nuke_fx };
+            std::mem::swap(&mut r.blast, &mut self.nuke_puffs);
+            r.hud_mut().cine = cine_hud.clone();
             // the ghost and other players go down the same path
             r.others.clear();
             if let Some(g) = self.stage.ghost().filter(|_| !free) {
@@ -3185,6 +3500,9 @@ impl Game {
 
     /// Run the demo drive and save the picture.
     fn run_demo(&mut self, d: Demo) {
+        if d.nuke.is_some() {
+            let _ = self.unlock_doomsday();
+        }
         if let Some(f) = &d.decal {
             // on the car's left door and bonnet, aimed at from outside
             self.import_decal(std::path::Path::new(f));
@@ -3244,6 +3562,27 @@ impl Game {
                 }
             }
             view = Some((s, cam));
+        }
+        if let Some(nt) = d.nuke {
+            self.arm_nuke(None);
+            let n = (nt.min(render::blast::LENGTH - 0.05) * 60.0).round() as i32;
+            let every = (60.0 / d.clip_fps).round().max(1.0) as i32;
+            let mut k = 0;
+            if let Some(dir) = &d.clip {
+                let _ = std::fs::create_dir_all(dir);
+            }
+            for i in 0..n {
+                let (s, cam) = self.update(1.0 / 60.0);
+                if let (Some(dir), Some(r)) = (&d.clip, self.renderer.as_mut()) {
+                    if i % every == 0 {
+                        let (w, h, px) = r.capture(&s, &cam);
+                        png::write(&format!("{dir}/f{k:04}.png"), w, h, &px);
+                        k += 1;
+                    }
+                }
+                view = Some((s, cam));
+            }
+            println!("cutscene at {nt:.2}s ({k} clip frames)");
         }
         if d.menu {
             self.paused = true;
@@ -3466,6 +3805,10 @@ impl ApplicationHandler for Game {
                     KeyCode::KeyH => self.keys.horn = down,
                     _ => {}
                 }
+                if down && !event.repeat && code == KeyCode::KeyF && self.screen == Screen::Playing && !self.paused {
+                    self.tap_nuke();
+                    return;
+                }
                 if down && !event.repeat {
                     let c = match code {
                         KeyCode::KeyW | KeyCode::ArrowUp => Cmd::Up,
@@ -3565,7 +3908,7 @@ fn main() {
             car = Some(a);
             continue;
         }
-        let d = demo.get_or_insert(Demo { updates: false, money: 0, console: None, secs: 12.0, shot: "shot.png".into(), tod: 0, rain: false, camera: 0, speed: 24.0, weave: 0.0, look: Vec2::ZERO, menu: false, wander: 0.0, quality: None, hud: None, free: false, screen: None, at: None, stage: None, car: None, paint: None, mouse: None, damage: None, tune: None, setting: None, decal: None, detail: None, map: None, waypoint: None, music: false, net: None, server: None });
+        let d = demo.get_or_insert(Demo { updates: false, money: 0, console: None, nuke: None, clip: None, clip_fps: 12.0, secs: 12.0, shot: "shot.png".into(), tod: 0, rain: false, camera: 0, speed: 24.0, weave: 0.0, look: Vec2::ZERO, menu: false, wander: 0.0, quality: None, hud: None, free: false, screen: None, at: None, stage: None, car: None, paint: None, mouse: None, damage: None, tune: None, setting: None, decal: None, detail: None, map: None, waypoint: None, music: false, net: None, server: None });
         let mut num = || it.next().and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.0);
         match a.as_str() {
             "--secs" => d.secs = num(),
@@ -3615,6 +3958,9 @@ fn main() {
             "--music" => d.music = true,
             "--money" => d.money = num() as u32,
             "--console" => d.console = it.next(),
+            "--nuke" => d.nuke = Some(num()),
+            "--clip" => d.clip = it.next(),
+            "--clip-fps" => d.clip_fps = num().max(1.0),
             _ => {}
         }
     }

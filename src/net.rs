@@ -163,6 +163,9 @@ pub enum Msg {
     /// `id` crashed into `to` and worked out the crash: `to`'s car changes velocity by `dv`.
     /// The server passes it to `to` only. Games that don't know it just ignore it.
     Bump { id: PlayerId, to: PlayerId, dv: [f32; 3] },
+    /// `id` set off the Doomsday's warhead at `pos` (ground zero), heading `fwd`. The server passes
+    /// it to everyone else in the room. Games (and servers) that don't know it just ignore it.
+    Nuke { id: PlayerId, pos: [f32; 3], fwd: [f32; 3] },
 }
 
 impl Msg {
@@ -293,6 +296,8 @@ pub enum NetEvent {
     Closed(String),
     /// player `from` crashed into us: our car changes velocity by the vector
     Bumped(PlayerId, Vec3),
+    /// player `by` (named) set off a nuke at this spot, heading this way
+    Nuke { by: PlayerId, name: String, pos: Vec3, fwd: Vec3 },
 }
 
 /// The game's side of multiplayer: who is in the room and where their cars are.
@@ -335,6 +340,13 @@ impl Session {
     /// What happened since the last call.
     pub fn take_events(&mut self) -> Vec<NetEvent> {
         std::mem::take(&mut self.events)
+    }
+
+    /// Tell the room our warhead just went off.
+    pub fn nuke(&mut self, pos: Vec3, fwd: Vec3) {
+        if let (true, Some(id)) = (self.in_room(), self.me) {
+            self.transport.send(&Msg::Nuke { id, pos: pos.to_array(), fwd: fwd.to_array() });
+        }
     }
 
     /// Tell player `to` that we crashed into them and how hard their car is shoved.
@@ -419,6 +431,13 @@ impl Session {
                     let dv = Vec3::from_array(dv);
                     if dv.is_finite() {
                         self.events.push(NetEvent::Bumped(id, dv));
+                    }
+                }
+                Msg::Nuke { id, pos, fwd } if Some(id) != self.me && self.remotes.contains_key(&id) => {
+                    let (pos, fwd) = (Vec3::from_array(pos), Vec3::from_array(fwd));
+                    if pos.is_finite() && fwd.is_finite() {
+                        let name = self.name_of(id);
+                        self.events.push(NetEvent::Nuke { by: id, name, pos, fwd });
                     }
                 }
                 Msg::Stage { id, stage } => {

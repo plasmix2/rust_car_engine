@@ -181,6 +181,57 @@ fn livery_truck(rp: vec3<f32>, n: vec3<f32>, px: f32, paint: vec3<f32>) -> Skin 
     return o;
 }
 
+/// Distance to a radiation trefoil of radius `r` centred on the origin (negative inside the ink):
+/// a dot in the middle and three blades 60 degrees wide.
+fn trefoil(p: vec2<f32>, r: f32) -> f32 {
+    let d = length(p);
+    let dot_ = d - 0.18 * r;
+    let a = atan2(p.y, p.x) + 1.5707963;
+    let sector = abs(fract(a / 2.0943951 + 0.5) - 0.5) * 2.0943951; // 0 at a blade's middle
+    let blade = max(max(0.30 * r - d, d - r), (sector - 0.5235988) * d);
+    return min(dot_, blade);
+}
+
+/// The Doomsday: matt army drab, a black-and-yellow hazard band along the waist, radiation
+/// roundels on the doors and the bonnet, stencilled stripes.
+fn livery_nuke(rp: vec3<f32>, n: vec3<f32>, px: f32, paint: vec3<f32>) -> Skin {
+    let yellow = vec3<f32>(0.62, 0.42, 0.006);
+    let ink = vec3<f32>(0.010, 0.010, 0.010);
+    let deep = paint * 0.45;
+    let ax = abs(rp.x);
+    var c = paint;
+    c = mix(c, deep, cov(rp.y - 1.075, px));
+    // hazard band: diagonal black and yellow stripes along the sides
+    if (abs(n.x) > 0.5) {
+        let s = rp.y - 1.17;
+        let inband = cov(abs(s) - 0.045, px) * step(rp.z, 2.62);
+        let stripe = step(0.5, fract((rp.z * sign(rp.x) + rp.y) * 3.2));
+        c = mix(c, mix(yellow, ink, stripe), inband);
+        // roundels on the sides of the bed, beside the payload
+        let q = vec2<f32>((rp.z - 3.55) * -sign(rp.x), rp.y - 1.14);
+        c = mix(c, ink, cov(length(q) - 0.152, px));
+        c = mix(c, yellow, cov(length(q) - 0.14, px));
+        c = mix(c, ink, cov(trefoil(q, 0.118), px));
+    }
+    // the bonnet: a big roundel, and stencil stripes either side
+    if (n.y > 0.6 && rp.z < 0.95) {
+        let q = vec2<f32>(rp.x, -(rp.z + 0.12));
+        c = mix(c, yellow, cov(length(q) - 0.30, px));
+        c = mix(c, ink, cov(trefoil(q, 0.26), px));
+        c = mix(c, vec3<f32>(0.45, 0.45, 0.40), cov(abs(ax - 0.58) - 0.03, px) * step(-0.95, -rp.z) * step(0.0, rp.z + 1.0));
+    }
+    var gap = 10.0;
+    if (abs(n.x) > 0.35 && rp.y > 0.98 && rp.y < 1.37) {
+        gap = min(abs(rp.z - 1.0), min(abs(rp.z - 1.80), abs(rp.z - 2.55)));
+    }
+    if (n.y > 0.6 && rp.z < 0.95) { gap = min(gap, abs(ax - 0.80)); }
+    var o: Skin;
+    o.base = c;
+    o.dirt = grime(vec3<f32>(rp.x * 0.9, (rp.y - 0.45) * 0.95, rp.z * 0.79)) * 1.2;
+    o.seam = cov(gap - 0.0045, px) * clamp(0.02 / px, 0.0, 1.0);
+    return o;
+}
+
 /// The supercar's paint: twin pin stripes nose to tail over the top, dark sills, door shuts.
 fn livery_super(rp: vec3<f32>, n: vec3<f32>, px: f32, paint: vec3<f32>) -> Skin {
     let deep = paint * 0.18;
@@ -212,6 +263,9 @@ fn livery_super(rp: vec3<f32>, n: vec3<f32>, px: f32, paint: vec3<f32>) -> Skin 
 fn livery(rp0: vec3<f32>, n: vec3<f32>, px: f32, paint: vec3<f32>) -> Skin {
     let kind = floor((rp0.z + 50.0) / 100.0);
     let rp = rp0 - vec3<f32>(0.0, 0.0, kind * 100.0);
+    if (kind > 3.5) {
+        return livery_nuke(rp, n, px, paint);
+    }
     if (kind > 2.5) {
         return livery_super(rp, n, px, paint);
     }
@@ -596,6 +650,12 @@ fn fs_mesh(in: MOut) -> @location(0) vec4<f32> {
             let foam = clamp(edge * (0.55 + 0.45 * lace) + breakers * (0.45 + 0.55 * lace), 0.0, 1.0) * (1.0 - calm);
             let froth = vec3<f32>(0.80, 0.83, 0.84) * (sun * max(L.y, 0.0) * 0.5 + ambient(vec3<f32>(0.0, 1.0, 0.0)) * 1.4) * (1.0 - 0.6 * night);
             col = mix(col, froth, foam * 0.85);
+        }
+        case 16: {
+            // warning lamp: a slow blink, a frantic strobe once armed (cine.z), always a dim glow
+            let rate = mix(2.2, 14.0, g.cine.z);
+            let blink = pow(max(sin(g.eye.w * rate * 3.14159), 0.0), 6.0);
+            col = in.col.rgb * (0.08 + 4.0 * blink * (1.0 + 2.0 * g.cine.z)) + env(R) * 0.05;
         }
         case 13: {
             // garage floor and walls: soft shade under the car, and a glossy floor that mirrors

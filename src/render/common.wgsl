@@ -23,6 +23,11 @@ struct Globals {
     sea: vec4<f32>,     // sea level, 1 on a stage by the sea (-1 in the garage), half the width of the map, grid spacing
     glass: array<vec4<f32>, 6>, // each window: crack origin (body space), crack amount
     decals: array<vec4<f32>, 24>, // 8 decals: centre + width; normal + picture layer (< 0 none); right
+    blast_d: vec4<f32>, // towards a nuclear fireball from the camera, w: white-out 0..1
+    blast_c: vec4<f32>, // the fireball's light where we are (rgb), w: unused
+    blast_o: vec4<f32>, // the fireball's centre, w: its radius
+    blast_l: vec4<f32>, // the fireball's light 1 km away (rgb), w: how much of the distance haze to clear 0..1
+    cine: vec4<f32>,    // cutscene: x lens fringing, y film grain, z warhead armed 0..1, w fade to black
 };
 @group(0) @binding(0) var<uniform> g: Globals;
 @group(0) @binding(1) var sky_tex: texture_2d<f32>;
@@ -69,7 +74,13 @@ fn sky_base(d: vec3<f32>) -> vec3<f32> {
     let v = sqrt(asin(clamp(d.y, 0.0, 1.0)) / (0.5 * PI));
     let c = textureSampleLevel(sky_tex, lin_samp, vec2<f32>(az, (v * 95.0 + 0.5) / 96.0), 0.0).rgb;
     let grey = vec3<f32>(0.80, 0.90, 1.0) * dot(c, vec3<f32>(0.3, 0.5, 0.2)) * 0.75;
-    return mix(c, grey, g.wx.x * 0.88) + vec3<f32>(0.8, 0.9, 1.2) * g.wx.w;
+    var o = mix(c, grey, g.wx.x * 0.88) + vec3<f32>(0.8, 0.9, 1.2) * g.wx.w;
+    // a nuclear fireball lights the whole sky round it, and the haze everywhere
+    if (dot(g.blast_c.rgb, vec3<f32>(1.0)) > 0.0) {
+        let k = max(dot(d, g.blast_d.xyz), 0.0);
+        o += g.blast_c.rgb * (0.05 + 0.25 * pow(k, 6.0) + 0.9 * pow(k, 60.0)) * (1.0 - 0.5 * smoothstep(0.0, 0.6, d.y));
+    }
+    return o;
 }
 
 fn horizon(d: vec3<f32>) -> vec3<f32> {
@@ -143,12 +154,14 @@ fn apply_fog(col: vec3<f32>, wp: vec3<f32>) -> vec3<f32> {
     if (g.sea.y < -0.5) { return col; }
     let v = wp - g.eye.xyz;
     let dist = length(v);
-    let f = 1.0 - exp(-dist * FOG_DENSITY * (1.0 + 2.2 * g.wx.x) - pow(dist * 0.0006, 2.0));
+    let clear = 1.0 - g.blast_l.w;
+    let f = 1.0 - exp((-dist * FOG_DENSITY * (1.0 + 2.2 * g.wx.x) - pow(dist * 0.0006, 2.0)) * clear);
     return mix(col, horizon(v) * 0.85, f);
 }
 
 fn ambient(n: vec3<f32>) -> vec3<f32> {
-    return mix(g.amb_down.rgb, g.amb_up.rgb, n.y * 0.5 + 0.5);
+    // plus the glare of a nuclear fireball, from where it hangs
+    return mix(g.amb_down.rgb, g.amb_up.rgb, n.y * 0.5 + 0.5) + g.blast_c.rgb * (0.12 + max(dot(n, g.blast_d.xyz), 0.0));
 }
 
 fn headlight(wp: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
