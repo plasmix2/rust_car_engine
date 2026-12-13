@@ -158,6 +158,32 @@ impl MapData {
             }
         }
 
+        // soften the colours once: the grid is coarse next to the forest edges and snow lines,
+        // and unsmoothed they show as stair steps when zoomed in
+        let smooth = |colors: &[[f32; 4]]| -> Vec<[f32; 4]> {
+            (0..gn * gn)
+            .map(|k| {
+                let (i, j) = ((k % gn) as isize, (k / gn) as isize);
+                let (mut s, mut wsum) = ([0.0f32; 3], 0.0);
+                for dj in -1..=1isize {
+                    for di in -1..=1isize {
+                        let (x, y) = (i + di, j + dj);
+                        if x >= 0 && y >= 0 && (x as usize) < gn && (y as usize) < gn {
+                            let wt = if di == 0 && dj == 0 { 4.0 } else if di == 0 || dj == 0 { 2.0 } else { 1.0 };
+                            let c = colors[y as usize * gn + x as usize];
+                            for n in 0..3 {
+                                s[n] += c[n] * wt;
+                            }
+                            wsum += wt;
+                        }
+                    }
+                }
+                [s[0] / wsum, s[1] / wsum, s[2] / wsum, 1.0]
+            })
+            .collect()
+        };
+        let colors = smooth(&smooth(&colors));
+
         // the road, with its surface along it
         let surf_grid = w.surface_grid();
         let asphalt = w.asphalt_grid();
@@ -329,9 +355,13 @@ impl MapView {
         let (lo, hi) = Self::limits(w, h);
         let size = Vec2::from(d.hi) - Vec2::from(d.lo);
         let u = (h / 1080.0).max(0.5);
-        let z = ((w - 220.0 * u) / size.x.max(1.0)).min((h - 300.0 * u) / size.y.max(1.0));
+        // the free area: right of the title and legend column, clear of the buttons and the
+        // key hints along the bottom
+        let (l, r, t, b) = (520.0 * u, w - 190.0 * u, 120.0 * u, h - 120.0 * u);
+        let z = ((r - l) / size.x.max(1.0)).min((b - t) / size.y.max(1.0));
         self.zoom_target = z.clamp(lo, hi);
-        self.center = (Vec2::from(d.hi) + Vec2::from(d.lo)) * 0.5;
+        let off = Vec2::new((l + r) * 0.5 - w * 0.5, (t + b) * 0.5 - h * 0.5);
+        self.center = (Vec2::from(d.hi) + Vec2::from(d.lo)) * 0.5 - off / self.zoom_target;
         self.anchor = None;
         self.follow = false;
     }
