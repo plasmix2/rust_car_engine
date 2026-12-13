@@ -34,7 +34,7 @@ use winit::window::{CursorGrabMode, Fullscreen, Window, WindowId};
 use car_def::CarDef;
 use common::{Env, Input, Sfx, VehicleState};
 use quality::Preset;
-use render::hud::{CarCard, Front, Hit, HudMode, LobbyPlayer, MenuHud, MenuRow, OnlineHud, Paint, StageCard, Tile, TuneHud, TuneRow, UpdateNote};
+use render::hud::{CarCard, Front, Hit, HudMode, LobbyPlayer, MenuHud, MenuRow, OnlineHud, Paint, StageCard, Tile, TuneHud, TuneRow, UpdateNote, UpdatePanel};
 use render::{Camera, Renderer};
 use stage::{Event, Stage};
 use world::World;
@@ -131,13 +131,14 @@ enum Item {
     Music,
     Fullscreen,
     Controls,
+    Updates,
     MainMenu,
     Quit,
     Back,
 }
 
 const PAUSE_ITEMS: [Item; 14] = [Item::Resume, Item::Restart, Item::Mode, Item::Graphics, Item::Hud, Item::Camera, Item::TimeOfDay, Item::Weather, Item::Sound, Item::Music, Item::Fullscreen, Item::Controls, Item::MainMenu, Item::Quit];
-const SETTINGS_ITEMS: [Item; 10] = [Item::Graphics, Item::Hud, Item::Camera, Item::TimeOfDay, Item::Weather, Item::Sound, Item::Music, Item::Fullscreen, Item::Controls, Item::Back];
+const SETTINGS_ITEMS: [Item; 11] = [Item::Graphics, Item::Hud, Item::Camera, Item::TimeOfDay, Item::Weather, Item::Sound, Item::Music, Item::Fullscreen, Item::Controls, Item::Updates, Item::Back];
 
 /// Buttons on the multiplayer screen, by their hit id (`Hit::Net`).
 mod net_btn {
@@ -257,6 +258,8 @@ fn settings_path() -> Option<PathBuf> {
 /// `--demo`: the car drives itself and a screenshot is saved. Used for testing.
 #[derive(Clone)]
 struct Demo {
+    /// settings: open on Updates
+    updates: bool,
     /// open the tuning screen on this setting
     tune: Option<usize>,
     /// value to set the picked knob to (--setting)
@@ -783,6 +786,9 @@ impl Game {
         }
         if let Some(d) = g.demo.clone() {
             g.screen = d.screen.unwrap_or(Screen::Playing);
+            if d.updates {
+                g.menu_sel = SETTINGS_ITEMS.iter().position(|x| *x == Item::Updates).unwrap_or(0);
+            }
             if let Some(k) = d.detail {
                 g.stage_sel = k % stages::STAGES.len();
                 g.stage_detail = Some(0);
@@ -914,6 +920,16 @@ impl Game {
             Item::Music => ("Now playing", on(self.music_on), true, "Shows what Spotify (or another\nmusic app) is playing, with play,\npause and skip in the menus.\nNo sign-in: just have the app open."),
             Item::Fullscreen => ("Full screen", on(self.window.as_ref().is_some_and(|w| w.fullscreen().is_some())), true, "F11 at any time."),
             Item::Controls => ("Controls", String::new(), false, "Show every key. F1 while driving."),
+            Item::Updates => ("Updates", match update::status() {
+                update::Status::Checking => "Checking...".into(),
+                update::Status::UpToDate => "Up to date".into(),
+                update::Status::Available(n) => format!("Build {n} is out"),
+                update::Status::Downloading(_) => "Downloading...".into(),
+                update::Status::Ready(_) => "Ready to install".into(),
+                update::Status::Failed(_) => "Check failed".into(),
+                update::Status::Local => "Local build".into(),
+                update::Status::Idle => update::BUILD.map(|b| format!("Build {b}")).unwrap_or_else(|| "Local build".into()),
+            }, false, ""),
             Item::MainMenu => ("Main menu", String::new(), false, "Leave the stage and go back\nto the main menu."),
             Item::Quit => ("Quit", String::new(), false, "Close the game."),
             Item::Back => ("Back", String::new(), false, "Back to the main menu."),
@@ -996,9 +1012,57 @@ impl Game {
                 self.menu_sel = 0;
             }
             Item::Quit => self.quit = true,
+            Item::Updates => return self.update_action(),
             other => self.adjust(other, 1),
         }
         self.sfx(Sfx::UiTick);
+    }
+
+    /// U, or the button in Settings > Updates: the next step of updating.
+    fn update_action(&mut self) {
+        match update::status() {
+            update::Status::Available(_) => update::download(),
+            update::Status::Ready(_) => {
+                if update::restart_into_update() {
+                    self.quit = true;
+                }
+            }
+            update::Status::Idle | update::Status::UpToDate | update::Status::Failed(_) | update::Status::Local => update::check_now(),
+            update::Status::Checking | update::Status::Downloading(_) => {}
+        }
+        self.sfx(Sfx::UiTick);
+    }
+
+    /// Settings > Updates: what you have, the last check and the newest build's notes.
+    fn update_panel(&self) -> UpdatePanel {
+        let latest = update::latest();
+        let version = update::BUILD.map(|b| format!("BUILD {b}")).unwrap_or_else(|| "LOCAL BUILD".into());
+        let (status, tone, action, busy) = match update::status() {
+            update::Status::Idle if update::BUILD.is_none() => ("Built on this PC".to_string(), 0, "Check now", false),
+            update::Status::Idle => ("Not checked yet".into(), 0, "Check now", false),
+            update::Status::Checking => ("Checking for updates...".into(), 0, "", true),
+            update::Status::UpToDate => ("Up to date".into(), 1, "Check again", false),
+            update::Status::Available(n) => (format!("Build {n} is out"), 2, "Download update", false),
+            update::Status::Downloading(n) => (format!("Downloading build {n}..."), 2, "", true),
+            update::Status::Ready(n) => (format!("Build {n} is downloaded"), 2, "Restart and install", false),
+            update::Status::Failed(e) => (format!("Check failed: {e}"), 3, "Try again", false),
+            update::Status::Local => ("Local build: no updates".into(), 0, "Check again", false),
+        };
+        let when = match (update::status(), latest.checked) {
+            (update::Status::Local, _) => "Updates are for downloaded builds.".into(),
+            (_, Some(at)) => match at.elapsed().as_secs() {
+                s if s < 60 => "Checked just now".into(),
+                s if s < 3600 => format!("Checked {} min ago", s / 60),
+                s => format!("Checked {} h ago", s / 3600),
+            },
+            _ => String::new(),
+        };
+        let (notes_title, notes) = match latest.build {
+            Some(n) if !latest.notes.is_empty() => (if n > update::current() { format!("NEW IN BUILD {n}") } else { format!("WHAT'S NEW IN BUILD {n}") }, latest.notes),
+            Some(n) if n > update::current() => (format!("NEW IN BUILD {n}"), vec!["No notes for this build.".into()]),
+            _ => (String::new(), Vec::new()),
+        };
+        UpdatePanel { version, status, tone, when, notes_title, notes, action: action.into(), busy }
     }
 
     fn toggle_fullscreen(&self) {
@@ -1761,17 +1825,7 @@ impl Game {
     /// Commands on the title screen, main menu and menus. Returns true if handled.
     fn menu_command(&mut self, c: Cmd) -> bool {
         if c == Cmd::Update {
-            match update::status() {
-                update::Status::Available(_) => update::download(),
-                update::Status::Ready(_) => {
-                    if update::restart_into_update() {
-                        self.quit = true;
-                    }
-                }
-                update::Status::Failed(_) => update::check_in_background(),
-                _ => {}
-            }
-            self.sfx(Sfx::UiTick);
+            self.update_action();
             return true;
         }
         if matches!(c, Cmd::Fullscreen) {
@@ -2796,7 +2850,8 @@ impl Game {
                 .iter()
                 .map(|&i| {
                     let (label, value, adjust, desc) = self.item_text(i);
-                    MenuRow { label: label.into(), value, adjust, desc: desc.into() }
+                    let panel = (i == Item::Updates).then(|| self.update_panel());
+                    MenuRow { label: label.into(), value, adjust, desc: desc.into(), panel }
                 })
                 .collect();
             Some(MenuHud { title: if self.screen == Screen::Settings { "SETTINGS".into() } else { "PAUSED".into() }, sub: String::new(), rows, sel: self.menu_sel })
@@ -2885,7 +2940,8 @@ impl Game {
         };
         let tab = self.tab();
         // the update card stays out of the way while actually driving
-        let driving = self.screen == Screen::Playing && !self.paused;
+        // and in Settings, where the Updates row says the same
+        let driving = (self.screen == Screen::Playing && !self.paused) || self.screen == Screen::Settings;
         let have = update::current();
         let note = |headline: &str, detail: String, key: &str, action: &str, busy: bool| Some(UpdateNote { headline: headline.into(), detail, key: key.into(), action: action.into(), busy });
         let upd = match update::status() {
@@ -3474,7 +3530,7 @@ fn main() {
             car = Some(a);
             continue;
         }
-        let d = demo.get_or_insert(Demo { money: 0, console: None, secs: 12.0, shot: "shot.png".into(), tod: 0, rain: false, camera: 0, speed: 24.0, weave: 0.0, look: Vec2::ZERO, menu: false, wander: 0.0, quality: None, hud: None, free: false, screen: None, at: None, stage: None, car: None, paint: None, mouse: None, damage: None, tune: None, setting: None, decal: None, detail: None, map: None, waypoint: None, music: false, net: None, server: None });
+        let d = demo.get_or_insert(Demo { updates: false, money: 0, console: None, secs: 12.0, shot: "shot.png".into(), tod: 0, rain: false, camera: 0, speed: 24.0, weave: 0.0, look: Vec2::ZERO, menu: false, wander: 0.0, quality: None, hud: None, free: false, screen: None, at: None, stage: None, car: None, paint: None, mouse: None, damage: None, tune: None, setting: None, decal: None, detail: None, map: None, waypoint: None, music: false, net: None, server: None });
         let mut num = || it.next().and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.0);
         match a.as_str() {
             "--secs" => d.secs = num(),
@@ -3494,6 +3550,10 @@ fn main() {
             "--title" => d.screen = Some(Screen::Title),
             "--home" => d.screen = Some(Screen::Home),
             "--settings" => d.screen = Some(Screen::Settings),
+            "--updates" => {
+                d.screen = Some(Screen::Settings);
+                d.updates = true;
+            }
             "--stages" => d.screen = Some(Screen::Stages),
             "--detail" => {
                 d.screen = Some(Screen::Stages);

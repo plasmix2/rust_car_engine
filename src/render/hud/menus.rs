@@ -1503,7 +1503,9 @@ pub(super) fn menu_list(ui: &mut Ui, menu: &MenuHud, car: &str, tab: Option<usiz
         y += row_h;
     }
     // description of the highlighted row
-    if let Some(row) = menu.rows.get(menu.sel) {
+    if let Some(p) = menu.rows.get(menu.sel).and_then(|r| r.panel.as_ref()) {
+        update_panel(ui, p, w - 560.0 * u, top + 5.0 * u, row_h);
+    } else if let Some(row) = menu.rows.get(menu.sel) {
         let b = &mut *ui.b;
         let dx = w - 560.0 * u;
         let dy = top + 5.0 * u;
@@ -1518,6 +1520,100 @@ pub(super) fn menu_list(ui: &mut Ui, menu: &MenuHud, car: &str, tab: Option<usiz
     }
     let back = if menu.title == "PAUSED" { "Resume" } else { "Back" };
     ui.hints(h - 60.0 * u, &[("W S", "Select", None), ("A D", "Change", None), ("Enter", "Confirm", Some(Hit::Confirm)), ("Esc", back, Some(Hit::Back))]);
+}
+
+/// Words broken into lines no wider than `max` at `px`.
+fn wrap_text(b: &mut HudBuilder, s: &str, px: f32, max: f32) -> Vec<String> {
+    let mut lines = Vec::new();
+    let mut cur = String::new();
+    for word in s.split_whitespace() {
+        let next = if cur.is_empty() { word.to_string() } else { format!("{cur} {word}") };
+        if !cur.is_empty() && b.text_width_b(&next, px, false, 0.0) > max {
+            lines.push(std::mem::replace(&mut cur, word.to_string()));
+        } else {
+            cur = next;
+        }
+    }
+    if !cur.is_empty() {
+        lines.push(cur);
+    }
+    lines
+}
+
+/// Settings > Updates, drawn where the other rows show their description.
+fn update_panel(ui: &mut Ui, p: &UpdatePanel, dx: f32, dy: f32, row_h: f32) {
+    let (u, t) = (ui.u, ui.t);
+    let bw = 470.0 * u;
+    let (x0, y0) = (dx - 10.0 * u, dy - 40.0 * u);
+    let inner = bw - 62.0 * u;
+    // lay the notes out first: the box grows to fit them
+    let mut lines: Vec<String> = Vec::new();
+    for n in &p.notes {
+        let wrapped = wrap_text(ui.b, n, 20.0 * u, inner - 22.0 * u);
+        for (k, l) in wrapped.into_iter().enumerate() {
+            lines.push(if k == 0 { format!("\u{2022} {l}") } else { format!("   {l}") });
+        }
+    }
+    const MAX_LINES: usize = 9;
+    if lines.len() > MAX_LINES {
+        lines.truncate(MAX_LINES - 1);
+        lines.push("   ...".into());
+    }
+    let notes_y = dy + 214.0 * u;
+    let notes_h = if p.notes_title.is_empty() { 0.0 } else { 40.0 * u + lines.len() as f32 * 28.0 * u };
+    let btn_y = if notes_h > 0.0 { notes_y + notes_h + 30.0 * u } else { dy + 196.0 * u };
+    let bh = btn_y + 46.0 * u - y0;
+    let b = &mut *ui.b;
+    b.rrect_g(x0, y0, bw, bh, 8.0 * u, [0.06, 0.07, 0.10, 0.78], [0.02, 0.02, 0.04, 0.78]);
+    para(b, dx, dy - row_h * 0.5, 4.0 * u, 120.0 * u, 0.0, ACC, ORANGE);
+    st(b, dx + 26.0 * u, dy - 12.0 * u, 30.0 * u, "UPDATES", TEXT, Align::Left, false, 0.08, u);
+    st(b, dx + 26.0 * u, dy + 30.0 * u, 17.0 * u, "YOU HAVE", DIM, Align::Left, false, 0.08, u);
+    it(b, dx + 26.0 * u, dy + 70.0 * u, 44.0 * u, &p.version, TEXT, Align::Left, false, u);
+    // status, with a spinner while something is happening
+    let tone = match p.tone {
+        1 => [0.45, 0.92, 0.52, 1.0],
+        2 => ACC,
+        3 => [1.0, 0.42, 0.36, 1.0],
+        _ => [0.82, 0.86, 0.93, 1.0],
+    };
+    let (sx, sy) = (dx + 36.0 * u, dy + 122.0 * u);
+    if p.busy {
+        b.ring(sx, sy, 7.0 * u, 10.0 * u, [1.0, 1.0, 1.0, 0.15]);
+        let a0 = t * 6.0;
+        b.arc_fn(sx, sy, 7.0 * u, 10.0 * u, a0, a0 + 2.2, &|f| alpha(tone, f));
+    } else {
+        b.disc(sx, sy, 10.0 * u, alpha(tone, 0.25));
+        b.disc(sx, sy, 6.0 * u, tone);
+    }
+    st(b, dx + 58.0 * u, sy, 23.0 * u, &p.status, tone, Align::Left, false, 0.08, u);
+    if !p.when.is_empty() {
+        st(b, dx + 58.0 * u, sy + 32.0 * u, 18.0 * u, &p.when, DIM, Align::Left, false, 0.0, u);
+    }
+    if !p.notes_title.is_empty() {
+        b.rect(dx + 26.0 * u, notes_y - 34.0 * u, inner, 1.0 * u.max(1.0), [1.0, 1.0, 1.0, 0.10]);
+        st(b, dx + 26.0 * u, notes_y, 18.0 * u, &p.notes_title, ACC, Align::Left, false, 0.08, u);
+        let mut ly = notes_y + 36.0 * u;
+        for l in &lines {
+            st(b, dx + 26.0 * u, ly, 20.0 * u, l, [0.82, 0.86, 0.93, 1.0], Align::Left, false, 0.0, u);
+            ly += 28.0 * u;
+        }
+    }
+    // the button: check now, download, or restart into the new build
+    if !p.action.is_empty() {
+        let id = Hit::Update;
+        let kw = b.text_width_b("Enter", 20.0 * u, false, 0.08) + 26.0 * u;
+        let aw = b.text_width_b(&p.action, 21.0 * u, false, 0.08);
+        let (bx, bw2) = (dx + 20.0 * u, kw + aw + 30.0 * u);
+        ui.hit(bx, btn_y - 22.0 * u, bw2, 44.0 * u, id);
+        let hv = ui.ease(id, ui.hovered(id), 16.0);
+        let b = &mut *ui.b;
+        if hv > 0.01 {
+            b.rrect(bx, btn_y - 22.0 * u, bw2, 44.0 * u, 8.0 * u, [1.0, 1.0, 1.0, 0.12 * hv]);
+        }
+        b.rrect_g(bx + 6.0 * u, btn_y - 17.0 * u, kw, 34.0 * u, 6.0 * u, ACC, ORANGE);
+        b.text(bx + 6.0 * u + kw * 0.5, btn_y, 20.0 * u, "Enter", DARK, Align::Center, false, 0.08);
+        b.text(bx + 18.0 * u + kw, btn_y, 21.0 * u, &p.action, TEXT, Align::Left, false, 0.08);
+    }
 }
 
 // =====================================================================================
