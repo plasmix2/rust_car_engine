@@ -666,6 +666,7 @@ impl Hud {
                 c("S  /  Down", "Brake, hold to reverse"),
                 c("A D  /  Left Right", "Steer"),
                 c("Space", "Handbrake"),
+                c("In the air", "W S pitch, A D turn, Space+A D roll"),
                 c("E  /  Q", "Shift up / down"),
                 c("R", "Reset car"),
                 c("F1", "Show / hide this panel"),

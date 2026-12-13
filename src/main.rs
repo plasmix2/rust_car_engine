@@ -39,10 +39,11 @@ use world::World;
 
 const PHYSICS_DT: f32 = 1.0 / 1000.0;
 const CAMERAS: [&str; 4] = ["CHASE", "FAR CHASE", "BONNET", "COCKPIT"];
-const CONTROLS: [(&str, &str); 17] = [
+const CONTROLS: [(&str, &str); 18] = [
     ("W  /  S", "Accelerate / brake, then reverse"),
     ("A  /  D", "Steer"),
     ("Space", "Handbrake"),
+    ("In the air", "W / S tip the nose, A / D turn, Space + A / D roll"),
     ("Hold mouse", "Look around (springs back)"),
     ("C", "Change camera"),
     ("R", "Back onto the road"),
