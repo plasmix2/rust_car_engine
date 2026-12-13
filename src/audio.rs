@@ -15,6 +15,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::time::Instant;
 
+#[path = "audio/cine.rs"]
+pub mod cine;
 #[path = "audio/director.rs"]
 pub mod director;
 #[path = "audio/dsp.rs"]
@@ -111,6 +113,9 @@ pub const MIX: Mix = Mix {
     cabin_gear: 4.0,
     cabin_body: 3.0,
 };
+
+/// Level of the cutscene's music and effects (they are mastered loud, near full scale).
+const CINE_GAIN: f32 = 0.5;
 
 /// Control-rate block length in frames.
 const SUB: usize = 32;
@@ -236,6 +241,8 @@ pub struct Mixer {
     scraping: bool,
     snow_run: [f32; 4],
     rng: Rng,
+    /// the cutscene's music and effects
+    cine: cine::Player,
     rev: Reverb,
     p: Params,
     g: G,
@@ -278,6 +285,7 @@ impl Mixer {
             scraping: false,
             snow_run: [0.0; 4],
             rng: Rng::new(0x51ed),
+            cine: cine::Player::new(sr),
             rev: Reverb::new(sr),
             p: Params { master: 1.0, rpm: car.engine.idle_rpm, ..Default::default() },
             g: G {
@@ -341,6 +349,9 @@ impl Mixer {
     pub fn set_recordings(&mut self, b: samples::Bank) {
         self.rec = samples::Player::new(b, self.sr);
     }
+    pub fn set_cine(&mut self, b: cine::Bank) {
+        self.cine.set_bank(b);
+    }
 
     pub fn set_params(&mut self, p: &Params) {
         self.p = p.sanitized();
@@ -352,6 +363,13 @@ impl Mixer {
     pub fn event(&mut self, e: Event) {
         let paused = self.p.paused > 0.5;
         match e {
+            Event::Cine(c, g) => {
+                if let Some(c) = cine::Clip::from_u8(c) {
+                    self.cine.play(c, g);
+                }
+            }
+            Event::CineDuck(d) => self.cine.set_duck(d),
+            Event::CineStop(t) => self.cine.stop(t, self.sr),
             Event::Sfx(Sfx::Thunder | Sfx::ThunderFar) if paused => {}
             Event::Sfx(s @ (Sfx::Thunder | Sfx::ThunderFar)) => {
                 use samples::Kind;
@@ -533,6 +551,7 @@ impl Mixer {
         self.tires.reset();
         self.world.reset();
         self.rec.clear();
+        self.cine.clear();
         self.rev.clear();
         self.cab.iter_mut().for_each(|f| f.reset());
         self.boom.reset();
@@ -625,8 +644,11 @@ impl Mixer {
                     x = self.world_frame().map(|v| v * r);
                 }
                 let s = self.world.sfx_tick() * g_sfx;
+                // a cutscene pushes the game down and plays over it
+                let cs = self.cine.tick();
+                let keep = 1.0 - 0.97 * self.cine.duck;
                 for c in 0..2 {
-                    x[c] = (x[c] + s) * m;
+                    x[c] = (x[c] * keep + s + cs[c] * CINE_GAIN) * m;
                     x[c] -= self.dc[c].tick(x[c]);
                 }
                 let y = if self.raw { x } else { self.limit(x) };
@@ -684,6 +706,8 @@ impl CarSound {
 struct Shared {
     /// a new car's sound, waiting for the audio thread to pick it up
     swap: std::sync::Mutex<Option<CarSound>>,
+    /// the cutscene clips, once a worker has decoded them
+    cine: std::sync::Mutex<Option<cine::Bank>>,
     params: [AtomicU32; Params::N],
     slots: [AtomicU64; RING],
     head: AtomicUsize,  // written by the game thread
@@ -694,6 +718,7 @@ impl Shared {
     fn new() -> Self {
         Shared {
             swap: std::sync::Mutex::new(None),
+            cine: std::sync::Mutex::new(None),
             params: [const { AtomicU32::new(0) }; Params::N],
             slots: [const { AtomicU64::new(0) }; RING],
             head: AtomicUsize::new(0),
@@ -765,6 +790,9 @@ where
             if let Some(c) = shared.swap.try_lock().ok().and_then(|mut s| s.take()) {
                 mixer.swap_car(c);
             }
+            if let Some(b) = shared.cine.try_lock().ok().and_then(|mut s| s.take()) {
+                mixer.set_cine(b);
+            }
             for chunk in data.chunks_mut(256 * ch) {
                 mixer.set_params(&shared.load());
                 while let Some(e) = shared.pop() {
@@ -833,6 +861,16 @@ impl AudioEngine {
         if let Err(e) = stream.play() {
             return fail(format!("failed to start stream: {e}"));
         }
+        // the cutscene's music and effects: a few MB of Vorbis, decoded off the game thread
+        {
+            let (dir, sh) = (car.audio.sample_dir.clone(), shared.clone());
+            let _ = std::thread::Builder::new().name("cutscene audio".into()).spawn(move || {
+                let b = cine::Bank::load(&dir, sr);
+                if let Ok(mut s) = sh.cine.lock() {
+                    *s = Some(b);
+                }
+            });
+        }
         Some(AudioEngine { shared, director: Director::new(car), last: None, params, horn: false, master: 1.0, paused: false, sr, _stream: stream })
     }
 
@@ -862,6 +900,19 @@ impl AudioEngine {
 
     pub fn sfx(&mut self, s: Sfx) {
         self.shared.push(Event::Sfx(s));
+    }
+
+    /// Play a cutscene clip (linear gain).
+    pub fn cine(&mut self, c: cine::Clip, gain: f32) {
+        self.shared.push(Event::Cine(c as u8, gain));
+    }
+    /// Push the game's own sound down under a cutscene: 0 normal .. 1 nearly silent.
+    pub fn cine_duck(&mut self, d: f32) {
+        self.shared.push(Event::CineDuck(d));
+    }
+    /// Fade the cutscene's sound out over `secs` and bring the game back up.
+    pub fn cine_stop(&mut self, secs: f32) {
+        self.shared.push(Event::CineStop(secs));
     }
 
     /// Queue co-driver words. If more than two seconds of older notes are still waiting they are

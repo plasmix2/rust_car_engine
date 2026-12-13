@@ -1,7 +1,7 @@
 //! The off-road truck: a lifted crew-cab pickup ("pickup") or the same truck with a hardtop over the
 //! bed ("raid"). Built like the hatch in car.rs: authored once in reference space, warped to the
 //! `CarDef` (x = metres from the centreline, y = metres above the road, z = metres behind the front axle).
-use super::car::{ACCENT, BLACK, CARBON, DARK, Grid, PANE_FRONT_SIDE, PANE_REAR, PANE_REAR_SIDE, PANE_SCREEN, glass_pane, Kit, LIVERY_TRUCK, M_CABIN, M_COAT, Mat, PAINT, Ref, STEEL, warp_ref};
+use super::car::{ACCENT, BLACK, CARBON, DARK, Grid, PANE_FRONT_SIDE, PANE_REAR, PANE_REAR_SIDE, PANE_SCREEN, glass_pane, Kit, LIVERY_NUKE, LIVERY_TRUCK, M_BEACON, M_CABIN, M_COAT, Mat, PAINT, Ref, STEEL, warp_ref};
 use super::geom::{M_HEAD, M_RIM, M_TAIL, M_TRIM, MeshBuilder};
 use crate::car_def::{BodyStyle, CarDef};
 use glam::{Quat, Vec3, vec3};
@@ -30,6 +30,9 @@ const CHROME: Mat = (M_RIM, [0.62, 0.62, 0.64]);
 
 fn raid(def: &CarDef) -> bool {
     def.body.style == BodyStyle::Raid
+}
+fn nuke(def: &CarDef) -> bool {
+    def.body.style == BodyStyle::Nuke
 }
 fn warp(def: &CarDef) -> impl Fn(Vec3) -> Vec3 + '_ {
     warp_ref(def, &TRUCK)
@@ -118,7 +121,7 @@ pub fn build_body(def: &CarDef) -> MeshBuilder {
     let v = vec3;
     let raid = raid(def);
     let mut k = Kit::new(true);
-    k.rp_shift = LIVERY_TRUCK;
+    k.rp_shift = if nuke(def) { LIVERY_NUKE } else { LIVERY_TRUCK };
     let tub_mat = |j: usize| if j == 0 { DARK } else { PAINT };
 
     // ---- front clip: bonnet and wings, nose rounded off
@@ -143,7 +146,7 @@ pub fn build_body(def: &CarDef) -> MeshBuilder {
         k.quad([v(0.0, BELT, RAID_BACK), v(0.94, BELT, RAID_BACK), v(0.94, BELT, TAIL), v(0.0, BELT, TAIL)], Vec3::Y, PAINT);
     } else {
         cap(&mut k, &side_cap, (CAB_BACK, 1.0, 1.0), 1.0, PAINT);
-        bed(&mut k);
+        bed(&mut k, nuke(def));
     }
 
     // ---- cab
@@ -356,7 +359,7 @@ fn arch(k: &mut Kit, z0: f32) {
 }
 
 /// The pickup's open bed: walls with a rail, a liner, a tailgate, a sports bar and the spare wheel.
-fn bed(k: &mut Kit) {
+fn bed(k: &mut Kit, warhead: bool) {
     let v = vec3;
     let liner = (M_TRIM, [0.018, 0.018, 0.02]);
     let floor = 1.02;
@@ -386,6 +389,10 @@ fn bed(k: &mut Kit) {
         PAINT,
     );
     k.bx(v(0.0, 1.22, TAIL + 0.004), v(0.10, 0.02, 0.006), Quat::IDENTITY, PLASTIC);
+    if warhead {
+        self::warhead(k, floor);
+        return;
+    }
     // sports bar with a pair of grab handles
     let bar = (M_COAT, [0.03, 0.03, 0.033]);
     let (z0, z1) = (BED_FRONT + 0.14, BED_FRONT + 0.55);
@@ -402,6 +409,70 @@ fn bed(k: &mut Kit) {
         k.cyl(c + Vec3::Z * (z + s * 0.02), c + Vec3::Z * (z - s * 0.01), [0.30, 0.22], 16, 2, false, STEEL);
     }
     k.bx(c + v(0.0, 0.0, -0.17), v(0.03, 0.30, 0.008), Quat::IDENTITY, ACCENT);
+    k.mirror = true;
+}
+
+/// The Doomsday's payload: a fat, finned warhead lying nose-back in the bed on two cradles, strapped
+/// down, with an arming panel and a red lamp that blinks (faster and faster once it is armed).
+fn warhead(k: &mut Kit, floor: f32) {
+    let v = vec3;
+    let shell = (M_COAT, [0.26, 0.28, 0.22]);
+    let band = (M_COAT, [0.80, 0.52, 0.010]);
+    let red = (M_COAT, [0.55, 0.035, 0.02]);
+    let fin = (M_COAT, [0.075, 0.085, 0.045]);
+    let strap = (M_TRIM, [0.014, 0.014, 0.016]);
+    let wood = (M_CABIN, [0.16, 0.085, 0.035]);
+    let r = 0.33;
+    let y = floor + 0.04 + r + 0.07;
+    let a = |z: f32| v(0.0, y, z);
+    k.mirror = false;
+    // tail cone, body, nose: the nose points out over the tailgate
+    let prof: [(f32, f32, Mat); 9] = [
+        (BED_FRONT + 0.16, 0.12, shell),
+        (BED_FRONT + 0.48, 0.29, shell),
+        (BED_FRONT + 0.56, r, shell),
+        (BED_FRONT + 0.62, r, red),
+        (BED_FRONT + 1.18, r, shell),
+        (BED_FRONT + 1.30, r, band),
+        (TAIL - 0.12, r * 0.86, band),
+        (TAIL + 0.02, r * 0.55, shell),
+        (TAIL + 0.10, r * 0.14, shell),
+    ];
+    for w in prof.windows(2) {
+        k.cyl(a(w[0].0), a(w[1].0), [w[0].1, w[1].1], 24, 0, false, w[1].2);
+    }
+    k.cyl(a(TAIL + 0.10), a(TAIL + 0.125), [r * 0.14, 0.0], 12, 0, false, shell);
+    k.cyl(a(BED_FRONT + 0.16), a(BED_FRONT + 0.14), [0.12, 0.0], 12, 0, false, fin);
+    // four fins in an X, and the ring that braces their tips
+    for i in 0..4 {
+        let ang = std::f32::consts::FRAC_PI_4 + i as f32 * std::f32::consts::FRAC_PI_2;
+        let d = v(ang.cos(), ang.sin(), 0.0);
+        let q = Quat::from_rotation_z(ang);
+        k.bx(a(BED_FRONT + 0.32) + d * 0.27, v(0.16, 0.012, 0.15), q, fin);
+    }
+    k.cyl(a(BED_FRONT + 0.20), a(BED_FRONT + 0.44), [0.43, 0.43], 24, 0, false, fin);
+    k.cyl(a(BED_FRONT + 0.44), a(BED_FRONT + 0.20), [0.40, 0.40], 24, 0, true, fin);
+    // cradles and ratchet straps
+    for z in [BED_FRONT + 0.75, BED_FRONT + 1.48] {
+        k.bx(v(0.0, floor + 0.10, z), v(0.40, 0.07, 0.07), Quat::IDENTITY, wood);
+        k.cyl(a(z - 0.025), a(z + 0.025), [r + 0.012, r + 0.012], 24, 0, false, strap);
+        for sx in [-1.0f32, 1.0] {
+            k.tube(&[v(sx * 0.30, y - 0.12, z), v(sx * 0.80, floor + 0.02, z)], 0.018, strap);
+        }
+    }
+    // arming panel on top, with a status lamp, and the stencilled stripe codes
+    k.bx(a(BED_FRONT + 0.92) + v(0.0, r + 0.01, 0.0), v(0.11, 0.025, 0.09), Quat::IDENTITY, (M_TRIM, [0.03, 0.03, 0.035]));
+    k.cyl(a(BED_FRONT + 0.92) + v(0.06, r + 0.035, 0.0), a(BED_FRONT + 0.92) + v(0.06, r + 0.07, 0.0), [0.022, 0.016], 10, 2, false, (M_BEACON, [3.0, 0.06, 0.02]));
+    for i in 0..3 {
+        let x = -0.05 + i as f32 * 0.035 - 0.03;
+        k.bx(a(BED_FRONT + 0.92) + v(x, r + 0.04, -0.03), v(0.008, 0.01, 0.008), Quat::IDENTITY, (M_COAT, [0.5, 0.5, 0.45]));
+    }
+    // a rotating beacon on the cab roof, so everyone knows what is coming
+    let ry = ROOF + 0.03;
+    let bz = cab_front(ROOF) + 0.55;
+    k.cyl(v(0.0, ry, bz), v(0.0, ry + 0.05, bz), [0.10, 0.10], 16, 3, false, (M_TRIM, [0.02, 0.02, 0.022]));
+    k.cyl(v(0.0, ry + 0.05, bz), v(0.0, ry + 0.17, bz), [0.085, 0.075], 16, 0, false, (M_BEACON, [2.6, 0.05, 0.015]));
+    k.cyl(v(0.0, ry + 0.17, bz), v(0.0, ry + 0.20, bz), [0.075, 0.03], 16, 2, false, (M_BEACON, [2.6, 0.05, 0.015]));
     k.mirror = true;
 }
 

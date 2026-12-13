@@ -12,6 +12,8 @@ use std::collections::HashMap;
 /// Paint position offsets that pick the livery in car.wgsl: rally (none), street, truck.
 const LIVERY_STREET: Vec3 = vec3(0.0, 0.0, 100.0);
 pub(super) const LIVERY_TRUCK: Vec3 = vec3(0.0, 0.0, 200.0);
+/// The Doomsday's army livery (the pickup's shape).
+pub(super) const LIVERY_NUKE: Vec3 = vec3(0.0, 0.0, 400.0);
 /// Mud flaps on the hatch: top edge height and distance behind each axle (reference space).
 const FLAP_TOP: f32 = 0.33;
 const FLAP_Z: f32 = 0.4375;
@@ -24,6 +26,8 @@ pub const M_CABIN: f32 = 9.0;
 pub const M_CALIPER: f32 = 10.0;
 /// Lettering: col = (u, v, text id).
 pub const M_TEXT: f32 = 11.0;
+/// A warning lamp that blinks (col = its colour when lit); faster while a warhead is armed.
+pub const M_BEACON: f32 = 16.0;
 
 pub(super) type Mat = (f32, [f32; 3]);
 pub(super) const PAINT: Mat = (M_PAINT, [0.0; 3]);
@@ -1388,7 +1392,7 @@ pub struct Flap {
 pub fn flap_hinges(def: &CarDef) -> Vec<Flap> {
     match def.body.style {
         BodyStyle::Street | BodyStyle::Super => Vec::new(),
-        BodyStyle::Pickup | BodyStyle::Raid => super::truck::flap_hinges(def),
+        BodyStyle::Pickup | BodyStyle::Raid | BodyStyle::Nuke => super::truck::flap_hinges(def),
         BodyStyle::Rally => {
             let wp = warp(def);
             let w = 0.265 * def.body.size[0] / RW;

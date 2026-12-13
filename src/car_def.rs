@@ -7,6 +7,8 @@ pub struct CarDef {
     pub name: String,
     /// What it costs in the garage; 0 = free from the start.
     #[serde(default)] pub price: u32,
+    /// Hidden from the garage until it is unlocked (console: `doomsday`).
+    #[serde(default)] pub secret: bool,
     pub body: Body,
     pub engine: Engine,
     pub drivetrain: Drivetrain,
@@ -30,7 +32,7 @@ pub struct Body {
     pub track_rear: f32,           // m
     pub size: [f32; 3],            // render box: width, height, length (m)
     pub color: [f32; 3],           // linear RGB
-    /// Which body is drawn: "rally" hatch (default), "street" hatch, "pickup" truck, "raid" truck or "super" car.
+    /// Which body is drawn: "rally" hatch (default), "street" hatch, "pickup" truck, "raid" truck, "super" car or "nuke" (the Doomsday).
     #[serde(default)] pub style: BodyStyle,
 }
 
@@ -48,9 +50,11 @@ pub enum BodyStyle {
     Raid,
     /// Mid-engined supercar: low wedge, canopy cockpit, rear wing.
     Super,
+    /// The Doomsday: the pickup in army drab with a warhead strapped in the bed.
+    Nuke,
 }
 impl BodyStyle {
-    pub fn is_truck(self) -> bool { matches!(self, BodyStyle::Pickup | BodyStyle::Raid) }
+    pub fn is_truck(self) -> bool { matches!(self, BodyStyle::Pickup | BodyStyle::Raid | BodyStyle::Nuke) }
 }
 
 #[derive(Deserialize, Clone, Debug)]

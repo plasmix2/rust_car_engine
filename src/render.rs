@@ -33,6 +33,8 @@ pub mod pics;
 mod truck;
 #[path = "render/supercar.rs"]
 mod supercar;
+#[path = "render/blast.rs"]
+pub mod blast;
 
 use geom::{Instance, MeshBuilder, Vertex};
 
@@ -56,6 +58,8 @@ const SHADOW_R: [f32; 2] = [26.0, 150.0];
 const MAX_BLOOM: usize = 6;
 const HUD_MSAA: u32 = 4;
 const MAX_DUST: usize = 700;
+/// Most puffs of a nuclear blast drawn at once.
+const MAX_BLAST: usize = 2600;
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -89,6 +93,16 @@ struct Globals {
     /// decals on our car, three rows each: centre (body space) and width; normal and picture
     /// layer (< 0: none); the picture's "right" along the panel
     decals: [[f32; 4]; DECALS * 3],
+    /// towards a nuclear fireball from the camera; w: white-out
+    blast_d: [f32; 4],
+    /// the fireball's light here; w: unused
+    blast_c: [f32; 4],
+    /// the fireball's centre and radius
+    blast_o: [f32; 4],
+    /// the fireball's light 1 km off; w: how much distance haze to clear
+    blast_l: [f32; 4],
+    /// cutscene: lens fringing, film grain, warhead armed, fade to black
+    cine: [f32; 4],
 }
 
 /// Decals drawn on one car at a time.
@@ -208,7 +222,45 @@ pub struct SceneFx {
     /// in-car camera
     pub inside: bool,
     pub cam_vel: Vec3,
+    pub nuke: NukeFx,
 }
+
+/// A nuclear blast and its cutscene, for one frame. All zero = none.
+#[derive(Clone, Copy, Default)]
+pub struct NukeFx {
+    /// the fireball: centre, radius, and its light 1 km away
+    pub fire: Vec3,
+    pub fire_r: f32,
+    pub light_1km: Vec3,
+    /// its light where the camera is
+    pub light_here: Vec3,
+    /// 0..1: blinding white
+    pub whiteout: f32,
+    /// colour fringing at the edges of the lens, film grain, fade to black
+    pub fringe: f32,
+    pub grain: f32,
+    pub fade: f32,
+    /// the warhead's lamp strobing
+    pub armed: f32,
+    /// how much distance haze to clear, so the cloud reads from far away
+    pub haze_clear: f32,
+    /// our own car is gone
+    pub hide_car: bool,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct BlastVert {
+    pos: [f32; 3],
+    /// the puff's centre and radius
+    ctr: [f32; 4],
+    /// corner x, y, seed, glow
+    uv: [f32; 4],
+    alb: [f32; 4],
+    /// emitted light, how open to the sky
+    emit: [f32; 4],
+}
+const BLAST_ATTRS: [wgpu::VertexAttribute; 5] = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x4, 2 => Float32x4, 3 => Float32x4, 4 => Float32x4];
 
 /// How broken one window is.
 #[derive(Clone, Copy, Default)]
@@ -259,6 +311,9 @@ const RUT_SLOTS: usize = 32;
 
 pub struct Renderer {
     pub fx: SceneFx,
+    /// a nuclear blast's puffs this frame (see `blast::puffs`)
+    pub blast: Vec<blast::Puff>,
+    blast_vb: wgpu::Buffer,
     /// Other cars to draw, see-through: the best-lap ghost and other players.
     pub others: Vec<(Vec3, Quat)>,
     /// Other players' cars, drawn solid.
@@ -408,6 +463,7 @@ struct ScenePipes {
     terrain_far: wgpu::RenderPipeline,
     plant: wgpu::RenderPipeline,
     dust: wgpu::RenderPipeline,
+    blast: wgpu::RenderPipeline,
     patch: wgpu::RenderPipeline,
     rain: wgpu::RenderPipeline,
     glass: wgpu::RenderPipeline,
@@ -436,6 +492,25 @@ fn build_scene_pipes(device: &wgpu::Device, layout: &wgpu::PipelineLayout, scene
         })
     };
     use wgpu::CompareFunction::GreaterEqual;
+    // premultiplied alpha: smoke covers what is behind it, fire and glow add to it
+    let pre = wgpu::BlendComponent { src_factor: wgpu::BlendFactor::One, dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha, operation: wgpu::BlendOperation::Add };
+    let blast_bufs = [wgpu::VertexBufferLayout { array_stride: std::mem::size_of::<BlastVert>() as u64, step_mode: wgpu::VertexStepMode::Vertex, attributes: &BLAST_ATTRS }];
+    let blast = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("blast"),
+        layout: Some(layout),
+        vertex: wgpu::VertexState { module: scene, entry_point: Some("vs_blast"), compilation_options: Default::default(), buffers: &blast_bufs },
+        fragment: Some(wgpu::FragmentState {
+            module: scene,
+            entry_point: Some("fs_blast"),
+            compilation_options: Default::default(),
+            targets: &[Some(wgpu::ColorTargetState { format: HDR, blend: Some(wgpu::BlendState { color: pre, alpha: pre }), write_mask: wgpu::ColorWrites::ALL })],
+        }),
+        primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleList, cull_mode: None, ..Default::default() },
+        depth_stencil: Some(wgpu::DepthStencilState { format: DEPTH_FORMAT, depth_write_enabled: false, depth_compare: GreaterEqual, stencil: Default::default(), bias: Default::default() }),
+        multisample: wgpu::MultisampleState { count: samples, mask: !0, alpha_to_coverage_enabled: false },
+        multiview: None,
+        cache: None,
+    });
     let mesh_bufs = [
         wgpu::VertexBufferLayout { array_stride: std::mem::size_of::<Vertex>() as u64, step_mode: wgpu::VertexStepMode::Vertex, attributes: &MESH_ATTRS },
         wgpu::VertexBufferLayout { array_stride: std::mem::size_of::<Instance>() as u64, step_mode: wgpu::VertexStepMode::Instance, attributes: &INST_ATTRS },
@@ -454,6 +529,7 @@ fn build_scene_pipes(device: &wgpu::Device, layout: &wgpu::PipelineLayout, scene
         terrain_far: mk("terrain far", "vs_terrain", "fs_patch", &terrain_bufs, GreaterEqual, true, false, false),
         plant: mk("plant", "vs_plant", "fs_plant", &plant_bufs, GreaterEqual, true, false, false),
         dust: mk("dust", "vs_dust", "fs_dust", &dust_bufs, GreaterEqual, false, true, false),
+        blast,
         patch: mk("patch", "vs_patch", "fs_patch", &patch_bufs, GreaterEqual, true, false, false),
         rain: mk("rain", "vs_rain", "fs_rain", &[], GreaterEqual, false, true, false),
         glass: mk("glass", "vs_mesh", "fs_mesh", &mesh_bufs, GreaterEqual, true, true, true),
@@ -786,7 +862,7 @@ impl Renderer {
 
         // ---- shaders / pipelines
         loading("COMPILING SHADERS", 0.10);
-        let scene_src = format!("{}\n{}", common, format!("{}\n{}\n{}\n{}", include_str!("render/scene.wgsl"), include_str!("render/car.wgsl"), include_str!("render/sway.wgsl"), include_str!("render/nature.wgsl")));
+        let scene_src = format!("{}\n{}", common, format!("{}\n{}\n{}\n{}", include_str!("render/scene.wgsl"), include_str!("render/car.wgsl"), include_str!("render/sway.wgsl"), include_str!("render/nature.wgsl")) + "\n" + include_str!("render/blast.wgsl"));
         let scene = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("scene"), source: wgpu::ShaderSource::Wgsl(scene_src.into()) });
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("layout"), bind_group_layouts: &[bgl], push_constant_ranges: &[] });
 
@@ -888,6 +964,7 @@ impl Renderer {
                 shadow_dist: sp.shadow_dist,
             })
             .collect();
+        let blast_vb = device.create_buffer(&wgpu::BufferDescriptor { label: Some("blast"), size: (MAX_BLAST * 6 * std::mem::size_of::<BlastVert>()) as u64, usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
         let dust_vb = device.create_buffer(&wgpu::BufferDescriptor { label: Some("dust"), size: (MAX_DUST * 6 * std::mem::size_of::<DustVert>()) as u64, usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
         let car_inst = device.create_buffer(&wgpu::BufferDescriptor { label: Some("car instances"), size: ((CAR_INSTS + MAX_OTHERS) * std::mem::size_of::<Instance>()) as u64, usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
         let player_inst = device.create_buffer(&wgpu::BufferDescriptor { label: Some("player instances"), size: (5 * MAX_OTHERS * std::mem::size_of::<Instance>()) as u64, usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
@@ -973,6 +1050,8 @@ impl Renderer {
             light_bufs,
             light_bgs,
             dust_vb,
+            blast: Vec::new(),
+            blast_vb,
             dust: Vec::with_capacity(MAX_DUST),
             dust_acc: 0.0,
             car_mud: 0.0,
@@ -1731,6 +1810,34 @@ impl Renderer {
         out
     }
 
+    /// The blast's puffs as camera-facing quads, farthest first.
+    fn blast_mesh(&self, cam: &Camera) -> Vec<BlastVert> {
+        if self.blast.is_empty() {
+            return Vec::new();
+        }
+        let f = (cam.target - cam.eye).normalize_or_zero();
+        let r = f.cross(Vec3::Y).normalize_or_zero();
+        let u = r.cross(f);
+        let mut order: Vec<&blast::Puff> = self.blast.iter().filter(|p| (p.pos - cam.eye).dot(f) > -p.size).collect();
+        order.sort_by(|a, b| b.pos.distance_squared(cam.eye).total_cmp(&a.pos.distance_squared(cam.eye)));
+        order.truncate(MAX_BLAST);
+        let mut out = Vec::with_capacity(order.len() * 6);
+        for p in order {
+            // a puff the camera is inside of would fill the screen: thin it out instead
+            let near = ((p.pos.distance(cam.eye) - p.size * 0.6) / (p.size * 0.6)).clamp(0.0, 1.0);
+            let (sn, cs) = (p.seed * 6.283).sin_cos();
+            let ctr = [p.pos.x, p.pos.y, p.pos.z, p.size];
+            let alb = [p.alb.x, p.alb.y, p.alb.z, p.alpha * near];
+            let emit = [p.emit.x * near, p.emit.y * near, p.emit.z * near, p.open];
+            let glow = if p.glow { 1.0 } else { 0.0 };
+            for (x, y) in [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] {
+                let q = (r * (x * cs - y * sn) + u * (x * sn + y * cs)) * p.size;
+                out.push(BlastVert { pos: (p.pos + q).to_array(), ctr, uv: [x, y, p.seed, glow], alb, emit });
+            }
+        }
+        out
+    }
+
     /// Orthographic light matrix covering a disc of radius `r` around `c`, snapped to whole texels.
     fn light_matrix(&self, d: Vec3, c: Vec3, r: f32) -> Mat4 {
         let x = Vec3::Y.cross(d).normalize();
@@ -1786,7 +1893,7 @@ impl Renderer {
             sun_color: (sky.sun_color * (1.0 - 0.82 * fx.rain)).extend(0.0).to_array(),
             car_color: [self.car_color[0], self.car_color[1], self.car_color[2], self.car_mud],
             shadow_a: [centre.x, centre.z, f2.x, f2.y],
-            shadow_b: [self.damage[0], self.damage[1], ground_y, 0.8 * height_fade],
+            shadow_b: [self.damage[0], self.damage[1], ground_y, if fx.nuke.hide_car { 0.0 } else { 0.8 * height_fade }],
             shadow_c: [hw0, hl0, self.tire_r, self.snow],
             screen: [w, h, if self.srgb { 1.0 } else { 0.0 }, ((1.0 - self.scale) * 1.6).clamp(0.0, 0.8)],
             amb_up: (overcast(sky.amb_up) + Vec3::new(1.0, 1.1, 1.5) * fx.flash).extend(0.0).to_array(),
@@ -1802,6 +1909,14 @@ impl Renderer {
             sea: [crate::world::SEA_LEVEL, self.sea, self.grid.0, self.grid.1],
             glass: self.glass_state.map(|g| [g.origin.x, g.origin.y, g.origin.z, g.crack]),
             decals: self.decal_rows,
+            blast_d: {
+                let d = (fx.nuke.fire - cam.eye).normalize_or_zero();
+                [d.x, d.y, d.z, fx.nuke.whiteout]
+            },
+            blast_c: fx.nuke.light_here.extend(0.0).to_array(),
+            blast_o: fx.nuke.fire.extend(fx.nuke.fire_r).to_array(),
+            blast_l: fx.nuke.light_1km.extend(fx.nuke.haze_clear).to_array(),
+            cine: [fx.nuke.fringe, fx.nuke.grain, fx.nuke.armed, fx.nuke.fade],
         };
         let globals = if in_garage {
             // indoors: no weather, no fog, no sky; even light from above and a dark floor below
@@ -1841,6 +1956,10 @@ impl Renderer {
             insts[6 + i] = Instance::new(body_m * Mat4::from_translation(f.hinge) * Mat4::from_rotation_x(-self.flap_swing[i].0), [1.0; 4]);
         }
         let n_flaps = 6 + self.flaps.len().min(4) as u32;
+        if fx.nuke.hide_car {
+            // vaporised: every part of our car folds away to nothing
+            insts = [Instance::new(Mat4::from_scale_rotation_translation(Vec3::ZERO, Quat::IDENTITY, s.pos), [0.0; 4]); CAR_INSTS];
+        }
         self.queue.write_buffer(&self.car_inst, 0, bytemuck::cast_slice(&insts));
         // other cars fade out of the way when they sit right on top of ours
         let others: Vec<Instance> = self.others.iter().filter(|(p, _)| p.distance(s.pos) > 2.5).take(MAX_OTHERS).map(|(p, q)| Instance::new(Mat4::from_rotation_translation(*q, *p), [1.0, 1.0, 1.0, -1.0])).collect();
@@ -1911,6 +2030,10 @@ impl Renderer {
         let dust = self.dust_mesh(cam);
         if !dust.is_empty() {
             self.queue.write_buffer(&self.dust_vb, 0, bytemuck::cast_slice(&dust));
+        }
+        let blast = self.blast_mesh(cam);
+        if !blast.is_empty() {
+            self.queue.write_buffer(&self.blast_vb, 0, bytemuck::cast_slice(&blast));
         }
 
         let mut enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("frame") });
@@ -2073,6 +2196,11 @@ impl Renderer {
                 pass.set_vertex_buffer(0, self.dust_vb.slice(..));
                 pass.draw(0..dust.len() as u32, 0..1);
             }
+            if !blast.is_empty() {
+                pass.set_pipeline(&pp.blast);
+                pass.set_vertex_buffer(0, self.blast_vb.slice(..));
+                pass.draw(0..blast.len() as u32, 0..1);
+            }
             if fx.rain > 0.02 {
                 pass.set_pipeline(&pp.rain);
                 pass.draw(0..(RAIN_DROPS as f32 * fx.rain) as u32 * 6, 0..1);
@@ -2150,7 +2278,7 @@ mod tests {
     #[test]
     fn scene_shader_validates() {
         use wgpu::naga;
-        let src = [include_str!("render/common.wgsl"), include_str!("render/scene.wgsl"), include_str!("render/car.wgsl"), include_str!("render/sway.wgsl"), include_str!("render/nature.wgsl")].join("\n");
+        let src = [include_str!("render/common.wgsl"), include_str!("render/scene.wgsl"), include_str!("render/car.wgsl"), include_str!("render/sway.wgsl"), include_str!("render/nature.wgsl"), include_str!("render/blast.wgsl")].join("\n");
         let module = naga::front::wgsl::parse_str(&src).unwrap_or_else(|e| panic!("{}", e.emit_to_string(&src)));
         naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all()).validate(&module).unwrap_or_else(|e| panic!("{}", e.emit_to_string(&src)));
     }

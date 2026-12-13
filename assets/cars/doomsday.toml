@@ -1,0 +1,94 @@
+name = "Apex Doomsday (supercharged V8, 1 warhead)"
+# Secret: not in the garage until unlocked from the console (` or F8, type `doomsday`).
+# Crash it into another player, or tap F three times, and the warhead in the bed goes off.
+secret = true
+
+[body]
+mass = 2380.0
+inertia = [4500.0, 4950.0, 1350.0]   # pitch(X), yaw(Y), roll(Z)
+cg_height = 0.82
+cg_to_front_axle = 1.50
+wheelbase = 3.20
+track_front = 1.76
+track_rear = 1.76
+size = [2.04, 1.98, 5.52]
+color = [0.075, 0.085, 0.040]
+style = "nuke"
+
+[engine]
+idle_rpm = 700.0
+redline_rpm = 6400.0
+limiter_rpm = 6700.0
+inertia = 0.30
+torque_curve = [[1000,520],[2000,690],[3000,800],[4000,850],[5000,830],[6000,760],[6700,690]]
+friction_torque = 30.0
+friction_per_krpm = 8.0
+cylinders = 8
+turbo = 0.18
+turbo_lag = 0.25
+
+[drivetrain]
+layout = "AWD"
+awd_front_bias = 0.38
+gear_ratios = [3.10, 2.10, 1.55, 1.20, 0.97, 0.80]
+reverse_ratio = 3.30
+final_drive = 4.10
+efficiency = 0.89
+shift_time = 0.16
+clutch_max_torque = 2000.0
+diff_preload = 170.0
+diff_lock_ratio = 0.50
+
+[brakes]
+max_torque_front = 4200.0
+max_torque_rear = 2900.0
+handbrake_torque = 3600.0
+
+[suspension]
+spring_front = 60000.0
+spring_rear = 66000.0
+damper_bump_front = 5200.0
+damper_rebound_front = 7800.0
+damper_bump_rear = 5200.0
+damper_rebound_rear = 7800.0
+rest_length = 0.60
+travel = 0.38
+anti_roll_front = 36000.0
+anti_roll_rear = 25000.0
+
+[tires]
+radius = 0.42
+width = 0.32
+wheel_inertia = 3.3
+rolling_resistance = 0.016
+lat_b = 8.5
+lat_c = 1.45
+lat_d = 1.18
+lat_e = -0.5
+long_b = 11.0
+long_c = 1.45
+long_d = 1.28
+long_e = -0.3
+load_sensitivity = 0.06
+nominal_load = 6000.0
+relaxation_length = 0.55
+
+[aero]
+drag_cd = 0.50
+frontal_area = 3.25
+lift_cl = 0.05
+air_density = 1.225
+
+[steering]
+max_angle_deg = 34.0
+speed_reduction = 0.6
+reduction_speed_kmh = 180.0
+ackermann = 0.6
+rate = 3.2
+
+[audio]
+sample_dir = "assets/audio"
+engine_gain = 1.3
+open_exhaust = true
+gear_whine = 0.35
+pops = 0.4

@@ -35,7 +35,8 @@ type Msg =
   | { type: "snap"; id: number; snap: unknown }
   | { type: "lap"; id: number; time: number }
   | { type: "stage"; id: number; stage: string }
-  | { type: "bump"; id: number; to: number; dv: [number, number, number] };
+  | { type: "bump"; id: number; to: number; dv: [number, number, number] }
+  | { type: "nuke"; id: number; pos: [number, number, number]; fwd: [number, number, number] };
 
 function newCode(): string {
   const bytes = crypto.getRandomValues(new Uint8Array(CODE_LEN));
@@ -154,6 +155,14 @@ export class Room extends DurableObject<Env> {
         const target = this.players().find((p) => p.tag.id === msg.to);
         if (target && target.ws !== ws) this.send(target.ws, { type: "bump", id: tag.id, to: msg.to, dv });
         return;
+      }
+      case "nuke": {
+        // the Doomsday went off: everyone else in the room sees it (games that predate it ignore it)
+        if (!tag.player || !Array.isArray(msg.pos) || msg.pos.length !== 3 || !Array.isArray(msg.fwd) || msg.fwd.length !== 3) return;
+        const pos = msg.pos.map(Number) as [number, number, number];
+        const fwd = msg.fwd.map(Number) as [number, number, number];
+        if (![...pos, ...fwd].every(Number.isFinite) || Math.hypot(...pos) > 1e5) return;
+        return this.broadcast(ws, { type: "nuke", id: tag.id, pos, fwd });
       }
       case "stage": {
         if (!tag.player) return;
