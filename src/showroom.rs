@@ -87,7 +87,8 @@ impl Showroom {
     }
 
     fn step_sim(&mut self, steer: f32) {
-        let input = Input { brake: 1.0, handbrake: 1.0, steer, ..Default::default() };
+        // handbrake only: brake held at a standstill selects reverse (and then drives backwards)
+        let input = Input { handbrake: 1.0, steer, ..Default::default() };
         self.car.step(DT, &input, &Floor);
     }
 
@@ -185,6 +186,16 @@ mod tests {
         let high = Showroom::new(&crate::tuning::apply(&base, &{ steps[4] = 5; steps })).state().pos.y;
         // a body visibly higher off the floor: several centimetres, not a millimetre or two
         assert!(high - low > 0.07, "low {low} high {high}");
+        // it stays on the turntable, however long it stands there, steering lock and all
+        for def in [base.clone(), crate::tuning::apply(&base, &[3, -2, 4, 0, -5, 0, 0, 0, 5, 0])] {
+            let mut sr = Showroom::new(&def);
+            let start = sr.state().pos;
+            for i in 0..60 * 30 {
+                sr.update(1.0 / 60.0, if i > 600 { Some(8) } else { None }, i == 601);
+            }
+            let moved = (sr.state().pos - start).length();
+            assert!(moved < 0.05, "rolled {moved} m");
+        }
         // and it stands on its wheels on the floor
         let s = Showroom::new(&base).state();
         assert!(s.wheels.iter().all(|w| w.on_ground));
