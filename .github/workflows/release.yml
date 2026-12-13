@@ -78,3 +78,5 @@ jobs:
             dist/apex-windows.zip
             dist/apex-linux.tar.gz
           make_latest: true
+          # the game lists these in Settings > Updates
+          generate_release_notes: true

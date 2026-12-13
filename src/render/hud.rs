@@ -389,6 +389,27 @@ pub struct MenuRow {
     /// left / right changes the value
     pub adjust: bool,
     pub desc: String,
+    /// shown in place of the description while this row is highlighted
+    pub panel: Option<UpdatePanel>,
+}
+
+/// Settings > Updates: the build you have, the last check, and what is new.
+pub struct UpdatePanel {
+    /// e.g. "BUILD 21"
+    pub version: String,
+    /// e.g. "Up to date", "Build 22 is out"
+    pub status: String,
+    /// 0 plain, 1 good, 2 news, 3 trouble
+    pub tone: u8,
+    /// e.g. "Checked 2 min ago"
+    pub when: String,
+    /// heading over the notes, e.g. "NEW IN BUILD 22"
+    pub notes_title: String,
+    pub notes: Vec<String>,
+    /// what the button does; empty while busy
+    pub action: String,
+    /// checking or downloading
+    pub busy: bool,
 }
 
 pub struct MenuHud {
