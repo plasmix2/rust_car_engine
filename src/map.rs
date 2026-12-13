@@ -2,7 +2,7 @@
 //! view state for panning, zooming, hovering and placing a waypoint.
 use glam::{Vec2, Vec3};
 
-use crate::world::{self, World, GATE_INDEX, HALF_EXTENT};
+use crate::world::{self, World, GATE_INDEX};
 
 /// Terrain cells per side of the map picture.
 pub const GRID: usize = 256;
@@ -16,6 +16,8 @@ pub const MS_SNOW: u8 = 3;
 /// Everything the map draws that does not change while driving.
 pub struct MapData {
     pub name: String,
+    /// half the width of the map (m): the terrain grid runs from -half to +half
+    pub half: f32,
     /// metres per terrain cell
     pub cell: f32,
     /// terrain colour per grid vertex, (GRID + 1)^2, index j * (GRID + 1) + i
@@ -44,6 +46,13 @@ pub struct MapData {
     pub snow: bool,
     /// the stage is by the sea, which runs on past the edge of the map
     pub sea: bool,
+    /// half the width of the main road (m)
+    pub road_half: f32,
+    /// the open world's other roads: points (x, z; a closed one ends on its first point), half
+    /// width (m) and map surface
+    pub extra: Vec<(Vec<[f32; 2]>, f32, u8)>,
+    /// named places: name and (x, z)
+    pub places: Vec<(String, [f32; 2])>,
 }
 
 fn mix3(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
@@ -53,8 +62,11 @@ fn mix3(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
 
 impl MapData {
     /// `notes`: corners as (centreline index, -1 left / +1 right / 0 jump, severity 1..6).
+    #[allow(non_snake_case)]
     pub fn build(w: &World, notes: &[(usize, f32, u8)], name: &str) -> MapData {
         let gn = GRID + 1;
+        let half = w.half();
+        let HALF_EXTENT = half;
         let cell = 2.0 * HALF_EXTENT / GRID as f32;
         let pos = |i: usize| -HALF_EXTENT + i as f32 * cell;
 
@@ -116,11 +128,7 @@ impl MapData {
             .collect();
 
         let mud = w.mud_grid();
-        let sample_mud = |x: f32, z: f32| {
-            let fi = ((x + HALF_EXTENT) / world::CELL).round().clamp(0.0, (world::N - 1) as f32) as usize;
-            let fj = ((z + HALF_EXTENT) / world::CELL).round().clamp(0.0, (world::N - 1) as f32) as usize;
-            mud.get(fj * world::N + fi).copied().unwrap_or(0.0)
-        };
+        let sample_mud = |x: f32, z: f32| mud.get(w.grid_index(x, z)).copied().unwrap_or(0.0);
 
         // painted look: soft hill shading lit from the top left, greens by height, darker forest
         let light = Vec3::new(-0.55, 0.75, -0.40).normalize();
@@ -192,9 +200,7 @@ impl MapData {
             .centerline
             .iter()
             .map(|p| {
-                let fi = ((p.x + HALF_EXTENT) / world::CELL).round().clamp(0.0, (world::N - 1) as f32) as usize;
-                let fj = ((p.z + HALF_EXTENT) / world::CELL).round().clamp(0.0, (world::N - 1) as f32) as usize;
-                let k = fj * world::N + fi;
+                let k = w.grid_index(p.x, p.z);
                 match surf_grid.get(k).copied().unwrap_or(0) {
                     world::SURF_ASPHALT => MS_TARMAC,
                     world::SURF_MUD => MS_MUD,
@@ -215,6 +221,7 @@ impl MapData {
 
         MapData {
             name: name.to_string(),
+            half,
             cell,
             colors,
             road,
@@ -231,6 +238,23 @@ impl MapData {
             hi,
             snow: w.snow,
             sea: w.coast.is_some(),
+            road_half: w.all_roads().next().map_or(world::ROAD_HALF_WIDTH, |r| r.2),
+            extra: w
+                .roads
+                .iter()
+                .map(|r| {
+                    let mut pts: Vec<[f32; 2]> = r.pts.iter().map(|p| [p.x, p.z]).collect();
+                    if r.closed {
+                        pts.push(pts[0]);
+                    }
+                    let ms = match r.kind {
+                        world::RoadKind::Dirt => MS_GRAVEL,
+                        _ => MS_TARMAC,
+                    };
+                    (pts, r.half, ms)
+                })
+                .collect(),
+            places: w.towns.iter().map(|t| (t.name.to_string(), [t.pos.x, t.pos.y])).collect(),
         }
     }
 
@@ -294,23 +318,25 @@ pub struct MapView {
     pub pad_zoom: f32,
     /// 0..1 fade in
     pub anim: f32,
+    /// half the width of the map being shown
+    half: f32,
 }
 
 impl Default for MapView {
     fn default() -> Self {
-        MapView { open: false, center: Vec2::ZERO, zoom: 0.0, zoom_target: 0.0, anchor: None, follow: true, waypoint: None, hover: None, pointer: None, press: None, keys: [false; 6], pad_pan: Vec2::ZERO, pad_zoom: 0.0, anim: 0.0 }
+        MapView { open: false, center: Vec2::ZERO, zoom: 0.0, zoom_target: 0.0, anchor: None, follow: true, waypoint: None, hover: None, pointer: None, press: None, keys: [false; 6], pad_pan: Vec2::ZERO, pad_zoom: 0.0, anim: 0.0, half: world::HALF_EXTENT }
     }
 }
 
 impl MapView {
-    fn limits(w: f32, h: f32) -> (f32, f32) {
+    fn limits(&self, w: f32, h: f32) -> (f32, f32) {
         let u = (h / 1080.0).max(0.5);
-        (0.85 * w.min(h) / (2.0 * HALF_EXTENT), 14.0 * u)
+        (0.85 * w.min(h) / (2.0 * self.half), 14.0 * u)
     }
 
     /// Open on the car, at a zoom that shows the roads around it.
     pub fn open_at(&mut self, car: Vec2, w: f32, h: f32) {
-        let (lo, hi) = Self::limits(w, h);
+        let (lo, hi) = self.limits(w, h);
         self.open = true;
         self.center = car;
         self.follow = true;
@@ -342,7 +368,7 @@ impl MapView {
 
     /// Zoom by a factor, keeping the world point under `at` (screen) still.
     pub fn zoom_by(&mut self, f: f32, at: Option<Vec2>, w: f32, h: f32) {
-        let (lo, hi) = Self::limits(w, h);
+        let (lo, hi) = self.limits(w, h);
         self.zoom_target = (self.zoom_target * f).clamp(lo, hi);
         self.anchor = at.map(|s| (s, self.to_world(s, w, h)));
         if at.is_some() {
@@ -352,7 +378,8 @@ impl MapView {
 
     /// Show the whole stage.
     pub fn fit(&mut self, d: &MapData, w: f32, h: f32) {
-        let (lo, hi) = Self::limits(w, h);
+        self.half = d.half;
+        let (lo, hi) = self.limits(w, h);
         let size = Vec2::from(d.hi) - Vec2::from(d.lo);
         let u = (h / 1080.0).max(0.5);
         // the free area: right of the title and legend column, clear of the buttons and the
@@ -380,6 +407,7 @@ impl MapView {
 
     /// Per frame: smooth zoom, held keys, following the car, and what the pointer is over.
     pub fn update(&mut self, d: &MapData, car: Vec2, mouse: Option<Vec2>, dt: f32, w: f32, h: f32) {
+        self.half = d.half;
         if self.zoom <= 0.0 {
             self.open_at(car, w, h);
         }
@@ -407,7 +435,7 @@ impl MapView {
             self.center += (car - self.center) * (1.0 - (-dt * 10.0).exp());
         }
         let _ = before;
-        self.center = self.center.clamp(Vec2::splat(-HALF_EXTENT), Vec2::splat(HALF_EXTENT));
+        self.center = self.center.clamp(Vec2::splat(-self.half), Vec2::splat(self.half));
 
         self.pointer = mouse.map(|m| self.to_world(m, w, h));
         let u = (h / 1080.0).max(0.5);

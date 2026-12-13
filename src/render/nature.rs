@@ -3,7 +3,7 @@ use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Quat, Vec2, Vec3, Vec4};
 
 use super::geom::{Instance, MeshBuilder, Vertex, M_PROP, M_SEA, M_WATER};
-use crate::world::{World, CELL, HALF_EXTENT, N, ROAD_HALF_WIDTH};
+use crate::world::{World, ROAD_HALF_WIDTH};
 
 // ------------------------------------------------------------------------------------------ sky
 pub const SKY_W: u32 = 256;
@@ -149,7 +149,6 @@ pub struct TerrainVert {
 }
 
 pub const CHUNK: usize = 100; // cells per chunk side
-pub const CHUNKS: usize = (N - 1) / CHUNK;
 pub const LODS: [usize; 3] = [1, 2, 5];
 
 pub struct Terrain {
@@ -161,8 +160,11 @@ pub struct Terrain {
     pub chunks: Vec<(i32, Vec3, f32)>,
 }
 
+#[allow(non_snake_case)]
 pub fn build_terrain(w: &World) -> Terrain {
     let h = w.height_grid();
+    let (N, CELL, HALF_EXTENT) = (w.grid_n(), w.grid_cell(), w.half());
+    let chunks_per_side = (N - 1) / CHUNK;
     let mut verts = Vec::with_capacity(N * N * 2);
     for j in 0..N {
         for i in 0..N {
@@ -203,8 +205,8 @@ pub fn build_terrain(w: &World) -> Terrain {
         lods.push(start..idx.len() as u32);
     }
     let mut chunks = Vec::new();
-    for cj in 0..CHUNKS {
-        for ci in 0..CHUNKS {
+    for cj in 0..chunks_per_side {
+        for ci in 0..chunks_per_side {
             let (mut lo, mut hi) = (f32::MAX, f32::MIN);
             for j in 0..=CHUNK {
                 for i in 0..=CHUNK {
@@ -222,7 +224,9 @@ pub fn build_terrain(w: &World) -> Terrain {
 }
 
 /// RG8 map: R = distance to road centre (0..12.75 m), G = tree canopy occlusion.
+#[allow(non_snake_case)]
 pub fn build_ground_map(w: &World, sun: Vec3) -> Vec<u8> {
+    let (N, CELL, HALF_EXTENT) = (w.grid_n(), w.grid_cell(), w.half());
     // R distance to the road, G canopy shade (added below), B tarmac, A mud
     let mut px: Vec<u8> = w.road_dist_grid().iter().zip(w.asphalt_grid()).zip(w.mud_grid()).flat_map(|((d, a), m)| [(d.min(12.75) * 20.0) as u8, 0, (a * 255.0) as u8, (m * 255.0) as u8]).collect();
     // the road through a tunnel lies in deep shade, lightening towards each end
@@ -232,7 +236,7 @@ pub fn build_ground_map(w: &World, sun: Vec3) -> Vec<u8> {
             let shade = 1.0 - (-(o.min(n - 1 - o) as f32 * 2.0) / 5.0).exp();
             for dj in -8..=8 {
                 for di in -8..=8 {
-                    let (i, j) = ((c.x + HALF_EXTENT) as i32 + di, (c.z + HALF_EXTENT) as i32 + dj);
+                    let (i, j) = (((c.x + HALF_EXTENT) / CELL) as i32 + di, ((c.z + HALF_EXTENT) / CELL) as i32 + dj);
                     if i < 0 || j < 0 || i >= N as i32 || j >= N as i32 {
                         continue;
                     }
@@ -243,8 +247,9 @@ pub fn build_ground_map(w: &World, sun: Vec3) -> Vec<u8> {
         }
     }
     for t in &w.trees {
-        let r = 3.6 * t.scale;
-        let (cx, cz) = (t.pos.x - sun.x * 2.0 * t.scale + HALF_EXTENT, t.pos.z - sun.z * 2.0 * t.scale + HALF_EXTENT);
+        // in grid cells
+        let r = 3.6 * t.scale / CELL;
+        let (cx, cz) = ((t.pos.x - sun.x * 2.0 * t.scale + HALF_EXTENT) / CELL, (t.pos.z - sun.z * 2.0 * t.scale + HALF_EXTENT) / CELL);
         let ri = r.ceil() as i32;
         for dj in -ri..=ri {
             for di in -ri..=ri {
@@ -616,13 +621,11 @@ pub fn build_plants(w: &World) -> Vec<Species> {
         let bored = w.tunnels.iter().any(|t| (i + n + 1 - t.start) % n < t.len + 2);
         let place = |off: f32, along: f32| {
             let p = a + side * off + dir * along;
-            let gi = ((p.x + HALF_EXTENT) / CELL).round().clamp(0.0, (N - 1) as f32) as usize;
-            let gj = ((p.z + HALF_EXTENT) / CELL).round().clamp(0.0, (N - 1) as f32) as usize;
-            (Vec3::new(p.x, w.height(p.x, p.z), p.z), w.road_dist_grid()[gj * N + gi])
+            (Vec3::new(p.x, w.height(p.x, p.z), p.z), w.road_dist_grid()[w.grid_index(p.x, p.z)])
         };
         for s in [-1.0f32, 1.0] {
             // twice what lower presets draw: they show an even half of it, Ultra all of it
-            for _ in 0..190 {
+            for _ in 0..if w.open() { 70 } else { 190 } {
                 let off = ROAD_HALF_WIDTH + 0.6 + 20.0 * rng.f().powf(1.6);
                 let (p, d) = place(s * off, rng.r(0.0, 2.0));
                 let patch = crate::world::fbm(p.x * 0.3, p.z * 0.3, 77, 2);
@@ -635,21 +638,41 @@ pub fn build_plants(w: &World) -> Vec<Species> {
             }
         }
     }
+    // the open world's other roads get a grassy verge too
+    for r in &w.roads {
+        let m = r.pts.len();
+        for i in 0..m - 1 {
+            let (a, b) = (r.pts[i], r.pts[i + 1]);
+            let dir = (b - a).normalize_or_zero();
+            let side = Vec3::new(-dir.z, 0.0, dir.x).normalize_or_zero();
+            for _ in 0..120 {
+                let off = (r.half + 0.6 + 20.0 * rng.f().powf(1.6)) * if rng.f() < 0.5 { -1.0 } else { 1.0 };
+                let p = a + side * off + dir * rng.r(0.0, 2.0);
+                let p = Vec3::new(p.x, w.height(p.x, p.z), p.z);
+                let d = w.road_dist_grid()[w.grid_index(p.x, p.z)];
+                let patch = crate::world::fbm(p.x * 0.3, p.z * 0.3, 77, 2);
+                if d < ROAD_HALF_WIDTH + 0.5 + patch * 1.3 || p.y < w.sea_level() + 3.2 || w.buildings.iter().any(|b| (b.pos - p).length() < b.size.x.max(b.size.z) * 1.42) {
+                    continue;
+                }
+                let dry = crate::world::fbm(p.x * 0.05, p.z * 0.05, 5, 2);
+                let b = rng.r(0.75, 1.2);
+                tufts.push(PlantInst { pos: p.to_array(), scale: rng.r(0.6, 1.25) * (0.6 + patch), yaw: rng.r(0.0, 6.28), tint: [b * (0.8 + dry * 0.9), b * (0.85 + dry * 0.35), b] });
+            }
+        }
+    }
     // by the sea: marram grass in clumps on the dunes above the beach, and a thicker verge
     if w.coast.is_some() {
         let sea = w.sea_level();
-        for i in (0..n).step_by(2) {
+        for i in (0..n).step_by(if w.open() { 4 } else { 2 }) {
             let (a, b) = (w.centerline[i], w.centerline[(i + 1) % n]);
             let dir = (b - a).normalize();
             let side = Vec3::new(-dir.z, 0.0, dir.x).normalize();
             for _ in 0..260 {
                 let off = (ROAD_HALF_WIDTH + 1.0 + 70.0 * rng.f().powf(1.3)) * if rng.f() < 0.5 { -1.0 } else { 1.0 };
                 let p = a + side * off + dir * rng.r(0.0, 4.0);
-                let gi = ((p.x + HALF_EXTENT) / CELL).round().clamp(0.0, (N - 1) as f32) as usize;
-                let gj = ((p.z + HALF_EXTENT) / CELL).round().clamp(0.0, (N - 1) as f32) as usize;
                 let y = w.height(p.x, p.z);
                 let clump = crate::world::fbm(p.x * 0.12, p.z * 0.12, 91, 2);
-                if w.road_dist_grid()[gj * N + gi] < ROAD_HALF_WIDTH + 1.2 || y < sea + 1.4 || clump < 0.42 {
+                if w.road_dist_grid()[w.grid_index(p.x, p.z)] < ROAD_HALF_WIDTH + 1.2 || y < sea + 1.4 || clump < 0.42 {
                     continue;
                 }
                 let dune = 1.0 - ((y - sea - 1.4) / 3.0).clamp(0.0, 1.0);
@@ -667,10 +690,12 @@ pub fn build_plants(w: &World) -> Vec<Species> {
     let pine = [0.040, 0.070, 0.022];
     let spruce = [0.026, 0.056, 0.026];
     let [k0, k1, k2] = kinds;
+    // the open world reaches far into the haze: trees that far out are not drawn at all
+    let far = if w.open() { 1600.0 } else { 1e9 };
     vec![
-        species(conifer(6, 8, 2.3, 8.6, pine, 11, true), Some(conifer(3, 4, 2.3, 8.6, pine, 11, false)), k0, 70.0, 15.0, 150.0, 1e9, 130.0),
-        species(conifer(10, 7, 1.9, 9.8, spruce, 29, true), Some(conifer(4, 4, 1.9, 9.8, spruce, 29, false)), k1, 70.0, 17.0, 150.0, 1e9, 130.0),
-        species(broadleaf(true), Some(broadleaf(false)), k2, 70.0, 14.0, 130.0, 1e9, 130.0),
+        species(conifer(6, 8, 2.3, 8.6, pine, 11, true), Some(conifer(3, 4, 2.3, 8.6, pine, 11, false)), k0, 70.0, 15.0, 150.0, far, 130.0),
+        species(conifer(10, 7, 1.9, 9.8, spruce, 29, true), Some(conifer(4, 4, 1.9, 9.8, spruce, 29, false)), k1, 70.0, 17.0, 150.0, far, 130.0),
+        species(broadleaf(true), Some(broadleaf(false)), k2, 70.0, 14.0, 130.0, far, 130.0),
         species(rock(), None, rocks, 70.0, 2.0, 1e9, 260.0, 60.0),
         Species { thin: true, ..species(grass(), None, tufts, 30.0, 0.8, 1e9, 95.0, 0.0) },
     ]
@@ -752,6 +777,10 @@ pub fn build_gate() -> MeshBuilder {
 
 pub fn stage_instances(w: &World) -> (Vec<Instance>, Vec<Instance>) {
     let white = [1.0; 4];
+    if w.open() {
+        // the open world has painted lines and buildings instead of marker posts and a start gate
+        return (Vec::new(), Vec::new());
+    }
     let n = w.centerline.len();
     let frame = |i: usize| {
         let d = (w.centerline[(i + 1) % n] - w.centerline[i % n]).normalize();
@@ -1036,6 +1065,9 @@ pub fn build_structures(w: &World) -> MeshBuilder {
     if w.coast.is_some() {
         build_sea(&mut mb, w);
     }
+    if w.open() {
+        super::town::build_town(&mut mb, w);
+    }
     if mb.idx.is_empty() {
         // GPU buffers cannot be empty: one invisible triangle
         mb.quad([Vec3::ZERO; 4], [Vec3::Y; 4], [0.0; 3], M_PROP);
@@ -1046,9 +1078,12 @@ pub fn build_structures(w: &World) -> MeshBuilder {
 /// The open sea: a flat sheet at sea level wherever the land dips below it, finely meshed over the
 /// stage so each vertex knows how deep the water is (for the shallows and the surf), then out to
 /// the horizon on the seaward side.
+#[allow(non_snake_case)]
 fn build_sea(mb: &mut MeshBuilder, w: &World) {
     let y = w.sea_level();
     let depth = |x: f32, z: f32| y - w.height(x, z);
+    let reach = w.half() + 310.0;
+    let mut coarse = Vec::new();
     let mut sheet = |x0: f32, z0: f32, step: f32, x1: f32, z1: f32| {
         let mut z = z0;
         while z < z1 - 1e-3 {
@@ -1057,7 +1092,7 @@ fn build_sea(mb: &mut MeshBuilder, w: &World) {
                 let c = [(x, z), (x + step, z), (x + step, z + step), (x, z + step)];
                 let d = c.map(|(a, b)| depth(a, b));
                 let (cx, cz) = (x + step * 0.5, z + step * 0.5);
-                if d.iter().any(|&v| v > -0.4) && cx.hypot(cz) < 1010.0 {
+                if d.iter().any(|&v| v > -0.4) && cx.hypot(cz) < reach {
                     mb.quad_c(c.map(|(a, b)| Vec3::new(a, y, b)), [Vec3::Y; 4], d.map(|v| [v.clamp(-3.0, 40.0), 0.0, 0.0]), M_SEA);
                 }
                 x += step;
@@ -1065,20 +1100,43 @@ fn build_sea(mb: &mut MeshBuilder, w: &World) {
             z += step;
         }
     };
-    // fine over the stage, coarse round it to just past the corners of the map
-    sheet(-HALF_EXTENT, -HALF_EXTENT, 4.0, HALF_EXTENT, HALF_EXTENT);
-    let e = 1008.0;
+    let HALF_EXTENT = w.half();
+    if w.open() {
+        // the open world is mostly sea: finely meshed only near the shore, in big quads offshore
+        let (block, fine) = (32.0, 8.0);
+        let mut z = -HALF_EXTENT;
+        while z < HALF_EXTENT - 1e-3 {
+            let mut x = -HALF_EXTENT;
+            while x < HALF_EXTENT - 1e-3 {
+                let deep = (0..=4).all(|j| (0..=4).all(|i| depth(x + i as f32 * block / 4.0, z + j as f32 * block / 4.0) > 10.0));
+                if deep {
+                    coarse.push([(x, z), (x + block, z), (x + block, z + block), (x, z + block)]);
+                } else {
+                    sheet(x, z, fine, x + block, z + block);
+                }
+                x += block;
+            }
+            z += block;
+        }
+    } else {
+        // fine over the stage, coarse round it to just past the corners of the map
+        sheet(-HALF_EXTENT, -HALF_EXTENT, 4.0, HALF_EXTENT, HALF_EXTENT);
+    }
+    let e = HALF_EXTENT + 308.0;
     sheet(-e, -e, 16.0, e, -HALF_EXTENT);
     sheet(-e, HALF_EXTENT, 16.0, e, e);
     sheet(-e, -HALF_EXTENT, 16.0, -HALF_EXTENT, HALF_EXTENT);
     sheet(HALF_EXTENT, -HALF_EXTENT, 16.0, e, HALF_EXTENT);
+    for c in coarse {
+        mb.quad_c(c.map(|(a, b)| Vec3::new(a, y, b)), [Vec3::Y; 4], c.map(|(a, b)| [depth(a, b).clamp(-3.0, 40.0), 0.0, 0.0]), M_SEA);
+    }
     // and on to the horizon all round (behind the hills on the landward side)
     let segs = 160;
     for k in 0..segs {
         let a0 = k as f32 / segs as f32 * std::f32::consts::TAU;
         let a1 = (k + 1) as f32 / segs as f32 * std::f32::consts::TAU;
         let at = |a: f32, r: f32| Vec3::new(a.cos() * r, y, a.sin() * r);
-        let (lo, hi) = (998.0, 30_000.0);
+        let (lo, hi) = (HALF_EXTENT + 298.0, 30_000.0);
         mb.quad_c([at(a0 - 0.002, lo), at(a1 + 0.002, lo), at(a1 + 0.002, hi), at(a0 - 0.002, hi)], [Vec3::Y; 4], [[40.0, 0.0, 0.0]; 4], M_SEA);
     }
 }

@@ -73,6 +73,8 @@ pub struct StageCard {
     pub snow: bool,
     /// runs along the sea
     pub sea: bool,
+    /// the open world rather than a loop of road
+    pub open: bool,
     /// best lap, if any
     pub best: Option<String>,
     /// road from above, fitted into 0..1, with how much tarmac and mud each point has
@@ -773,6 +775,9 @@ pub(super) fn stages(ui: &mut Ui, cards: &[StageCard], sel: usize, current: usiz
 // =====================================================================================
 
 fn surface_text(c: &StageCard) -> String {
+    if c.open {
+        return "Tarmac and gravel".into();
+    }
     match (c.snow, c.tarmac > 0.001, c.mud > 0.001) {
         (true, _, _) => "Snow".into(),
         (_, true, true) => format!("{:.0}% tarmac, mud", c.tarmac * 100.0),
@@ -784,7 +789,7 @@ fn surface_text(c: &StageCard) -> String {
 
 /// The stage map painted into a box: land, sea, rivers and the road coloured by surface.
 fn painted_map(b: &mut HudBuilder, md: &crate::map::MapData, x: f32, y: f32, w: f32, h: f32, u: f32, t: f32) {
-    let he = crate::world::HALF_EXTENT;
+    let he = md.half;
     // fit the road with a margin of land round it
     let pad = 70.0;
     let (lo, hi) = ([md.lo[0] - pad, md.lo[1] - pad], [md.hi[0] + pad, md.hi[1] + pad]);
@@ -823,8 +828,18 @@ fn painted_map(b: &mut HudBuilder, md: &crate::map::MapData, x: f32, y: f32, w: 
             }
         }
     }
+    for (pts, half, ms) in &md.extra {
+        let lw = (1.8 * u).max(2.0 * half * z);
+        let col = if *ms == crate::map::MS_TARMAC { TARMAC_COL } else { GRAVEL_COL };
+        for pair in pts.windows(2) {
+            b.stroke(sp(pair[0]), sp(pair[1]), lw + 2.0 * u, lw + 2.0 * u, [0.0, 0.0, 0.0, 0.45]);
+        }
+        for pair in pts.windows(2) {
+            b.stroke(sp(pair[0]), sp(pair[1]), lw, lw, col);
+        }
+    }
     let n = md.road.len();
-    let lw = (2.6 * u).max(9.0 * z);
+    let lw = (2.6 * u).max(9.0 * z * md.road_half / crate::world::ROAD_HALF_WIDTH);
     for k in 0..n {
         let (a, bb) = (sp(md.road[k]), sp(md.road[(k + 1) % n]));
         b.stroke(a, bb, lw + 3.0 * u, lw + 3.0 * u, [0.0, 0.0, 0.0, 0.55]);

@@ -20,7 +20,7 @@ struct Globals {
     mot: vec4<f32>,     // camera velocity, speed-blur amount
     qual: vec4<f32>,    // shadow texel, wide shadow filter, light shafts, speed blur
     qual2: vec4<f32>,   // plant view distance, soft shadows, render scale, bloom boost
-    sea: vec4<f32>,     // sea level, 1 on a stage by the sea, 1 in the garage
+    sea: vec4<f32>,     // sea level, 1 on a stage by the sea (-1 in the garage), half the width of the map, grid spacing
     glass: array<vec4<f32>, 6>, // each window: crack origin (body space), crack amount
     decals: array<vec4<f32>, 24>, // 8 decals: centre + width; normal + picture layer (< 0 none); right
 };
@@ -130,7 +130,7 @@ fn garage_env(r: vec3<f32>) -> vec3<f32> {
 }
 
 fn env(r: vec3<f32>) -> vec3<f32> {
-    if (g.sea.z > 0.5) { return garage_env(r); }
+    if (g.sea.y < -0.5) { return garage_env(r); }
     let gcol = g.amb_down.rgb * 1.2;
     // soft treeline in reflections
     let trees = mix(vec3<f32>(0.03, 0.04, 0.02) * g.sun_color.rgb * 0.5, horizon(r), 0.25);
@@ -140,7 +140,7 @@ fn env(r: vec3<f32>) -> vec3<f32> {
 }
 
 fn apply_fog(col: vec3<f32>, wp: vec3<f32>) -> vec3<f32> {
-    if (g.sea.z > 0.5) { return col; }
+    if (g.sea.y < -0.5) { return col; }
     let v = wp - g.eye.xyz;
     let dist = length(v);
     let f = 1.0 - exp(-dist * FOG_DENSITY * (1.0 + 2.2 * g.wx.x) - pow(dist * 0.0006, 2.0));
@@ -169,7 +169,7 @@ fn deform_at(p: vec2<f32>) -> vec2<f32> {
 }
 
 fn cloud_shadow(p: vec2<f32>) -> f32 {
-    if (g.sea.z > 0.5) { return 1.0; }
+    if (g.sea.y < -0.5) { return 1.0; }
     let n = vnoise(p * 0.006 + vec2<f32>(g.eye.w * 0.012, 0.0)) * 0.65 + vnoise(p * 0.017 + vec2<f32>(g.eye.w * 0.03, 9.0)) * 0.35;
     return 1.0 - 0.45 * smoothstep(0.52, 0.74, n);
 }

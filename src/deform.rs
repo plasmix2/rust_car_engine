@@ -1,15 +1,18 @@
 //! Deformable ground: tyres press ruts into the surface, spin digs holes, and the dug-out material
 //! piles up in berms beside the track. Both the physics and the renderer read this map.
 //!
-//! The stage is covered by 4 m tiles, allocated only where something has driven.
+//! The ground is covered by 4 m tiles, allocated only where something has driven, so maps of any
+//! size cost nothing until they are driven on.
+use std::collections::HashMap;
+
 use glam::{Vec2, Vec3};
 
-use crate::world::HALF_EXTENT;
+/// Tile (0, 0) starts here; tiles run on in both directions without limit.
+pub const ORIGIN: f32 = crate::world::HALF_EXTENT;
 
 pub const TEX: f32 = 0.0625; // metres per texel
 pub const TILE: usize = 64; // texels per tile side
 pub const TILE_M: f32 = TEX * TILE as f32; // 4 m
-pub const SIDE: usize = (2.0 * HALF_EXTENT / TILE_M) as usize; // tiles per map side
 
 /// Interleaved [height (m, negative = rut), swept 0..1] per texel.
 pub struct Tile {
@@ -17,9 +20,9 @@ pub struct Tile {
 }
 
 pub struct Deform {
-    tiles: Vec<Option<Box<Tile>>>,
+    tiles: HashMap<(i32, i32), Box<Tile>>,
     /// Tiles changed since the renderer last looked.
-    pub dirty: Vec<(usize, usize)>,
+    pub dirty: Vec<(i32, i32)>,
 }
 
 /// One tyre's contact this frame.
@@ -38,28 +41,27 @@ pub struct Stamp {
 
 impl Deform {
     pub fn new() -> Self {
-        Deform { tiles: (0..SIDE * SIDE).map(|_| None).collect(), dirty: Vec::new() }
+        Deform { tiles: HashMap::new(), dirty: Vec::new() }
     }
 
-    pub fn tile(&self, tx: usize, tz: usize) -> Option<&Tile> {
-        self.tiles.get(tz * SIDE + tx).and_then(|t| t.as_deref())
+    pub fn tile(&self, tx: i32, tz: i32) -> Option<&Tile> {
+        self.tiles.get(&(tx, tz)).map(|t| &**t)
     }
 
     #[inline]
     fn texel(x: f32, z: f32) -> (i32, i32) {
-        (((x + HALF_EXTENT) / TEX).floor() as i32, ((z + HALF_EXTENT) / TEX).floor() as i32)
+        (((x + ORIGIN) / TEX).floor() as i32, ((z + ORIGIN) / TEX).floor() as i32)
     }
 
     #[inline]
     fn get(&self, x: f32, z: f32) -> [f32; 2] {
-        let (i, j) = Self::texel(x, z);
-        let lim = (SIDE * TILE) as i32;
-        if i < 0 || j < 0 || i >= lim || j >= lim {
+        if self.tiles.is_empty() {
             return [0.0; 2];
         }
-        let (i, j) = (i as usize, j as usize);
-        match &self.tiles[(j / TILE) * SIDE + i / TILE] {
-            Some(t) => t.px[(j % TILE) * TILE + i % TILE],
+        let (i, j) = Self::texel(x, z);
+        const T: i32 = TILE as i32;
+        match self.tiles.get(&(i.div_euclid(T), j.div_euclid(T))) {
+            Some(t) => t.px[j.rem_euclid(T) as usize * TILE + i.rem_euclid(T) as usize],
             None => [0.0; 2],
         }
     }
@@ -109,10 +111,10 @@ impl Deform {
         let pad = hw + berm;
         let (i0, j0) = Self::texel(a.x.min(b.x) - pad, a.y.min(b.y) - pad);
         let (i1, j1) = Self::texel(a.x.max(b.x) + pad, a.y.max(b.y) + pad);
-        let lim = (SIDE * TILE) as i32 - 1;
-        for j in j0.max(0)..=j1.min(lim) {
-            for i in i0.max(0)..=i1.min(lim) {
-                let p = Vec2::new(-HALF_EXTENT + (i as f32 + 0.5) * TEX, -HALF_EXTENT + (j as f32 + 0.5) * TEX);
+        const T: i32 = TILE as i32;
+        for j in j0..=j1 {
+            for i in i0..=i1 {
+                let p = Vec2::new(-ORIGIN + (i as f32 + 0.5) * TEX, -ORIGIN + (j as f32 + 0.5) * TEX);
                 let rel = p - a;
                 let along = rel.dot(dir);
                 if along < 0.0 || along > len {
@@ -123,15 +125,12 @@ impl Deform {
                     continue;
                 }
                 let w = ramp(along - EXT) - ramp(along - EXT - step);
-                let (ti, tj) = (i as usize / TILE, j as usize / TILE);
-                let slot = &mut self.tiles[tj * SIDE + ti];
-                if slot.is_none() {
-                    *slot = Some(Box::new(Tile { px: vec![[0.0; 2]; TILE * TILE] }));
-                }
+                let (ti, tj) = (i.div_euclid(T), j.div_euclid(T));
+                let tile = self.tiles.entry((ti, tj)).or_insert_with(|| Box::new(Tile { px: vec![[0.0; 2]; TILE * TILE] }));
                 if !self.dirty.contains(&(ti, tj)) {
                     self.dirty.push((ti, tj));
                 }
-                let t = &mut slot.as_mut().unwrap().px[(j as usize % TILE) * TILE + i as usize % TILE];
+                let t = &mut tile.px[j.rem_euclid(T) as usize * TILE + i.rem_euclid(T) as usize];
                 // a gentle, smooth unevenness (half-metre scale) so the marks do not look machined
                 let n = 1.0 + 0.16 * (smooth_noise(i, j) - 0.5);
                 if lat <= hw {
