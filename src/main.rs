@@ -19,6 +19,7 @@ mod wheel;
 mod media;
 mod decals;
 mod showroom;
+mod void;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -306,6 +307,11 @@ struct Demo {
     console: Option<String>,
     /// drive the Doomsday, set it off, and take the screenshot this many seconds into the cutscene
     nuke: Option<f32>,
+    /// go through to the void and take the screenshot this many seconds later; start the drive
+    /// at this point of its road instead of coming through the white hole; or fall home
+    void: Option<f32>,
+    void_at: Option<usize>,
+    void_leave: bool,
     /// also save frames of the cutscene into this folder, this many a second
     clip: Option<String>,
     clip_fps: f32,
@@ -341,6 +347,48 @@ struct Damage {
     pull: f32,
     /// seconds the car has been on its roof or side, stuck
     stuck: f32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum VoidPhase {
+    /// coming through the white hole (a cutscene)
+    Arrive,
+    /// driving the road through space
+    Drive,
+    /// into the core, and falling out of the sky back onto the map (a cutscene)
+    Leave,
+}
+
+/// Out in the void: the road, where we are on it, and the way home.
+struct VoidRun {
+    course: void::Course,
+    phase: VoidPhase,
+    /// seconds since we came through (the debris runs on this), and since this phase began
+    t: f32,
+    pt: f32,
+    /// the furthest point of the road we have reached (we are put back there after a fall)
+    best: usize,
+    /// where on the map we land when we come back
+    home: (Vec3, Quat),
+    /// sound cues played this phase, and distance banners shown
+    cues: u32,
+    milestone: u32,
+}
+
+/// What the void wants from this frame.
+struct VoidView {
+    cam: Option<(Vec3, Vec3, f32)>,
+    /// how fast the car's own physics runs (0: held still for a shot)
+    scale: f32,
+    /// the player has no say (a cutscene)
+    lock: bool,
+    fade: f32,
+    whiteout: f32,
+    bars: f32,
+    caption: String,
+    /// the car drawn here instead of where the physics has it, or not at all
+    pose: Option<(Vec3, Quat)>,
+    hide: bool,
 }
 
 /// The Doomsday's strike, ours or another player's: the cutscene's clock and where it happens.
@@ -521,6 +569,9 @@ struct Game {
     nuke_taps: Vec<f32>,
     /// scratch for the blast's puffs
     nuke_puffs: Vec<render::blast::Puff>,
+    /// out in the void after the black hole, if we are
+    void: Option<VoidRun>,
+    void_debris: Vec<void::DebrisNow>,
 }
 
 /// Name and details from a car's name, e.g. "Apex Coupe (RWD, 1350 kg)" -> ("Apex Coupe", "RWD, 1350 kg").
@@ -807,6 +858,8 @@ impl Game {
             nuke: None,
             nuke_taps: Vec::new(),
             nuke_puffs: Vec::new(),
+            void: None,
+            void_debris: Vec::new(),
         };
         g.tod = sd.tod;
         g.rain_on = sd.rain;
@@ -1124,6 +1177,10 @@ impl Game {
     /// Put the car on the line and start the chosen mode.
     /// Put the car back on the road where it left it, for a time penalty.
     fn recover(&mut self) {
+        if self.void.as_ref().is_some_and(|v| v.phase == VoidPhase::Drive) {
+            self.void_respawn();
+            return;
+        }
         // roaming the open world: back onto whichever road is nearest, not the highway's lap
         let (p, r) = if self.world.open() && self.mode == GameMode::FreeRoam {
             let st = self.vehicle.state();
@@ -2119,6 +2176,17 @@ impl Game {
     }
 
     fn command(&mut self, c: Cmd) {
+        // coming through to the void, or falling home: Enter, Space or Esc skip the first
+        if self.void.as_ref().is_some_and(|v| v.phase != VoidPhase::Drive) && self.screen == Screen::Playing {
+            match c {
+                Cmd::Pause | Cmd::Select | Cmd::Restart => {
+                    self.skip_void();
+                    return;
+                }
+                Cmd::Mute | Cmd::Fullscreen => {}
+                _ => return,
+            }
+        }
         // a cutscene takes every key but mute and full screen: Enter, Space or Esc skip it
         if self.nuke.is_some() && self.screen == Screen::Playing {
             match c {
@@ -2310,7 +2378,6 @@ impl Game {
             (41.0, 18),
             (BLACK - 1.2, 19),
             (BLACK - 0.25, NUKE_CUE_STOP),
-            (RESTORE - 0.4, NUKE_CUE_STOP + 1),
         ];
         cues.extend(NUKE_BEEPS.iter().enumerate().map(|(i, b)| (*b, 40 + i as u32)));
         for (at, bit) in cues {
@@ -2364,27 +2431,13 @@ impl Game {
                     a.cine_stop(0.25);
                     a.cine_duck(1.0);
                 }
-                b if b == NUKE_CUE_STOP + 1 => a.cine(Clip::Outro, 1.0),
                 _ => a.cine(Clip::Beep, 0.45),
             }
         }
-        // in the dark, every car is put back on the road
-        if t >= BLACK + 0.3 && n.cues & (1 << 62) == 0 {
-            n.cues |= 1 << 62;
-            self.recover();
-            self.damage = Damage::default();
-            if let Some(r) = self.renderer.as_mut() {
-                r.set_car(&self.def);
-                r.set_paint(PAINTS[self.paint].1);
-            }
-            self.last_wheels = None;
-        }
+        // swallowed: out the other side, into the void
         if t >= LENGTH {
-            let n = self.nuke.take()?;
-            if let Some(a) = self.audio.as_mut() {
-                a.cine_duck(0.0);
-            }
-            self.banner(if n.ours { "STRIKE RELOADED" } else { "REALITY RESTORED" }, 2.0, [0.7, 0.45, 1.0, 1.0]);
+            self.nuke = None;
+            self.enter_void();
             return None;
         }
         Some(f)
@@ -2397,6 +2450,234 @@ impl Game {
         let j = Vec3::new((t * 23.0).sin() + 0.6 * (t * 41.0).sin(), (t * 29.0).sin() + 0.5 * (t * 53.0).sin(), (t * 19.0).cos()) * k;
         let dist = f.eye.distance(f.target);
         Camera { eye: f.eye + j * 0.4, target: f.target + j * dist * 0.012, fov_y_deg: f.fov }
+    }
+
+    // ------------------------------------------------------------------ the void
+
+    /// Where we land back on the map: the road we were on.
+    fn home_pose(&self) -> (Vec3, Quat) {
+        if self.world.open() && self.mode == GameMode::FreeRoam {
+            let st = self.vehicle.state();
+            self.world.nearest_road_pose(st.pos, st.rot * -Vec3::Z)
+        } else {
+            self.world.pose_at(self.stage.idx)
+        }
+    }
+
+    /// Spat out of the black hole into the void: the road through space, and the white hole.
+    fn enter_void(&mut self) {
+        let home = self.home_pose();
+        let course = void::Course::new();
+        let (m, dir) = course.mouth();
+        self.damage = Damage::default();
+        if let Some(r) = self.renderer.as_mut() {
+            r.set_car(&self.def);
+            r.set_paint(PAINTS[self.paint].1);
+            r.set_void(Some((&course.pts, &course.dirs, void::HALF_W)));
+        }
+        self.place(m, Quat::from_rotation_arc(Vec3::NEG_Z, dir));
+        self.void = Some(VoidRun { course, phase: VoidPhase::Arrive, t: 0.0, pt: 0.0, best: 0, home, cues: 0, milestone: 0 });
+        self.cutscene_starts();
+    }
+
+    /// Put the car back on the road through the void, a little behind the furthest we got.
+    fn void_respawn(&mut self) {
+        let Some(v) = self.void.as_ref() else { return };
+        let i = v.best.saturating_sub(12);
+        let (p, r) = v.course.pose_at(i);
+        self.place(p + Vec3::Y * 0.4, r);
+        self.vehicle.launch(r * Vec3::NEG_Z * 10.0);
+        self.banner("LOST IN SPACE", 1.6, [0.7, 0.45, 1.0, 1.0]);
+    }
+
+    /// Enter / Space / Esc while we come through: straight onto the road.
+    fn skip_void(&mut self) {
+        let Some(v) = self.void.as_mut() else { return };
+        if v.phase == VoidPhase::Arrive && v.pt > 1.0 {
+            v.phase = VoidPhase::Drive;
+            v.pt = 0.0;
+            v.cues = 0;
+            let (p, r) = v.course.pose_at(4);
+            self.place(p, r);
+            self.vehicle.launch(r * Vec3::NEG_Z * 15.0);
+            if let Some(a) = self.audio.as_mut() {
+                a.cine_duck(0.25);
+                a.cine(audio::cine::Clip::Space, 0.8);
+            }
+            self.banner("DRIVE INTO THE CORE", 3.0, [0.55, 0.85, 1.0, 1.0]);
+        }
+    }
+
+    /// Advance the void by `dt`: the white hole, the drive, the fall home.
+    fn void_step(&mut self, dt: f32) -> Option<VoidView> {
+        use audio::cine::Clip;
+        use void::{ARRIVE, LEAVE, SPAT};
+        let st = self.vehicle.state();
+        let v = self.void.as_mut()?;
+        // debris knocks you about, but never wrecks the car out here
+        self.damage.amount = self.damage.amount.min(0.35);
+        v.t += dt;
+        v.pt += dt;
+        v.course.debris_at(v.t, &mut self.void_debris);
+        let mut view = VoidView { cam: None, scale: 1.0, lock: false, fade: 0.0, whiteout: 0.0, bars: 0.0, caption: String::new(), pose: None, hide: false };
+        let mut cue = |v: &mut VoidRun, at: f32, bit: u32| {
+            let due = v.pt >= at && v.cues & (1 << bit) == 0;
+            if due {
+                v.cues |= 1 << bit;
+            }
+            due
+        };
+        let mut sounds: Vec<(Clip, f32)> = Vec::new();
+        let mut duck = None;
+        let mut stop = None;
+        let mut banner = None;
+        let mut respawn = false;
+        let mut done = false;
+        match v.phase {
+            VoidPhase::Arrive => {
+                let t = v.pt;
+                view.lock = true;
+                view.bars = 1.0 - smoothstep(ARRIVE - 0.6, ARRIVE, t);
+                view.fade = 1.0 - smoothstep(0.2, 1.2, t);
+                view.cam = Some(v.course.arrive_camera(t, st.pos));
+                view.caption = "THE OTHER SIDE".into();
+                if t < SPAT {
+                    view.scale = 0.0;
+                    view.hide = true;
+                }
+                if cue(v, 0.0, 0) {
+                    duck = Some(0.7);
+                }
+                if cue(v, 0.8, 1) {
+                    sounds.push((Clip::Portal, 1.0));
+                }
+                if cue(v, 1.0, 2) {
+                    sounds.push((Clip::Space, 0.8));
+                }
+                if cue(v, 1.3, 3) {
+                    sounds.push((Clip::Debris, 0.8));
+                    sounds.push((Clip::Whoosh, 0.7));
+                }
+                if cue(v, SPAT, 4) {
+                    // and out we come
+                    let (m, dir) = v.course.mouth();
+                    self.vehicle.place(m, Quat::from_rotation_arc(Vec3::NEG_Z, dir));
+                    self.vehicle.launch(dir * 32.0 + Vec3::Y * 2.0);
+                    sounds.push((Clip::Whoosh, 1.0));
+                }
+                if t >= ARRIVE {
+                    v.phase = VoidPhase::Drive;
+                    v.pt = 0.0;
+                    v.cues = 0;
+                    duck = Some(0.25);
+                    banner = Some("DRIVE INTO THE CORE");
+                }
+            }
+            VoidPhase::Drive => {
+                if let Some((k, side)) = v.course.nearest(st.pos.x, st.pos.z) {
+                    if side.abs() < void::HALF_W && (st.pos.y - v.course.pts[k].y).abs() < 4.0 {
+                        v.best = v.best.max(k);
+                    }
+                }
+                let floor = v.course.pts[v.best].y;
+                if st.pos.y < floor - void::FALL {
+                    respawn = true;
+                }
+                let left = st.pos.distance(v.course.core());
+                let mark = (left / 500.0) as u32;
+                if mark < v.milestone || v.milestone == 0 {
+                    if v.milestone != 0 {
+                        banner = Some(match mark {
+                            0 => "CORE  < 500 M",
+                            1 => "CORE  1000 M",
+                            2 => "CORE  1500 M",
+                            _ => "CORE  AHEAD",
+                        });
+                    }
+                    v.milestone = mark.max(1);
+                }
+                if left < void::CORE_REACH {
+                    v.phase = VoidPhase::Leave;
+                    v.pt = 0.0;
+                    v.cues = 0;
+                    stop = Some(0.4);
+                    duck = Some(0.9);
+                }
+            }
+            VoidPhase::Leave => {
+                let t = v.pt;
+                view.lock = true;
+                view.scale = 0.0;
+                view.bars = smoothstep(0.0, 0.4, t) * (1.0 - smoothstep(LEAVE - 0.5, LEAVE, t));
+                view.whiteout = if t < 0.6 { smoothstep(0.0, 0.25, t) * 0.8 } else { 0.8 * (1.0 - smoothstep(0.6, 1.4, t)) };
+                let pose = void::descent_pose(v.home, t);
+                view.pose = Some(pose);
+                view.cam = Some(void::descent_camera(v.home, t, pose.0));
+                view.caption = "RETURNING TO THE MAP".into();
+                if cue(v, 0.45, 0) {
+                    sounds.push((Clip::Warp, 1.2));
+                    sounds.push((Clip::Flash, 0.8));
+                }
+                if cue(v, 0.7, 1) {
+                    sounds.push((Clip::Whoosh, 0.7));
+                }
+                if cue(v, LEAVE - 0.6, 2) {
+                    sounds.push((Clip::Outro, 1.0));
+                }
+                if t >= LEAVE {
+                    done = true;
+                }
+            }
+        }
+        let phase = v.phase;
+        let (leave_t, home) = (v.pt, v.home);
+        // the world comes back as we fall through
+        if phase == VoidPhase::Leave && leave_t >= 0.6 {
+            if let Some(r) = self.renderer.as_mut().filter(|r| r.in_void()) {
+                r.set_void(None);
+            }
+        }
+        if let Some(a) = self.audio.as_mut() {
+            if let Some(s) = stop {
+                a.cine_stop(s);
+            }
+            if let Some(d) = duck {
+                a.cine_duck(d);
+            }
+            for (c, g) in sounds {
+                a.cine(c, g);
+            }
+        }
+        if let Some(b) = banner {
+            self.banner(b, 3.0, [0.55, 0.85, 1.0, 1.0]);
+        }
+        if respawn {
+            self.void_respawn();
+        }
+        if done {
+            self.void = None;
+            self.damage = Damage::default();
+            self.place(home.0, home.1);
+            self.vehicle.launch(home.1 * Vec3::NEG_Z * 14.0);
+            if let Some(a) = self.audio.as_mut() {
+                a.cine_duck(0.0);
+            }
+            self.banner("WELCOME BACK", 2.5, [0.55, 0.85, 1.0, 1.0]);
+            return None;
+        }
+        Some(view)
+    }
+
+    /// The demo's driver out in the void: down the middle of the road at a steady lick.
+    fn void_autopilot(&self, s: &VehicleState) -> Option<Input> {
+        let v = self.void.as_ref().filter(|v| v.phase == VoidPhase::Drive)?;
+        let (k, _) = v.course.nearest(s.pos.x, s.pos.z)?;
+        let c = v.course.pts[(k + 6 + (s.vel.length() * 0.3) as usize).min(v.course.pts.len() - 1)];
+        let f = s.rot * Vec3::NEG_Z;
+        let to = (c - s.pos).normalize_or_zero();
+        let steer = (f.cross(to).y * -2.5).clamp(-1.0, 1.0);
+        let fast = s.vel.length() > 26.0;
+        Some(Input { throttle: if fast { 0.0 } else { 0.8 }, brake: 0.0, steer, ..Default::default() })
     }
 
     // ------------------------------------------------------------------ multiplayer
@@ -2883,10 +3164,12 @@ impl Game {
         // a nuclear cutscene runs on real time; the world crawls in slow motion while the warhead
         // arms, and stands still once it has gone off
         let cine = if self.screen == Screen::Playing { self.nuke_step(dt) } else { None };
+        let vv = if self.screen == Screen::Playing && cine.is_none() { self.void_step(dt) } else { None };
         let dt = match &cine {
             Some(f) => dt * f.time_scale,
             None => dt,
         };
+        let dt = dt * vv.as_ref().map_or(1.0, |v| v.scale);
         self.clock += dt;
 
         // ---- driver input: smooth the keyboard into something like a pedal; a pad is already smooth
@@ -2909,17 +3192,17 @@ impl Game {
         self.keys.shift_up = false;
         self.keys.shift_down = false;
         if let Some(d) = &self.demo {
-            input = self.autopilot(&self.vehicle.state(), d);
+            input = self.void_autopilot(&self.vehicle.state()).unwrap_or_else(|| self.autopilot(&self.vehicle.state(), d));
         }
         // a battered car has less power and pulls to one side
         let d = self.damage;
         input.throttle *= 1.0 - 0.4 * smoothstep(0.15, 1.0, d.amount);
         input.steer = (input.steer + d.pull * PULL_STEER * smoothstep(0.2, 1.0, d.amount)).clamp(-1.0, 1.0);
         let in_menu = self.screen != Screen::Playing;
-        if (self.stage.held() && self.mode == GameMode::TimeAttack) || in_menu {
+        if (self.stage.held() && self.mode == GameMode::TimeAttack && self.void.is_none()) || in_menu {
             input = Input { handbrake: 1.0, ..Default::default() };
         }
-        if cine.is_some() {
+        if cine.is_some() || vv.as_ref().is_some_and(|v| v.lock) {
             input = Input::default();
         }
         let horn = horn && !in_menu;
@@ -2927,14 +3210,20 @@ impl Game {
         // ---- physics at 1 kHz
         let solids: Vec<(f32, f32, f32, f32)> = {
             let p = self.vehicle.state().pos;
-            self.world.solids_near(p.x, p.z).copied().collect()
+            match &self.void {
+                Some(v) => v.course.solids_near(&self.void_debris, p),
+                None => self.world.solids_near(p.x, p.z).copied().collect(),
+            }
         };
         let mut rivals = if in_menu { Vec::new() } else { self.solid_rivals() };
         let mut bumps = Vec::new();
         self.acc += dt;
         let mut steps = 0;
         while self.acc >= PHYSICS_DT && steps < 100 {
-            self.vehicle.step(PHYSICS_DT, &input, &self.world);
+            match &self.void {
+                Some(v) => self.vehicle.step(PHYSICS_DT, &input, &v.course),
+                None => self.vehicle.step(PHYSICS_DT, &input, &self.world),
+            }
             self.vehicle.collide(solids.iter());
             for r in rivals.iter_mut() {
                 r.pos += r.vel * PHYSICS_DT;
@@ -2977,7 +3266,7 @@ impl Game {
 
         // ---- tyres mark the ground
         let pos = state.wheels.map(|w| w.pos);
-        if let (Some(last), true) = (self.last_wheels, dt > 0.0) {
+        if let (Some(last), true, true) = (self.last_wheels, dt > 0.0, self.void.is_none()) {
             let f = state.rot * Vec3::NEG_Z;
             for (i, w) in state.wheels.iter().enumerate() {
                 if w.on_ground {
@@ -3076,7 +3365,8 @@ impl Game {
         if self.screen != Screen::Garage && !self.owns(self.car_idx) && self.demo.is_none() {
             self.set_car(self.last_owned);
         }
-        let events = self.stage.update(&self.world, state.pos, state.rot, speed, dt);
+        // out in the void the stage stands still
+        let events = if self.void.is_some() { Vec::new() } else { self.stage.update(&self.world, state.pos, state.rot, speed, dt) };
         // free roam and the menus get no countdown, splits or calls
         let events = if self.mode == GameMode::FreeRoam || self.screen != Screen::Playing { Vec::new() } else { events };
         for e in events {
@@ -3171,6 +3461,9 @@ impl Game {
         } else if let Some(f) = cine.as_ref().filter(|f| !f.game_cam) {
             self.cam_init = true;
             self.nuke_camera(f)
+        } else if let Some((eye, target, fov)) = vv.as_ref().and_then(|v| v.cam) {
+            self.cam_init = true;
+            Camera { eye, target, fov_y_deg: fov }
         } else {
             self.camera(&state, dt)
         };
@@ -3457,6 +3750,39 @@ impl Game {
                 accent: [0.62, 0.35, 1.0],
             });
         }
+        // ---- the void: debris, the white hole, the core, the guide down
+        if let (Some(vv), Some(v)) = (&vv, &self.void) {
+            v.course.puffs(v.t, &self.void_debris, cam.eye, &mut self.nuke_puffs);
+            match v.phase {
+                VoidPhase::Arrive => v.course.arrive_puffs(v.pt, &mut self.nuke_puffs),
+                VoidPhase::Leave => void::descent_puffs(v.home.0, v.pt, &mut self.nuke_puffs),
+                VoidPhase::Drive => {}
+            }
+            nuke_fx.fade = vv.fade;
+            nuke_fx.whiteout = vv.whiteout;
+            nuke_fx.grain = 0.035;
+            nuke_fx.hide_car = vv.hide;
+            if let Some(p) = vv.pose {
+                pulled = Some(p);
+            }
+            if vv.bars > 0.01 {
+                cine_hud = Some(render::hud::CineHud {
+                    bars: vv.bars,
+                    countdown: 0.0,
+                    countdown_a: 0.0,
+                    title: String::new(),
+                    sub: String::new(),
+                    title_a: 0.0,
+                    title_scale: 1.0,
+                    caption: vv.caption.clone(),
+                    caption_a: vv.bars,
+                    skip: v.phase == VoidPhase::Arrive && v.pt > 1.0,
+                    alert: String::new(),
+                    alert_a: 0.0,
+                    accent: [0.35, 0.75, 1.0],
+                });
+            }
+        }
         // frost the game behind the menus, but not where the scene is the point: the title
         // and the garage, where you look at the car
         let blur = match self.screen {
@@ -3465,7 +3791,7 @@ impl Game {
             _ => 1.0,
         };
         if let Some(r) = self.renderer.as_mut() {
-            r.fx = render::SceneFx { rain: self.rain, wet: self.wet, flash: self.flash, lights, inside: inside && cine.is_none(), cam_vel: if self.paused || self.screen != Screen::Playing || cine.is_some() { Vec3::ZERO } else { state.vel }, nuke: nuke_fx };
+            r.fx = render::SceneFx { rain: if self.void.is_some() { 0.0 } else { self.rain }, wet: self.wet, flash: self.flash, lights, inside: inside && cine.is_none(), cam_vel: if self.paused || self.screen != Screen::Playing || cine.is_some() { Vec3::ZERO } else { state.vel }, nuke: nuke_fx };
             std::mem::swap(&mut r.blast, &mut self.nuke_puffs);
             r.hud_mut().cine = cine_hud.clone();
             // the ghost and other players go down the same path
@@ -3486,6 +3812,7 @@ impl Game {
             let hd = r.hud_mut();
             hd.mode = self.hud_mode;
             hd.free_roam = free;
+            hd.void = self.void.as_ref().map(|v| v.course.core().distance(state.pos) - void::CORE_R);
             hd.car_xz = [state.pos.x, state.pos.z];
             hd.fwd = fwd;
             hd.map = map_frame;
@@ -3681,6 +4008,38 @@ impl Game {
                 view = Some((s, cam));
             }
             println!("cutscene at {nt:.2}s ({k} clip frames)");
+        }
+        if let Some(vt) = d.void {
+            self.enter_void();
+            if let Some(k) = d.void_at {
+                let k = k.min(self.void.as_ref().map_or(0, |v| v.course.pts.len() - 2));
+                if let Some(v) = self.void.as_mut() {
+                    v.phase = VoidPhase::Drive;
+                    v.pt = 0.0;
+                    v.cues = 0;
+                    v.t = 30.0;
+                    v.best = k;
+                }
+                let (p, r) = self.void.as_ref().unwrap().course.pose_at(k);
+                self.place(p + Vec3::Y * 0.3, r);
+                self.vehicle.launch(r * Vec3::NEG_Z * 22.0);
+            }
+            if d.void_leave {
+                if let Some(v) = self.void.as_mut() {
+                    v.phase = VoidPhase::Leave;
+                    v.pt = 0.0;
+                    v.cues = 0;
+                }
+            }
+            for _ in 0..(vt * 60.0).round() as i32 {
+                let (s, cam) = self.update(1.0 / 60.0);
+                if let Some(r) = self.renderer.as_mut() {
+                    r.step_effects_dt(&s, 1.0 / 60.0);
+                }
+                view = Some((s, cam));
+            }
+            let p = self.vehicle.state().pos;
+            println!("void {vt:.2}s: {:?} at {p:.0}, core {:.0} m away", self.void.as_ref().map(|v| v.phase), self.void.as_ref().map_or(0.0, |v| v.course.core().distance(p)));
         }
         if d.menu {
             self.paused = true;
@@ -4006,7 +4365,7 @@ fn main() {
             car = Some(a);
             continue;
         }
-        let d = demo.get_or_insert(Demo { updates: false, money: 0, console: None, nuke: None, clip: None, clip_fps: 12.0, secs: 12.0, shot: "shot.png".into(), tod: 0, rain: false, camera: 0, speed: 24.0, weave: 0.0, look: Vec2::ZERO, menu: false, wander: 0.0, quality: None, hud: None, free: false, screen: None, at: None, stage: None, car: None, paint: None, mouse: None, damage: None, tune: None, setting: None, decal: None, detail: None, map: None, waypoint: None, music: false, net: None, server: None });
+        let d = demo.get_or_insert(Demo { updates: false, money: 0, console: None, nuke: None, void: None, void_at: None, void_leave: false, clip: None, clip_fps: 12.0, secs: 12.0, shot: "shot.png".into(), tod: 0, rain: false, camera: 0, speed: 24.0, weave: 0.0, look: Vec2::ZERO, menu: false, wander: 0.0, quality: None, hud: None, free: false, screen: None, at: None, stage: None, car: None, paint: None, mouse: None, damage: None, tune: None, setting: None, decal: None, detail: None, map: None, waypoint: None, music: false, net: None, server: None });
         let mut num = || it.next().and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.0);
         match a.as_str() {
             "--secs" => d.secs = num(),
@@ -4057,6 +4416,9 @@ fn main() {
             "--money" => d.money = num() as u32,
             "--console" => d.console = it.next(),
             "--nuke" => d.nuke = Some(num()),
+            "--void" => d.void = Some(num()),
+            "--void-at" => d.void_at = Some(num() as usize),
+            "--void-leave" => d.void_leave = true,
             "--clip" => d.clip = it.next(),
             "--clip-fps" => d.clip_fps = num().max(1.0),
             _ => {}

@@ -19,6 +19,8 @@ pub enum Kind {
     Glow,
     /// a hard-edged black disc (the black hole)
     Solid,
+    /// a hard lumpy thing, lit (rocks, tree trunks and crowns adrift in the void)
+    Rock,
 }
 
 /// One soft ball (or, stretched, a capsule) of smoke or glow.
@@ -42,15 +44,19 @@ pub struct Puff {
 }
 
 impl Puff {
-    fn glow(pos: Vec3, size: f32, emit: Vec3, seed: f32) -> Puff {
+    pub fn glow(pos: Vec3, size: f32, emit: Vec3, seed: f32) -> Puff {
         Puff { pos, size, alb: Vec3::ZERO, alpha: 0.0, emit, kind: Kind::Glow, open: 1.0, seed, stretch: Vec3::ZERO }
     }
     /// A glowing capsule from `a` to `b`.
-    fn streak(a: Vec3, b: Vec3, size: f32, emit: Vec3, seed: f32) -> Puff {
+    pub fn streak(a: Vec3, b: Vec3, size: f32, emit: Vec3, seed: f32) -> Puff {
         Puff { pos: (a + b) * 0.5, size, alb: Vec3::ZERO, alpha: 0.0, emit, kind: Kind::Glow, open: 1.0, seed, stretch: (b - a) * 0.5 }
     }
-    fn smoke(pos: Vec3, size: f32, alb: Vec3, alpha: f32, emit: Vec3, open: f32, seed: f32) -> Puff {
+    pub fn smoke(pos: Vec3, size: f32, alb: Vec3, alpha: f32, emit: Vec3, open: f32, seed: f32) -> Puff {
         Puff { pos, size, alb, alpha, emit, kind: Kind::Smoke, open, seed, stretch: Vec3::ZERO }
+    }
+    /// A solid lump (stretched along `stretch` if that is not zero).
+    pub fn rock(pos: Vec3, size: f32, alb: Vec3, stretch: Vec3, seed: f32) -> Puff {
+        Puff { pos, size, alb, alpha: 1.0, emit: Vec3::ZERO, kind: Kind::Rock, open: 1.0, seed, stretch }
     }
 }
 
@@ -75,10 +81,10 @@ pub const HOLE: f32 = 29.8;
 pub const PULL: f32 = 37.0;
 /// Swallowed: black.
 pub const BLACK: f32 = 45.5;
-/// The world comes back in a flash of white.
+/// (the old ending: past LENGTH now, the void takes over at black)
 pub const RESTORE: f32 = 48.0;
 /// The whole thing.
-pub const LENGTH: f32 = 49.5;
+pub const LENGTH: f32 = BLACK + 1.0;
 
 /// How high the core floats over the ground once risen, full size.
 const CORE_H: f32 = 140.0;
@@ -714,7 +720,7 @@ pub fn frame(t: f32, site: &Site, bomb: Vec3, bomb_rot: Quat, me: Vec3, me_rot: 
         target: Vec3::ZERO,
         fov: 50.0,
         time_scale: 0.0,
-        bars: smooth(0.0, 0.7, t) * smooth(LENGTH, RESTORE + 0.3, t),
+        bars: smooth(0.0, 0.7, t) * smooth(RESTORE + 1.5, RESTORE + 0.3, t),
         whiteout: 0.0,
         fade: smooth(BLACK - 0.5, BLACK, t) * (1.0 - smooth(RESTORE - 0.01, RESTORE, t)),
         fringe: 0.0,
@@ -928,7 +934,8 @@ mod tests {
         assert!(at(1.0).time_scale < 0.5 && at(10.0).time_scale == 0.0);
         assert!(at(IMPACT + 0.05).whiteout > 0.5);
         assert!(at(33.0).title > 0.9 && at(33.0).lens > 0.9);
-        assert!(at(BLACK + 0.5).fade > 0.95 && at(LENGTH - 0.05).fade < 0.05 && at(LENGTH - 0.05).game_cam);
+        // it ends in the dark: the void takes it from there
+        assert!(at(BLACK + 0.5).fade > 0.95 && at(LENGTH - 0.05).fade > 0.95 && at(LENGTH - 0.05).bars > 0.95);
         // by the time it goes black nothing is left on screen
         assert!(at(BLACK - 0.25).consume > 0.95 && at(PULL).consume == 0.0);
     }

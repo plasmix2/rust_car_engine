@@ -44,6 +44,16 @@ fn fs_blast(in: BOut) -> @location(0) vec4<f32> {
     let p = vec2<f32>(in.uv.x, along);
     let r = length(p);
     if (r > 1.0) { discard; }
+    if (in.uv.w > 2.5) {
+        // a rock (or a tree's trunk or crown): hard, lumpy, lit like a ball
+        let q2 = vec2<f32>(in.uv.x, in.uv.y * in.ext) * 1.7 + vec2<f32>(in.uv.z * 41.0, in.uv.z * 17.0);
+        let n2 = vnoise(q2) * 0.6 + vnoise(q2 * 2.6 + 3.0) * 0.4;
+        let edge = r + (n2 - 0.5) * 0.35;
+        if (edge > 0.97) { discard; }
+        let shade = 0.45 + 0.95 * smoothstep(0.2, 0.8, n2);
+        let rim = smoothstep(0.6, 0.95, edge) * 0.35;
+        return vec4<f32>(in.lit.rgb * shade * (1.0 - rim) + in.emit, 1.0);
+    }
     if (in.uv.w > 1.5) {
         // the black hole: dead black, a thin hot rim where light skims round it
         let rim = smoothstep(0.86, 1.0, r);

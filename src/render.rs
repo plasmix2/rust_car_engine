@@ -27,6 +27,8 @@ mod nature;
 mod town;
 #[path = "render/garage.rs"]
 pub mod garage;
+#[path = "render/voidroad.rs"]
+pub mod voidroad;
 #[path = "render/pics.rs"]
 pub mod pics;
 #[path = "render/truck.rs"]
@@ -467,6 +469,8 @@ pub struct Renderer {
     garage_props: GpuMesh,
     garage_inst: wgpu::Buffer,
     garage: bool,
+    /// the road through the void, while we are out there (the world is not drawn then)
+    void_road: Option<GpuMesh>,
     /// drawing a car picture: no menus or HUD on top
     no_hud: bool,
     decal_tex: wgpu::Texture,
@@ -1112,6 +1116,7 @@ impl Renderer {
             garage_props,
             garage_inst,
             garage: false,
+            void_road: None,
             no_hud: false,
             body_tris,
             decal_tex,
@@ -1184,6 +1189,16 @@ impl Renderer {
         self.config.height = h;
         self.surface.configure(&self.device, &self.config);
         self.rebuild_targets();
+    }
+
+    /// Out in the void: draw this road (centreline `pts`, headings `dirs`, `half` wide) in space
+    /// instead of the stage; `None` brings the stage back.
+    pub fn set_void(&mut self, road: Option<(&[Vec3], &[Vec3], f32)>) {
+        self.void_road = road.map(|(p, d, h)| mesh_to_gpu(&self.device, &voidroad::build(p, d, h), "void road"));
+    }
+
+    pub fn in_void(&self) -> bool {
+        self.void_road.is_some()
     }
 
     /// Show the garage (and none of the stage) around the car, which must then stand in it (see
@@ -1643,6 +1658,12 @@ impl Renderer {
         self.car_mud = (self.car_mud - dt * (0.002 + 0.010 * self.fx.rain) * (0.3 + v.min(30.0) / 30.0)).clamp(0.0, 1.0);
         self.update_wet_and_flaps(s, dt);
         self.update_glass(s, dt);
+        // a road of light in space throws up no dust
+        if self.void_road.is_some() {
+            self.dust.clear();
+            self.stones.clear();
+            return;
+        }
         let back = s.rot * Vec3::Z;
         for w in &s.wheels {
             let rate = (w.slip_speed * 9.0 + (v - 8.0).max(0.0) * 0.8).min(70.0);
@@ -1859,6 +1880,7 @@ impl Renderer {
                 blast::Kind::Smoke => 0.0,
                 blast::Kind::Glow => 1.0,
                 blast::Kind::Solid => 2.0,
+                blast::Kind::Rock => 3.0,
             };
             let half = p.stretch.length();
             if half > 0.01 {
@@ -1905,6 +1927,7 @@ impl Renderer {
         let vp = proj * view;
         // in the garage the "sun" is the bank of ceiling lights, nearly straight overhead
         let in_garage = self.garage;
+        let in_void = self.void_road.is_some() && !in_garage;
         let sun = if in_garage { GARAGE_LIGHT.normalize() } else { self.sun };
         let time = self.start.elapsed().as_secs_f32();
         let look = (cam.target - cam.eye).normalize_or_zero();
@@ -1993,6 +2016,18 @@ impl Renderer {
                 mot: [0.0; 4],
                 // sea.y < 0 marks the garage (sea.zw stay the map size)
                 sea: [crate::world::SEA_LEVEL, -1.0, self.grid.0, self.grid.1],
+                ..globals
+            }
+        } else if in_void {
+            // space: a hard white star for a sun, faint violet light from everywhere else, no weather
+            Globals {
+                sun_color: [2.7, 2.6, 2.5, 0.0],
+                amb_up: [0.16, 0.13, 0.26, 0.0],
+                amb_down: [0.07, 0.05, 0.12, 0.0],
+                wx: [0.0; 4],
+                patch_c: [0.0; 4],
+                // sea.y < -1.5 marks the void
+                sea: [crate::world::SEA_LEVEL, -2.0, self.grid.0, self.grid.1],
                 ..globals
             }
         } else {
@@ -2131,6 +2166,9 @@ impl Renderer {
                 draw(&mut pass, &self.garage_props, &self.garage_inst, 0..1);
                 continue;
             }
+            if in_void {
+                continue;
+            }
             if np > 0 {
                 draw(&mut pass, &self.body, &self.player_inst, 0..np);
                 draw(&mut pass, &self.wheel, &self.player_inst, np..np * 5);
@@ -2178,7 +2216,7 @@ impl Renderer {
                 draw(&mut pass, &self.interior_lite, &self.car_inst, 0..1);
             }
             draw(&mut pass, &self.steering, &self.car_inst, 5..6);
-            if self.night() > 0.3 && !in_garage {
+            if self.night() > 0.3 && !in_garage && !in_void {
                 draw(&mut pass, &self.lightpod, &self.car_inst, 0..1);
             }
             draw(&mut pass, &self.wheel, &self.car_inst, 1..5);
@@ -2198,6 +2236,10 @@ impl Renderer {
             if in_garage {
                 // the rest of this pass is the outside world
             } else {
+            if let (true, Some(road)) = (in_void, &self.void_road) {
+                draw(&mut pass, road, &self.garage_inst, 0..1);
+            }
+            if !in_void {
             draw(&mut pass, &self.post, &self.posts.0, 0..self.posts.1);
             draw(&mut pass, &self.gate, &self.gates.0, 0..self.gates.1);
             draw(&mut pass, &self.structures, &self.world_inst.0, 0..self.world_inst.1);
@@ -2238,6 +2280,7 @@ impl Renderer {
                 let d = c.distance(cam.eye) - r;
                 let lod = if d < 120.0 { 0 } else if d < 380.0 { 1 } else { 2 };
                 pass.draw_indexed(self.terrain_lods[lod].clone(), *base, 0..1);
+            }
             }
 
             // sky last: the depth test skips every pixel already covered

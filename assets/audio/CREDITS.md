@@ -112,6 +112,12 @@ Saved as 44.1 kHz stereo Ogg Vorbis, loudness-normalised.
 (its big hit lands on the rocket's impact); `outro.ogg` is Part I from 142.5 s to 150.5 s. Both faded and
 normalised. The game's credits must keep this attribution.
 
+`nuke/space.ogg` (the drive through space after the black hole) is **"Orbital Colossus"** by
+**Matthew Pablo** ([matthewpablo.com](http://www.matthewpablo.com)), from
+[OpenGameArt](https://opengameart.org/content/space-boss-battle-theme), licensed
+[CC-BY 3.0](https://creativecommons.org/licenses/by/3.0/). The whole track with a short fade-in,
+normalised. The game's credits must keep this attribution.
+
 ### Effects
 
 All from [Freesound](https://freesound.org), released under

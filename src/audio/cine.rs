@@ -48,8 +48,10 @@ pub enum Clip {
     Warp,
     /// the closing chord as the world comes back
     Outro,
+    /// the space run's soundtrack
+    Space,
 }
-pub const CLIPS: [(Clip, &str); 21] = [
+pub const CLIPS: [(Clip, &str); 22] = [
     (Clip::Music, "music"),
     (Clip::Riser, "riser"),
     (Clip::Beep, "beep"),
@@ -71,6 +73,7 @@ pub const CLIPS: [(Clip, &str); 21] = [
     (Clip::Void, "void"),
     (Clip::Warp, "warp"),
     (Clip::Outro, "outro"),
+    (Clip::Space, "space"),
 ];
 impl Clip {
     pub fn from_u8(i: u8) -> Option<Clip> {
@@ -156,7 +159,7 @@ impl Player {
             return;
         }
         // a new scene starts at full level
-        if c == Clip::Music || c == Clip::Riser || c == Clip::Outro {
+        if c == Clip::Music || c == Clip::Riser || c == Clip::Outro || c == Clip::Space || self.level <= 0.0 {
             self.level = 1.0;
             self.fade_rate = 0.0;
         }
