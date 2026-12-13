@@ -576,7 +576,7 @@ impl Game {
             stage_idx = i % stages::STAGES.len();
         }
         let sd = &stages::STAGES[stage_idx];
-        let world = World::generate_with(sd.seed, sd.layout());
+        let world = sd.world();
         let (spawn_pos, spawn_rot) = world.spawn();
         let mut vehicle = sim::Vehicle::new(&def, spawn_pos);
         vehicle.place(spawn_pos, spawn_rot);
@@ -586,7 +586,7 @@ impl Game {
         let previews = stages::STAGES
             .iter()
             .map(|st| {
-                let (pts, len) = world::track_outline(st.seed, st.shape, 160);
+                let (pts, len) = st.outline(160);
                 let (mut lo, mut hi) = (Vec2::splat(f32::MAX), Vec2::splat(f32::MIN));
                 for p in &pts {
                     lo = lo.min(*p);
@@ -672,7 +672,7 @@ impl Game {
             demo,
             quit: false,
             screen: Screen::Title,
-            mode: GameMode::TimeAttack,
+            mode: if sd.open { GameMode::FreeRoam } else { GameMode::TimeAttack },
             hud_mode: HudMode::Minimal,
             preset: Preset::default_for_build(),
             home_sel: 0,
@@ -946,7 +946,13 @@ impl Game {
     /// Put the car on the line and start the chosen mode.
     /// Put the car back on the road where it left it, for a time penalty.
     fn recover(&mut self) {
-        let (p, r) = self.world.pose_at(self.stage.idx);
+        // roaming the open world: back onto whichever road is nearest, not the highway's lap
+        let (p, r) = if self.world.open() && self.mode == GameMode::FreeRoam {
+            let st = self.vehicle.state();
+            self.world.nearest_road_pose(st.pos, st.rot * -Vec3::Z)
+        } else {
+            self.world.pose_at(self.stage.idx)
+        };
         self.place(p, r);
         self.damage.stuck = 0.0;
         if self.mode == GameMode::TimeAttack && self.stage.running() {
@@ -1257,7 +1263,11 @@ impl Game {
             r.show_loading(&format!("GENERATING {}", sd.name), 0.02);
         }
         self.stage_idx = i;
-        self.world = World::generate_with(sd.seed, sd.layout());
+        self.world = sd.world();
+        // the open world is for roaming; a lap of its highway is still there in Time Attack
+        if sd.open {
+            self.mode = GameMode::FreeRoam;
+        }
         let (p, r) = self.world.spawn();
         self.vehicle.place(p, r);
         self.damage = Damage::default();
@@ -1290,7 +1300,7 @@ impl Game {
         let tx = self.map_jobs.0.clone();
         std::thread::spawn(move || {
             let sd = &stages::STAGES[i];
-            let w = World::generate_with(sd.seed, sd.layout());
+            let w = sd.world();
             let _ = tx.send((i, map::MapData::build(&w, &[], sd.name)));
         });
     }
@@ -1306,7 +1316,16 @@ impl Game {
         r.set_controls_visible(false);
         r.set_tod(self.tod);
         r.set_paint(PAINTS[self.paint].1);
-        r.hud_mut().track = self.world.centerline.iter().step_by(2).map(|p| [p.x, p.z]).collect();
+        // every road, each broken off from the next by a gap (NaN) so they are not joined up
+        let mut track: Vec<[f32; 2]> = self.world.centerline.iter().step_by(2).map(|p| [p.x, p.z]).collect();
+        for road in &self.world.roads {
+            track.push([f32::NAN; 2]);
+            track.extend(road.pts.iter().step_by(2).map(|p| [p.x, p.z]));
+            if road.closed {
+                track.push([road.pts[0].x, road.pts[0].z]);
+            }
+        }
+        r.hud_mut().track = track;
         self.renderer = Some(r);
         self.last = Instant::now();
     }
@@ -2444,6 +2463,7 @@ impl Game {
                         mud: st.mud_share(),
                         snow: st.snow,
                         sea: st.land.sea > 0.0,
+                        open: st.open,
                         best: best.map(render::hud::fmt_time),
                         outline: outline.clone(),
                         map: self.stage_maps[i].clone(),

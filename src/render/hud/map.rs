@@ -115,7 +115,7 @@ pub fn draw(b: &mut HudBuilder, hits: &mut Vec<([f32; 4], Hit)>, hover: Option<H
     b.rect(0.0, 0.0, w, h, fa(bg));
     {
         let gn = map::GRID as isize + 1;
-        let he = crate::world::HALF_EXTENT;
+        let he = d.half;
         // coarser cells when zoomed out, so a cell is never much under 7 px
         let mut stride = 1isize;
         while d.cell * stride as f32 * z < 7.0 && stride < 16 {
@@ -218,9 +218,22 @@ pub fn draw(b: &mut HudBuilder, hits: &mut Vec<([f32; 4], Hit)>, hover: Option<H
         }
     }
 
+    // ---------------- the open world's other roads ----------------
+    for (pts, half, ms) in &d.extra {
+        let w = (2.0 * half * z).max(3.5 * u);
+        for (width, col) in [(w + 4.0 * u, fa([0.05, 0.05, 0.06, 0.85])), (w, fa(surf_col(*ms)))] {
+            for pair in pts.windows(2) {
+                let (a, c) = (sp(pair[0]), sp(pair[1]));
+                if visible(a, width + 20.0) || visible(c, width + 20.0) {
+                    seg(b, a, c, width, col);
+                }
+            }
+        }
+    }
+
     // ---------------- the road ----------------
     let n = d.road.len();
-    let road_w = (2.0 * crate::world::ROAD_HALF_WIDTH * z).max(4.5 * u);
+    let road_w = (2.0 * d.road_half * z).max(4.5 * u);
     let on_screen: Vec<bool> = (0..n).map(|i| visible(sp(d.road[i]), road_w + 20.0)).collect();
     let pass = |b: &mut HudBuilder, width: f32, col: &dyn Fn(usize) -> Col| {
         for i in 0..n {
@@ -338,6 +351,14 @@ pub fn draw(b: &mut HudBuilder, hits: &mut Vec<([f32; 4], Hit)>, hover: Option<H
             b.disc(p.x, p.y, r + 1.5 * u, fa([0.0, 0.0, 0.0, 0.65]));
             b.disc(p.x, p.y, r, fa(sev_col(sev)));
             b.text(p.x, p.y, 13.0 * u, &sev.to_string(), fa([0.05, 0.05, 0.05, 1.0]), Align::Center, true, 0.08);
+        }
+    }
+
+    // ---------------- place names ----------------
+    for (name, at) in &d.places {
+        let s = sp(*at);
+        if visible(s, 120.0 * u) {
+            st(b, s.x, s.y, 17.0 * u, name, fa(TEXT), Align::Center, false, 0.12, u);
         }
     }
 

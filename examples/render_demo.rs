@@ -54,12 +54,20 @@ struct Args {
     crash: Vec<(f32, String)>,
 }
 
+/// `--road K`: on the open world, drive road K (1 = the first of `World::roads`) instead of the
+/// highway round the island.
+static ROAD: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 fn fake_state(def: &car_def::CarDef, world: &world::World, t: f32) -> VehicleState {
     use common::Ground;
     let speed = 22.0f32;
-    let n = world.centerline.len();
-    let u = t * speed / world.length * n as f32;
-    let at = |u: f32| world.centerline[u as usize % n].lerp(world.centerline[(u as usize + 1) % n], u.fract());
+    let road = ROAD.load(std::sync::atomic::Ordering::Relaxed);
+    let line: &[Vec3] = if road == 0 { &world.centerline } else { &world.roads[road - 1].pts };
+    let n = line.len();
+    let length = if road == 0 { world.length } else { n as f32 * 2.0 };
+    let u = t * speed / length * n as f32;
+    let u = if road == 0 { u } else { u.min(n as f32 - 4.0) };
+    let at = |u: f32| line[u as usize % n].lerp(line[(u as usize + 1) % n], u.fract());
     let (a, b) = (at(u), at(u + 2.0));
     let vel_dir = (b - a).normalize();
     let yaw = (-vel_dir.x).atan2(-vel_dir.z) + 0.12;
@@ -110,6 +118,8 @@ fn camera(view: &str, s: &VehicleState, t: f32, def: &car_def::CarDef) -> Camera
         "front" => (c + fwd * 6.0 + right * 2.5 + Vec3::Y * 1.0, c),
         "top" => (c + Vec3::Y * 30.0 + Vec3::Z * 0.01, c),
         "aerial" => (c - fwd * 70.0 + right * 20.0 + Vec3::Y * 45.0, c + fwd * 60.0),
+        "high" => (c - fwd * 260.0 + right * 90.0 + Vec3::Y * 190.0, c + fwd * 120.0),
+        "sky" => (Vec3::new(c.x * 0.2 - fwd.x * 2200.0, 2100.0, c.z * 0.2 - fwd.z * 2200.0), Vec3::new(c.x * 0.2, 0.0, c.z * 0.2)),
         "close" => (c + right * 2.6 - fwd * 1.2 + Vec3::Y * 0.9, c - fwd * 0.4),
         "cockpit" => {
             let e = c + s.rot * render::driver_eye(def);
@@ -259,6 +269,7 @@ fn main() {
             }
             "--mud" => a.mud = it.next().and_then(|v| v.parse().ok()).unwrap_or(0.6),
             "--stage" => a.stage = it.next(),
+            "--road" => ROAD.store(it.next().and_then(|v| v.parse().ok()).unwrap_or(0), std::sync::atomic::Ordering::Relaxed),
             "--tod" => a.tod = it.next().and_then(|v| v.parse().ok()),
             "--view" => a.view = it.next().unwrap_or_default(),
             "--preset" => a.preset = it.next(),
@@ -276,7 +287,7 @@ fn main() {
     let world = match a.stage.clone() {
         Some(id) => {
             let st = stages::STAGES.iter().find(|s| s.id == id).expect("no such stage");
-            let w = world::World::generate_with(st.seed, st.layout());
+            let w = st.world();
             // the stage's own time of day and weather, unless --tod says otherwise
             a.tod = a.tod.or(Some(st.tod));
             a.rain = st.rain;
@@ -289,6 +300,15 @@ fn main() {
             }
             for t in &w.tunnels {
                 println!("tunnel at --t {:.1}", (t.start as f32 - 12.0) * w.length / w.centerline.len() as f32 / 22.0);
+            }
+            // the open world's roads and towns
+            for (k, r) in w.roads.iter().enumerate() {
+                println!("--road {} is {:?}, {:.1} km, --t up to {:.0}", k + 1, r.kind, r.pts.len() as f32 * 2.0 / 1000.0, r.pts.len() as f32 * 2.0 / 22.0);
+            }
+            for t in &w.towns {
+                let n = w.centerline.len();
+                let (i, d) = w.centerline.iter().enumerate().map(|(i, p)| (i, glam::Vec2::new(p.x, p.z).distance(t.pos))).min_by(|a, b| a.1.total_cmp(&b.1)).unwrap();
+                println!("{} is {:.0} m from the highway at --t {:.1}", t.name, d, (i as f32 - 12.0) * w.length / n as f32 / 22.0);
             }
             // and where the road runs closest to the sea
             if w.coast.is_some() {

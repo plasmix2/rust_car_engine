@@ -819,7 +819,7 @@ impl Hud {
                 };
                 // the land, painted as on the stage map and turned to the car's heading
                 if let Some(md) = mini.as_deref() {
-                    let he = crate::world::HALF_EXTENT;
+                    let he = md.half;
                     let gn = crate::map::GRID + 1;
                     let stride = if md.cell * k < 3.5 * u { 2isize } else { 1 };
                     let cs = md.cell * stride as f32;

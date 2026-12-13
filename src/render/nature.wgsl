@@ -15,7 +15,8 @@ fn vs_terrain(@location(0) pos: vec3<f32>, @location(1) nxz: vec2<f32>) -> TOut 
 }
 
 fn base_h(p: vec2<f32>) -> f32 {
-    let q = clamp(p + 700.0, vec2<f32>(0.0), vec2<f32>(1399.99));
+    // grid units: g.sea.z is half the width of the map, g.sea.w the grid spacing
+    let q = clamp((p + g.sea.z) / g.sea.w, vec2<f32>(0.0), vec2<f32>(2.0 * g.sea.z / g.sea.w - 0.01));
     let i = vec2<i32>(floor(q));
     let f = fract(q);
     let a = mix(textureLoad(base_tex, i, 0).r, textureLoad(base_tex, i + vec2<i32>(1, 0), 0).r, f.x);
@@ -72,7 +73,7 @@ fn shade_ground(in: TOut) -> vec4<f32> {
     let toeye = g.eye.xyz - in.wpos;
     let dist = length(toeye);
     let V = toeye / dist;
-    let gt4 = textureSample(ground_tex, lin_samp, (p + 700.5) / 1401.0);
+    let gt4 = textureSample(ground_tex, lin_samp, (p + g.sea.z + 0.5 * g.sea.w) / (2.0 * g.sea.z + g.sea.w));
     let gt = gt4.rgb;
     let snow = g.shadow_c.w;
     let d = gt.r * 12.75;

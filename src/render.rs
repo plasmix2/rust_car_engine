@@ -21,6 +21,8 @@ pub mod car;
 pub mod hud;
 #[path = "render/nature.rs"]
 mod nature;
+#[path = "render/town.rs"]
+mod town;
 #[path = "render/pics.rs"]
 pub mod pics;
 #[path = "render/truck.rs"]
@@ -338,6 +340,8 @@ pub struct Renderer {
     snow: f32,
     /// 1 on a stage by the sea
     sea: f32,
+    /// half the width of the map and its grid spacing, for the shaders
+    grid: (f32, f32),
     rng: u32,
     car_inst: wgpu::Buffer,
     /// other players: MAX_OTHERS bodies, then 4 wheels each
@@ -563,7 +567,7 @@ impl Renderer {
         let rut_px = (RUT_SLOTS * crate::deform::TILE) as u32;
         let rut_tex = blank("ruts", rut_px, rut_px, wgpu::TextureFormat::Rg16Float);
         let rut_view = rut_tex.create_view(&Default::default());
-        let gn = crate::world::N as u32;
+        let gn = world.grid_n() as u32;
         let base_view = tex("base height", gn, gn, wgpu::TextureFormat::R32Float, bytemuck::cast_slice(world.height_grid()));
         let ground_view = tex("ground map", gn, gn, wgpu::TextureFormat::Rgba8Unorm, &nature::build_ground_map(world, sun));
         // the two common sizes exist up front so quality can change without rebuilding anything big;
@@ -899,7 +903,7 @@ impl Renderer {
             tod: 0,
             sky_tex,
             rut_tex,
-            rut_owner: vec![(-1, -1); RUT_SLOTS * RUT_SLOTS],
+            rut_owner: vec![(i32::MIN, i32::MIN); RUT_SLOTS * RUT_SLOTS],
             patch,
             front_z: -car.body.cg_to_front_axle + car.body.wheelbase * 0.5 - car.body.size[2] * 0.5,
             sun,
@@ -912,6 +916,7 @@ impl Renderer {
             car_mud: 0.0,
             snow: world.snow as u8 as f32,
             sea: world.coast.is_some() as u8 as f32,
+            grid: (world.half(), world.grid_cell()),
             stones: Vec::new(),
             stone,
             stone_inst,
@@ -1070,11 +1075,11 @@ impl Renderer {
 
     /// Copy changed tyre ruts around `centre` to the GPU. Call once per frame.
     pub fn sync_ground(&mut self, d: &mut crate::deform::Deform, centre: Vec3) {
-        use crate::deform::{SIDE, TILE, TILE_M};
-        let tc = |v: f32| ((v + crate::world::HALF_EXTENT) / TILE_M).floor() as i32;
+        use crate::deform::{ORIGIN, TILE, TILE_M};
+        let tc = |v: f32| ((v + ORIGIN) / TILE_M).floor() as i32;
         let half = RUT_SLOTS as i32 / 2;
         let (cx, cz) = (tc(centre.x), tc(centre.z));
-        let dirty: std::collections::HashSet<(i32, i32)> = d.dirty.drain(..).map(|(x, z)| (x as i32, z as i32)).collect();
+        let dirty: std::collections::HashSet<(i32, i32)> = d.dirty.drain(..).collect();
         for tz in cz - half..cz + half {
             for tx in cx - half..cx + half {
                 let (sx, sz) = (tx.rem_euclid(RUT_SLOTS as i32) as usize, tz.rem_euclid(RUT_SLOTS as i32) as usize);
@@ -1083,8 +1088,7 @@ impl Renderer {
                     continue;
                 }
                 *owner = (tx, tz);
-                let inside = tx >= 0 && tz >= 0 && (tx as usize) < SIDE && (tz as usize) < SIDE;
-                let px: Vec<[u16; 2]> = match if inside { d.tile(tx as usize, tz as usize) } else { None } {
+                let px: Vec<[u16; 2]> = match d.tile(tx, tz) {
                     Some(t) => t.px.iter().map(|p| [nature::f16s(p[0]), nature::f16s(p[1])]).collect(),
                     None => vec![[0; 2]; TILE * TILE],
                 };
@@ -1597,7 +1601,7 @@ impl Renderer {
             mot: [fx.cam_vel.x, fx.cam_vel.y, fx.cam_vel.z, ((fx.cam_vel.length() - 18.0) / 30.0).clamp(0.0, 1.0)],
             qual: [1.0 / self.quality.shadow_px as f32, if !self.quality.shadows { -1.0 } else { self.quality.wide_pcf as u8 as f32 }, self.quality.shafts as u8 as f32, self.quality.speed_blur as u8 as f32],
             qual2: [self.quality.view, self.quality.soft_shadows as u8 as f32, self.scale, self.quality.bloom_boost as u8 as f32],
-            sea: [crate::world::SEA_LEVEL, self.sea, 0.0, 0.0],
+            sea: [crate::world::SEA_LEVEL, self.sea, self.grid.0, self.grid.1],
             glass: self.glass_state.map(|g| [g.origin.x, g.origin.y, g.origin.z, g.crack]),
         };
         self.queue.write_buffer(&self.globals_buf, 0, bytemuck::bytes_of(&globals));

@@ -170,6 +170,13 @@ impl Stage {
         if d2(me + best) < 60.0f32.powi(2) {
             self.idx = (me + best).rem_euclid(n) as usize;
             self.done += best;
+        } else if w.open() {
+            // roaming the open world, the car can join the highway anywhere: follow it there, but
+            // a lap only counts the highway driven (no short cuts across the island)
+            if let Some(i) = (0..n).filter(|&i| d2(i) < 40.0f32.powi(2)).min_by(|a, b| d2(*a).total_cmp(&d2(*b))) {
+                self.idx = i as usize;
+                self.seek_note();
+            }
         }
 
         if self.running {

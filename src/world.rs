@@ -70,6 +70,9 @@ impl Default for Land {
     }
 }
 
+#[path = "island.rs"]
+pub mod island;
+
 /// Height of the sea's surface.
 pub const SEA_LEVEL: f32 = 2.0;
 /// How far below the sea the bed goes at its deepest.
@@ -85,6 +88,8 @@ pub struct Coast {
     /// 0..1 how open to the sea each bearing is
     open: Vec<f32>,
     seed: u32,
+    /// the land rises to a rim round the edge of the map (on a stage), which sinks on the sea side
+    rimmed: bool,
 }
 
 impl Coast {
@@ -120,7 +125,7 @@ impl Coast {
                 r + (2400.0 - r) * (1.0 - open)
             })
             .collect();
-        Coast { shore, open: open_at, seed }
+        Coast { shore, open: open_at, seed, rimmed: true }
     }
 
     /// Distance of the shore from the middle of the map at this bearing.
@@ -150,7 +155,7 @@ impl Coast {
     /// straight in.
     fn shape(&self, h: f32, x: f32, z: f32) -> f32 {
         // the hills round the edge of the map sink away on the side facing the sea
-        let h = h - rim(x.hypot(z)) * Self::lerp_bins(&self.open, z.atan2(x));
+        let h = if self.rimmed { h - rim(x.hypot(z)) * Self::lerp_bins(&self.open, z.atan2(x)) } else { h };
         let (d, cliff) = self.place(x, z);
         if d < -320.0 {
             return h;
@@ -394,6 +399,61 @@ pub struct World {
     pub length: f32,
     /// the open sea, on coastal stages
     pub coast: Option<Coast>,
+    /// vertices per side of the grids, half the width of the map (m) and the grid spacing (m):
+    /// [`N`], [`HALF_EXTENT`] and [`CELL`] on a stage, bigger and coarser on the open world
+    n: usize,
+    half: f32,
+    cell: f32,
+    /// the open world: roads besides the main loop, towns and buildings (empty on a stage)
+    pub roads: Vec<Road>,
+    pub towns: Vec<Town>,
+    pub buildings: Vec<Building>,
+}
+
+/// A road of the open world other than the main loop (`centerline`).
+#[derive(Clone, Debug)]
+pub struct Road {
+    /// centreline, about 2 m apart
+    pub pts: Vec<Vec3>,
+    /// half the width of the surface (m)
+    pub half: f32,
+    pub kind: RoadKind,
+    /// joins back onto its own start
+    pub closed: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RoadKind {
+    /// four lanes, two each way, with a hard shoulder
+    Highway,
+    /// two-lane tarmac
+    Main,
+    /// narrow tarmac lane through a town
+    Street,
+    /// gravel track
+    Dirt,
+}
+
+/// A named place on the open world.
+#[derive(Clone, Debug)]
+pub struct Town {
+    pub name: &'static str,
+    pub pos: Vec2,
+    pub radius: f32,
+}
+
+/// A building: a box with a pitched or flat roof.
+#[derive(Clone, Copy, Debug)]
+pub struct Building {
+    /// centre of the footprint, at ground level (the lowest corner)
+    pub pos: Vec3,
+    /// half sizes across (x) and along (z) the footprint, and wall height
+    pub size: Vec3,
+    pub yaw: f32,
+    /// 0 house, 1 shop / flat roof, 2 warehouse, 3 tower block, 4 barn, 5 lighthouse, 6 radio mast
+    pub kind: u8,
+    /// colour of the walls
+    pub color: [f32; 3],
 }
 
 // ------------------------------------------------------------------------------------------ noise
@@ -764,7 +824,7 @@ impl World {
         }
 
         // ---- 4. trees -----------------------------------------------------------------------------
-        let mut w = World { heights, surf, asphalt, mud, snow: layout.snow, grip, road_dist: dist.clone(), centerline, trees: Vec::new(), rocks: Vec::new(), solid: Default::default(), deform: crate::deform::Deform::new(), rivers: rivers.clone(), bridges: Vec::new(), tunnels: Vec::new(), water: Vec::new(), jumps, wet: 0.0, length, coast: coast.clone() };
+        let mut w = World { heights, surf, asphalt, mud, snow: layout.snow, grip, road_dist: dist.clone(), centerline, trees: Vec::new(), rocks: Vec::new(), solid: Default::default(), deform: crate::deform::Deform::new(), rivers: rivers.clone(), bridges: Vec::new(), tunnels: Vec::new(), water: Vec::new(), jumps, wet: 0.0, length, coast: coast.clone(), n: N, half: HALF_EXTENT, cell: CELL, roads: Vec::new(), towns: Vec::new(), buildings: Vec::new() };
         // bridge decks follow the road over the gorge, a little past each bank
         for &(st, len) in &spans {
             let deck: Vec<Vec3> = (0..len + 6).map(|o| w.centerline[(st + n_pts + o - 3) % n_pts]).collect();
@@ -1004,7 +1064,31 @@ impl World {
         (Vec3::new(a.x, a.y + 0.8, a.z), Quat::from_rotation_y(yaw))
     }
 
-    /// Raw grids for the renderer. Index = j * N + i (j along z, i along x).
+    /// Vertices per side of the grids.
+    pub fn grid_n(&self) -> usize {
+        self.n
+    }
+    /// Half the width of the map (m): the grids run from -half to +half on x and z.
+    pub fn half(&self) -> f32 {
+        self.half
+    }
+    /// Grid spacing (m).
+    pub fn grid_cell(&self) -> f32 {
+        self.cell
+    }
+    /// Grid index nearest a point.
+    pub fn grid_index(&self, x: f32, z: f32) -> usize {
+        let lim = (self.n - 1) as f32;
+        let i = ((x + self.half) / self.cell).round().clamp(0.0, lim) as usize;
+        let j = ((z + self.half) / self.cell).round().clamp(0.0, lim) as usize;
+        j * self.n + i
+    }
+    /// Is this the open world rather than a stage?
+    pub fn open(&self) -> bool {
+        !self.towns.is_empty()
+    }
+
+    /// Raw grids for the renderer. Index = j * grid_n() + i (j along z, i along x).
     pub fn height_grid(&self) -> &[f32] { &self.heights }
     pub fn surface_grid(&self) -> &[u8] { &self.surf }
     pub fn asphalt_grid(&self) -> &[f32] { &self.asphalt }
@@ -1014,17 +1098,17 @@ impl World {
 
     #[inline]
     fn cell(&self, x: f32, z: f32) -> (usize, f32, f32) {
-        let fx = ((x + HALF_EXTENT) / CELL).clamp(0.0, (N - 1) as f32 - 1e-3);
-        let fz = ((z + HALF_EXTENT) / CELL).clamp(0.0, (N - 1) as f32 - 1e-3);
+        let fx = ((x + self.half) / self.cell).clamp(0.0, (self.n - 1) as f32 - 1e-3);
+        let fz = ((z + self.half) / self.cell).clamp(0.0, (self.n - 1) as f32 - 1e-3);
         let (ix, iz) = (fx as usize, fz as usize);
-        (iz * N + ix, fx - ix as f32, fz - iz as f32)
+        (iz * self.n + ix, fx - ix as f32, fz - iz as f32)
     }
 
     pub fn height(&self, x: f32, z: f32) -> f32 {
         let (i, u, v) = self.cell(x, z);
-        let h = &self.heights;
+        let (h, n) = (&self.heights, self.n);
         let a = h[i] + (h[i + 1] - h[i]) * u;
-        let b = h[i + N] + (h[i + N + 1] - h[i + N]) * u;
+        let b = h[i + n] + (h[i + n + 1] - h[i + n]) * u;
         a + (b - a) * v
     }
 }
@@ -1045,9 +1129,9 @@ impl Ground for World {
             return Vec3::new(-dx / (2.0 * E), 1.0, -dz / (2.0 * E)).normalize();
         }
         let (i, u, v) = self.cell(x, z);
-        let h = &self.heights;
-        let dx = ((h[i + 1] - h[i]) * (1.0 - v) + (h[i + N + 1] - h[i + N]) * v) / CELL;
-        let dz = ((h[i + N] - h[i]) * (1.0 - u) + (h[i + N + 1] - h[i + 1]) * u) / CELL;
+        let (h, n) = (&self.heights, self.n);
+        let dx = ((h[i + 1] - h[i]) * (1.0 - v) + (h[i + n + 1] - h[i + n]) * v) / self.cell;
+        let dz = ((h[i + n] - h[i]) * (1.0 - u) + (h[i + n + 1] - h[i + 1]) * u) / self.cell;
         // slope of any rut under the tyre, gentled so it tugs at the wheel rather than tripping it
         const E: f32 = 0.16;
         let d = &self.deform;
@@ -1061,7 +1145,7 @@ impl Ground for World {
             return SURF_ASPHALT;
         }
         let (i, u, v) = self.cell(x, z);
-        self.surf[i + (u > 0.5) as usize + if v > 0.5 { N } else { 0 }]
+        self.surf[i + (u > 0.5) as usize + if v > 0.5 { self.n } else { 0 }]
     }
 
     fn drag(&self, x: f32, z: f32) -> f32 {
@@ -1083,9 +1167,9 @@ impl Ground for World {
             return 0.9 * (1.0 - 0.17 * self.wet);
         }
         let (i, u, v) = self.cell(x, z);
-        let g = &self.grip;
+        let (g, n) = (&self.grip, self.n);
         let a = g[i] + (g[i + 1] - g[i]) * u;
-        let b = g[i + N] + (g[i + N + 1] - g[i + N]) * u;
+        let b = g[i + n] + (g[i + n + 1] - g[i + n]) * u;
         // a swept line grips better than loose stones; rain takes grip away
         (a + (b - a) * v) * (1.0 + 0.10 * self.deform.swept(x, z)) * (1.0 - 0.17 * self.wet)
     }
@@ -1098,7 +1182,7 @@ mod tests {
     /// Every stage on the menu generates a drivable road.
     #[test]
     fn all_stages_are_drivable() {
-        for st in crate::stages::STAGES.iter() {
+        for st in crate::stages::STAGES.iter().filter(|s| !s.open) {
             let w = World::generate_with(st.seed, st.layout());
             let n = w.centerline.len();
             let (mut max_grade, mut min_radius) = (0.0f32, f32::MAX);
@@ -1151,7 +1235,7 @@ mod tests {
     /// car that drives in.
     #[test]
     fn coastal_roads_run_by_the_sea() {
-        for st in crate::stages::STAGES.iter().filter(|s| s.land.sea > 0.0) {
+        for st in crate::stages::STAGES.iter().filter(|s| s.land.sea > 0.0 && !s.open) {
             let w = World::generate_with(st.seed, st.layout());
             assert!(w.coast.is_some());
             let n = w.centerline.len();
