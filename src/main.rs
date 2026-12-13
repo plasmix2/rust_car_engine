@@ -240,6 +240,11 @@ struct Settings {
     wheel: Option<wheel::WheelCfg>,
     /// show what Spotify / the music app is playing
     music: Option<bool>,
+    /// prize money in the bank
+    money: Option<u32>,
+    /// cars bought in the garage (file names without .toml); free cars are always owned
+    #[serde(default)]
+    owned: Vec<String>,
 }
 
 fn settings_path() -> Option<PathBuf> {
@@ -285,6 +290,8 @@ struct Demo {
     waypoint: Option<f32>,
     /// pretend a song is playing (to screenshot the music card)
     music: bool,
+    /// prize money to show
+    money: u32,
 }
 
 fn smoothstep(a: f32, b: f32, x: f32) -> f32 {
@@ -436,6 +443,13 @@ struct Game {
     map_data: Option<Arc<map::MapData>>,
     /// where the car has been on this stage (x, z), for the map
     trail: Vec<[f32; 2]>,
+    /// prize money, and the cars bought with it (file stems)
+    money: u32,
+    owned: std::collections::BTreeSet<String>,
+    /// the last car driven that we own: the garage falls back to it after looking at one for sale
+    last_owned: usize,
+    /// metres driven in free roam towards the next payout
+    roam_m: f32,
 }
 
 /// Name and details from a car's name, e.g. "Apex Coupe (RWD, 1350 kg)" -> ("Apex Coupe", "RWD, 1350 kg").
@@ -469,6 +483,20 @@ fn load_cars(first: &str, def: &CarDef) -> (Vec<(String, CarDef)>, usize) {
     (out, idx)
 }
 
+/// Free cars, and the ones bought, can be driven.
+fn owns(cars: &[(String, CarDef)], owned: &std::collections::BTreeSet<String>, i: usize) -> bool {
+    cars.get(i).is_some_and(|(p, d)| d.price == 0 || std::path::Path::new(p).file_stem().is_some_and(|s| owned.contains(&*s.to_string_lossy())))
+}
+
+/// Prize for finishing a timed run: by the stage's length, half as much again for a new best.
+fn stage_prize(len_m: f32, record: bool) -> u32 {
+    let base = (len_m / 1000.0 * 250.0).max(200.0);
+    let p = if record { base * 1.5 } else { base };
+    ((p / 10.0).round() * 10.0) as u32
+}
+/// Free roam pays this much per kilometre driven.
+const ROAM_PER_KM: u32 = 40;
+
 /// Performance figures for the garage.
 fn car_card(def: &CarDef) -> CarCard {
     let (name, sub) = split_car_name(&def.name);
@@ -482,6 +510,7 @@ fn car_card(def: &CarDef) -> CarCard {
         car_def::DriveLayout::FWD => ("Front-wheel drive", 0.45),
     };
     CarCard {
+        price: None,
         name: name.to_uppercase(),
         sub,
         stats: vec![
@@ -532,6 +561,10 @@ impl Game {
             if let Some(i) = cars.iter().position(|(p, _)| stem(p).as_deref() == Some(want.as_str())) {
                 car_idx = i;
             }
+        }
+        let owned: std::collections::BTreeSet<String> = saved.as_ref().map(|s| s.owned.iter().cloned().collect()).unwrap_or_default();
+        if !owns(&cars, &owned, car_idx) {
+            car_idx = (0..cars.len()).find(|&i| owns(&cars, &owned, i)).unwrap_or(0);
         }
         if let Some(i) = demo.as_ref().and_then(|d| d.car) {
             car_idx = i % cars.len();
@@ -662,6 +695,10 @@ impl Game {
             map: map::MapView::default(),
             map_data: None,
             trail: Vec::new(),
+            money: 0,
+            owned: Default::default(),
+            last_owned: car_idx,
+            roam_m: 0.0,
         };
         g.tod = sd.tod;
         g.rain_on = sd.rain;
@@ -669,6 +706,8 @@ impl Game {
             g.rain = 1.0;
             g.wet = 1.0;
         }
+        g.owned = owned;
+        g.money = saved.as_ref().and_then(|s| s.money).unwrap_or(0);
         if let Some(st) = saved {
             if let Some(n) = st.name.as_deref().map(clean_name).filter(|n| !n.is_empty()) {
                 g.player_name = n;
@@ -711,6 +750,7 @@ impl Game {
                 g.paint = p % PAINTS.len();
             }
             g.mouse = d.mouse;
+            g.money = d.money;
             g.server = d.server.clone();
             g.camera = d.camera;
             if d.stage.is_none() {
@@ -779,7 +819,7 @@ impl Game {
             return;
         }
         let car = std::path::Path::new(&self.cars[self.car_idx].0).file_stem().map(|s| s.to_string_lossy().into_owned());
-        let st = Settings { graphics: Some(self.preset.name().into()), hud: Some(self.hud_mode.name().into()), camera: Some(self.camera), car, paint: Some(self.paint), stage: Some(stages::STAGES[self.stage_idx].id.into()), tunes: self.tunes.clone(), name: Some(self.player_name.clone()), server: self.server.clone(), wheel: Some(self.wheel.cfg.clone()), music: Some(self.music_on) };
+        let st = Settings { graphics: Some(self.preset.name().into()), hud: Some(self.hud_mode.name().into()), camera: Some(self.camera), car, paint: Some(self.paint), stage: Some(stages::STAGES[self.stage_idx].id.into()), tunes: self.tunes.clone(), name: Some(self.player_name.clone()), server: self.server.clone(), wheel: Some(self.wheel.cfg.clone()), music: Some(self.music_on), money: Some(self.money), owned: self.owned.iter().cloned().collect() };
         if let (Some(p), Ok(t)) = (settings_path(), toml::to_string(&st)) {
             let _ = std::fs::write(p, t);
         }
@@ -1147,8 +1187,12 @@ impl Game {
             }
             Hit::TuneOpen => {
                 self.garage_row = 2;
-                self.tuning = true;
-                self.sfx(Sfx::UiTick);
+                if !self.owns(self.car_idx) {
+                    self.buy_car();
+                } else {
+                    self.tuning = true;
+                    self.sfx(Sfx::UiTick);
+                }
             }
             Hit::Map(id) => self.map_button(id),
             Hit::Media(k) => {
@@ -1297,12 +1341,45 @@ impl Game {
         self.save_settings();
     }
 
+    fn owns(&self, i: usize) -> bool {
+        owns(&self.cars, &self.owned, i)
+    }
+
+    /// Buy the car on show in the garage, if there is the money for it.
+    fn buy_car(&mut self) {
+        let i = self.car_idx;
+        if self.owns(i) {
+            return;
+        }
+        let price = self.cars[i].1.price;
+        if self.money < price {
+            self.sfx(Sfx::UiTick);
+            return;
+        }
+        self.money -= price;
+        if let Some(st) = std::path::Path::new(&self.cars[i].0).file_stem() {
+            self.owned.insert(st.to_string_lossy().into_owned());
+        }
+        self.last_owned = i;
+        self.sfx(Sfx::NewRecord);
+        self.save_settings();
+    }
+
+    /// Pay out prize money and say so.
+    fn earn(&mut self, amount: u32) {
+        self.money = self.money.saturating_add(amount);
+        self.save_settings();
+    }
+
     fn set_car(&mut self, i: usize) {
         let i = i % self.cars.len();
         if i == self.car_idx {
             return;
         }
         self.car_idx = i;
+        if self.owns(i) {
+            self.last_owned = i;
+        }
         self.def = tuning::apply(&self.cars[i].1, &self.tune());
         let st = self.vehicle.state();
         self.vehicle = sim::Vehicle::new(&self.def, st.pos);
@@ -1488,6 +1565,7 @@ impl Game {
                         self.garage_row = (self.garage_row + if c == Cmd::Up { 2 } else { 1 }) % 3;
                         self.sfx(Sfx::UiTick);
                     }
+                    Cmd::Select if (self.garage_row == 0 || self.garage_row == 2) && !self.owns(self.car_idx) => self.buy_car(),
                     Cmd::Select if self.garage_row == 2 => {
                         self.tuning = true;
                         self.sfx(Sfx::UiTick);
@@ -2237,6 +2315,19 @@ impl Game {
 
         // ---- stage
         let speed = state.vel.length();
+        // free roam pays by the kilometre
+        if self.mode == GameMode::FreeRoam && self.screen == Screen::Playing && !self.paused && self.demo.is_none() {
+            self.roam_m += speed.min(120.0) * dt;
+            if self.roam_m >= 1000.0 {
+                self.roam_m -= 1000.0;
+                self.earn(ROAM_PER_KM);
+                self.banner(&format!("+{}", render::hud::fmt_money(ROAM_PER_KM)), 1.5, [0.25, 0.95, 0.45, 1.0]);
+            }
+        }
+        // a car only looked at in the garage goes back for one we own
+        if self.screen != Screen::Garage && !self.owns(self.car_idx) && self.demo.is_none() {
+            self.set_car(self.last_owned);
+        }
         let events = self.stage.update(&self.world, state.pos, state.rot, speed, dt);
         // free roam and the menus get no countdown, splits or calls
         let events = if self.mode == GameMode::FreeRoam || self.screen != Screen::Playing { Vec::new() } else { events };
@@ -2262,7 +2353,9 @@ impl Game {
                 }
                 Event::Finish { time, record } => {
                     self.net.finished_lap(time);
-                    self.banner(&format!("{}{}:{:05.2}", if record { "NEW BEST  " } else { "FINISH  " }, (time / 60.0) as u32, time % 60.0), 4.0, if record { green } else { white });
+                    let prize = stage_prize(self.previews[self.stage_idx].1, record);
+                    self.earn(prize);
+                    self.banner(&format!("{}{}:{:05.2}   +{}", if record { "NEW BEST  " } else { "FINISH  " }, (time / 60.0) as u32, time % 60.0, render::hud::fmt_money(prize)), 4.0, if record { green } else { white });
                     self.sfx(if record { Sfx::NewRecord } else { Sfx::Finish });
                     if let Some(a) = self.audio.as_mut() { a.say(if record { &["finish", "well_done"] } else { &["finish"] }); }
                 }
@@ -2360,7 +2453,8 @@ impl Game {
                 current: self.stage_idx,
             }),
             Screen::Garage => Some(Front::Garage {
-                cars: self.cars.iter().map(|(_, d)| car_card(d)).collect(),
+                cars: self.cars.iter().enumerate().map(|(i, (_, d))| CarCard { price: (!self.owns(i)).then_some(d.price), ..car_card(d) }).collect(),
+                money: self.money,
                 sel: self.car_idx,
                 paints: PAINTS.iter().map(|(n, c)| Paint { color: to_srgb(c.unwrap_or(self.def.body.color)), name: n.to_uppercase() }).collect(),
                 paint: self.paint,
@@ -2517,6 +2611,7 @@ impl Game {
             h.menu = menu;
             h.front = front;
             h.tab = tab;
+            h.money = tab.map(|_| render::hud::fmt_money(self.money));
             h.update = upd;
         }
         self.mouse_hover();
@@ -2941,7 +3036,7 @@ fn main() {
             car = Some(a);
             continue;
         }
-        let d = demo.get_or_insert(Demo { secs: 12.0, shot: "shot.png".into(), tod: 0, rain: false, camera: 0, speed: 24.0, weave: 0.0, look: Vec2::ZERO, menu: false, wander: 0.0, quality: None, hud: None, free: false, screen: None, at: None, stage: None, car: None, paint: None, mouse: None, damage: None, tune: None, detail: None, map: None, waypoint: None, music: false, net: None, server: None });
+        let d = demo.get_or_insert(Demo { money: 0, secs: 12.0, shot: "shot.png".into(), tod: 0, rain: false, camera: 0, speed: 24.0, weave: 0.0, look: Vec2::ZERO, menu: false, wander: 0.0, quality: None, hud: None, free: false, screen: None, at: None, stage: None, car: None, paint: None, mouse: None, damage: None, tune: None, detail: None, map: None, waypoint: None, music: false, net: None, server: None });
         let mut num = || it.next().and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.0);
         match a.as_str() {
             "--secs" => d.secs = num(),
@@ -2983,6 +3078,7 @@ fn main() {
             "--map" => d.map = Some(num()),
             "--waypoint" => d.waypoint = Some(num()),
             "--music" => d.music = true,
+            "--money" => d.money = num() as u32,
             _ => {}
         }
     }
@@ -3022,5 +3118,42 @@ mod pull_tests {
         assert_eq!(steering_pull(Vec3::new(0.0, 0.0, -2.2), w), 0.0);
         assert_eq!(steering_pull(Vec3::new(0.1, -0.4, 0.3), w), 0.0);
         assert_eq!(steering_pull(Vec3::new(0.85, 0.0, 1.9), w), 0.0);
+    }
+}
+
+#[cfg(test)]
+mod money_tests {
+    use super::*;
+
+    #[test]
+    fn five_starter_cars_are_free_and_the_rest_are_for_sale() {
+        let def = CarDef::load("assets/cars/rally.toml").unwrap();
+        let (cars, _) = load_cars("assets/cars/rally.toml", &def);
+        let none = Default::default();
+        let free = (0..cars.len()).filter(|&i| owns(&cars, &none, i)).count();
+        assert_eq!(free, 5, "players start with five cars");
+        let vortex = cars.iter().position(|(p, _)| p.ends_with("vortex.toml")).unwrap();
+        assert!(!owns(&cars, &none, vortex) && cars[vortex].1.price > 0);
+        let bought: std::collections::BTreeSet<String> = ["vortex".to_string()].into();
+        assert!(owns(&cars, &bought, vortex));
+    }
+
+    #[test]
+    fn prizes_and_money_text() {
+        assert_eq!(render::hud::fmt_money(0), "$0");
+        assert_eq!(render::hud::fmt_money(950), "$950");
+        assert_eq!(render::hud::fmt_money(12000), "$12,000");
+        assert_eq!(render::hud::fmt_money(1234567), "$1,234,567");
+        let p = stage_prize(2600.0, false);
+        assert_eq!(p, 650);
+        assert!(stage_prize(2600.0, true) > p);
+        assert_eq!(stage_prize(100.0, false), 200);
+    }
+
+    #[test]
+    fn old_settings_files_still_load() {
+        let st: Settings = toml::from_str("car = \"rally\"\npaint = 2\n").unwrap();
+        assert_eq!(st.money, None);
+        assert!(st.owned.is_empty());
     }
 }

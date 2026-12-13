@@ -373,6 +373,8 @@ pub struct StageHud {
     pub front: Option<Front>,
     /// tab strip along the top (main menu screens), with this tab lit
     pub tab: Option<usize>,
+    /// prize money, shown under the tabs
+    pub money: Option<String>,
     /// update notice: (headline, detail, key hint, progress 0..1 or negative for none)
     pub update: Option<UpdateNote>,
 }
@@ -480,7 +482,7 @@ pub enum Front {
     Home { tiles: Vec<Tile>, sel: usize, sub: String },
     Stages { cards: Vec<StageCard>, sel: usize, current: usize, detail: Option<usize> },
     /// `row`: 0 car list, 1 paint, 2 the tune button; `tune` while the setup screen is open
-    Garage { cars: Vec<CarCard>, sel: usize, paints: Vec<Paint>, paint: usize, row: u8, tune: Option<TuneHud> },
+    Garage { cars: Vec<CarCard>, money: u32, sel: usize, paints: Vec<Paint>, paint: usize, row: u8, tune: Option<TuneHud> },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -581,6 +583,19 @@ pub fn logo_mark(b: &mut HudBuilder, cx: f32, cy: f32, s: f32, a: f32) {
             prev = e;
         }
     }
+}
+
+/// Money as "$12,500".
+pub fn fmt_money(m: u32) -> String {
+    let d = m.to_string();
+    let mut out = String::from("$");
+    for (i, c) in d.chars().enumerate() {
+        if i > 0 && (d.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
 }
 
 pub fn fmt_time(t: f32) -> String {
@@ -1143,15 +1158,15 @@ impl Hud {
 
         // =============== Title, main menu tabs, pause menu, update card, controls ===============
         {
-            let mut ui = menus::Ui { b: &mut *b, hits: &mut *hits, anim: &mut *anim, clocks: &mut *clocks, tab_slide: &mut *tab_slide, hover: *hover, wheel: std::mem::take(wheel), t: time, dt, u, w, h };
+            let mut ui = menus::Ui { b: &mut *b, hits: &mut *hits, anim: &mut *anim, clocks: &mut *clocks, tab_slide: &mut *tab_slide, money: stage.money.as_deref(), hover: *hover, wheel: std::mem::take(wheel), t: time, dt, u, w, h };
             match &stage.front {
                 Some(Front::Title) => menus::title(&mut ui),
                 Some(Front::Online(o)) => menus::online::draw(&mut ui, o),
                 Some(Front::Home { tiles, sel, sub }) => menus::home(&mut ui, tiles, *sel, sub),
                 Some(Front::Stages { cards, sel, current, detail }) => menus::stages(&mut ui, cards, *sel, *current, *detail),
-                Some(Front::Garage { cars, sel, paints, paint, row, tune }) => match tune {
+                Some(Front::Garage { cars, money, sel, paints, paint, row, tune }) => match tune {
                     Some(tn) => menus::tuning(&mut ui, tn),
-                    None => menus::garage(&mut ui, cars, *sel, paints, *paint, *row),
+                    None => menus::garage(&mut ui, cars, *money, *sel, paints, *paint, *row),
                 },
                 None => {}
             }
