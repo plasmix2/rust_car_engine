@@ -365,12 +365,18 @@ pub fn build_wheel(def: &CarDef) -> MeshBuilder {
     mb
 }
 
+/// A roadside marker post: a six-sided white post, slightly tapered, with a red band, a black
+/// head with a pointed cap, and an amber reflector facing the road.
 pub fn build_post() -> MeshBuilder {
     let mut mb = MeshBuilder::default();
-    let h = |c: [f32; 3], y0: f32, y1: f32, mb: &mut MeshBuilder| mb.add_box(Vec3::new(0.0, (y0 + y1) * 0.5, 0.0), Vec3::new(0.06, (y1 - y0) * 0.5, 0.06), Quat::IDENTITY, c, M_PROP);
-    h([0.9, 0.9, 0.9], 0.0, 0.5, &mut mb);
-    h([0.85, 0.08, 0.06], 0.5, 0.85, &mut mb);
-    h([0.9, 0.9, 0.9], 0.85, 1.3, &mut mb);
-    mb.add_box(Vec3::new(0.0, 1.0, 0.065), Vec3::new(0.035, 0.05, 0.01), Quat::IDENTITY, [1.0, 0.7, 0.1], M_PROP);
+    let r = |y: f32| 0.075 - 0.012 * y;
+    let white = [0.9, 0.9, 0.88];
+    for (y0, y1, c) in [(-0.1, 0.5, white), (0.5, 0.82, [0.85, 0.08, 0.06]), (0.82, 1.06, white), (1.06, 1.26, [0.04, 0.04, 0.045])] {
+        mb.lathe(&[(y0, r(y0)), (y1, r(y1))], 6, 1, c, M_PROP, false);
+    }
+    mb.lathe(&[(1.26, r(1.26)), (1.36, 0.0)], 6, 1, [0.04, 0.04, 0.045], M_PROP, false);
+    // reflector on the road side and a small white one on the back
+    mb.add_box(Vec3::new(0.0, 1.16, 0.065), Vec3::new(0.03, 0.06, 0.012), Quat::IDENTITY, [1.0, 0.62, 0.08], M_PROP);
+    mb.add_box(Vec3::new(0.0, 1.16, -0.065), Vec3::new(0.02, 0.04, 0.012), Quat::IDENTITY, [0.95; 3], M_PROP);
     mb
 }

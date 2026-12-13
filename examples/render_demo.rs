@@ -52,6 +52,8 @@ struct Args {
     tod: Option<usize>,
     /// crashes before the screenshot: (speed lost in m/s, where on the car: front|left|right|roof|rear)
     crash: Vec<(f32, String)>,
+    /// a camera placed by hand: eye x,y,z then target x,y,z (overrides --view)
+    eye: Option<[f32; 6]>,
 }
 
 fn fake_state(def: &car_def::CarDef, world: &world::World, t: f32) -> VehicleState {
@@ -115,6 +117,9 @@ fn camera(view: &str, s: &VehicleState, t: f32, def: &car_def::CarDef) -> Camera
             let e = c + s.rot * render::driver_eye(def);
             (e, e + fwd * 10.0)
         }
+        // a bridge side-on from down the bank, with the car 24 m short of it (use the printed --t)
+        "bridge" => (c + fwd * 52.0 + right * 46.0 + Vec3::Y * 1.0, c + fwd * 54.0 - Vec3::Y * 3.0),
+        "bridge2" => (c + fwd * 30.0 + right * 22.0 - Vec3::Y * 4.0, c + fwd * 50.0 + Vec3::Y * 1.0),
         "far" => (c + right * 26.0 - fwd * 6.0 + Vec3::Y * 2.0, c + fwd * 4.0 - Vec3::Y * 2.0),
         "rear" => (c - fwd * 7.0 + right * 2.2 + Vec3::Y * 1.4, c),
         _ => (c - fwd * 7.5 + Vec3::Y * 2.4 - right * 1.0, c + fwd * 3.0),
@@ -192,6 +197,7 @@ impl ApplicationHandler for App {
                 }
             }
             let cam = camera(&self.args.view, &s, self.args.t, &self.def);
+            let cam = match self.args.eye { Some(e) => Camera { eye: Vec3::new(e[0], e[1], e[2]), target: Vec3::new(e[3], e[4], e[5]), fov_y_deg: 55.0 }, None => cam };
             for _ in 0..40 {
                 let _ = r.capture(&s, &cam);
             }
@@ -225,6 +231,7 @@ impl ApplicationHandler for App {
                 }
                 let s = fake_state(&self.def, &self.world, t);
                 let cam = camera(&self.args.view, &s, t, &self.def);
+            let cam = match self.args.eye { Some(e) => Camera { eye: Vec3::new(e[0], e[1], e[2]), target: Vec3::new(e[3], e[4], e[5]), fov_y_deg: 55.0 }, None => cam };
                 if let Some(r) = &mut self.renderer {
                     r.render(&s, &cam);
                 }
@@ -240,7 +247,7 @@ impl ApplicationHandler for App {
 
 fn main() {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
-    let mut a = Args { secs: None, shot: None, t: 6.0, debug: false, controls: true, view: "chase".into(), size: (1600, 900), preset: None, car: "assets/cars/rally.toml".into(), stage: None, tod: None, wet: 0.0, mud: 0.0, crash: Vec::new(), hud: true, rain: false };
+    let mut a = Args { secs: None, shot: None, t: 6.0, debug: false, controls: true, view: "chase".into(), size: (1600, 900), preset: None, car: "assets/cars/rally.toml".into(), stage: None, tod: None, wet: 0.0, mud: 0.0, crash: Vec::new(), hud: true, rain: false, eye: None };
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
         match arg.as_str() {
@@ -259,6 +266,10 @@ fn main() {
             }
             "--mud" => a.mud = it.next().and_then(|v| v.parse().ok()).unwrap_or(0.6),
             "--stage" => a.stage = it.next(),
+            "--eye" => {
+                let v: Vec<f32> = it.next().unwrap_or_default().split(',').filter_map(|x| x.parse().ok()).collect();
+                a.eye = (v.len() == 6).then(|| [v[0], v[1], v[2], v[3], v[4], v[5]]);
+            }
             "--tod" => a.tod = it.next().and_then(|v| v.parse().ok()),
             "--view" => a.view = it.next().unwrap_or_default(),
             "--preset" => a.preset = it.next(),
@@ -284,8 +295,20 @@ fn main() {
             // --t for the car to be at each tunnel's entrance
             for b in &w.bridges {
                 if let Some(i) = w.centerline.iter().position(|p| *p == b.deck[0]) {
-                    println!("bridge at --t {:.1}", (i as f32 - 12.0) * w.length / w.centerline.len() as f32 / 22.0);
+                    println!("{:?} bridge at --t {:.1}", b.kind, (i as f32 - 12.0) * w.length / w.centerline.len() as f32 / 22.0);
+                    // and a camera down the river, looking at it side-on, from both sides
+                    let mid = b.deck[b.deck.len() / 2];
+                    let s = world::deck_side(&b.deck, b.deck.len() / 2);
+                    for sg in [1.0f32, -1.0] {
+                        let e = mid + s * (sg * 42.0) + world::deck_side(&b.deck, 0).cross(Vec3::Y) * 10.0;
+                        let y = (w.height(e.x, e.z) + 1.7).max(mid.y - 3.0);
+                        println!("  --eye {:.1},{:.1},{:.1},{:.1},{:.1},{:.1}", e.x, y, e.z, mid.x, mid.y - 1.0, mid.z);
+                    }
                 }
+            }
+            for g in w.guardrails.iter().filter(|g| g.pts.len() > 25) {
+                let i = w.centerline.iter().enumerate().min_by(|a, b| (*a.1 - g.pts[0]).length().total_cmp(&(*b.1 - g.pts[0]).length())).unwrap().0;
+                println!("guardrail ({} m) at --t {:.1}", g.pts.len() * 2, (i as f32 - 6.0) * w.length / w.centerline.len() as f32 / 22.0);
             }
             for t in &w.tunnels {
                 println!("tunnel at --t {:.1}", (t.start as f32 - 12.0) * w.length / w.centerline.len() as f32 / 22.0);
