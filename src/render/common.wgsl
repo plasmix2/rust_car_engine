@@ -2,7 +2,7 @@ struct Globals {
     view_proj: mat4x4<f32>,
     inv_view_proj: mat4x4<f32>,
     eye: vec4<f32>,       // xyz, time
-    sun_dir: vec4<f32>,   // direction towards the sun
+    sun_dir: vec4<f32>,   // direction towards the sun, w: menu blur 0..1
     sun_color: vec4<f32>,
     car_color: vec4<f32>,
     shadow_a: vec4<f32>,  // centre.xz, forward.xz
