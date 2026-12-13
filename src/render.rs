@@ -84,7 +84,16 @@ struct Globals {
     sea: [f32; 4],
     /// each window: crack origin (body space) and how cracked it is (>= 1 on a side or rear window = gone)
     glass: [[f32; 4]; car::GLASS_SLOTS],
+    /// decals on our car, three rows each: centre (body space) and width; normal and picture
+    /// layer (< 0: none); the picture's "right" along the panel
+    decals: [[f32; 4]; DECALS * 3],
 }
+
+/// Decals drawn on one car at a time.
+pub const DECALS: usize = 8;
+/// Pictures decals can use (layers of the decal texture), and their size.
+pub const DECAL_LAYERS: u32 = 16;
+pub const DECAL_PX: u32 = 256;
 
 /// Everything the globals bind group needs besides the shadow map, kept so a bigger shadow map
 /// can be made the first time a preset asks for it.
@@ -96,6 +105,7 @@ struct GlobalsRes {
     ground_view: wgpu::TextureView,
     base_view: wgpu::TextureView,
     rut_view: wgpu::TextureView,
+    decal_view: wgpu::TextureView,
 }
 
 impl GlobalsRes {
@@ -113,6 +123,7 @@ impl GlobalsRes {
                 wgpu::BindGroupEntry { binding: 5, resource: Res::TextureView(&self.ground_view) },
                 wgpu::BindGroupEntry { binding: 6, resource: Res::TextureView(&self.base_view) },
                 wgpu::BindGroupEntry { binding: 7, resource: Res::TextureView(&self.rut_view) },
+                wgpu::BindGroupEntry { binding: 8, resource: Res::TextureView(&self.decal_view) },
             ],
         })
     }
@@ -375,6 +386,10 @@ pub struct Renderer {
     garage: bool,
     /// drawing a car picture: no menus or HUD on top
     no_hud: bool,
+    decal_tex: wgpu::Texture,
+    /// the painted triangles of our car's body (body space), for sticking decals on
+    body_tris: Vec<[Vec3; 3]>,
+    decal_rows: [[f32; 4]; DECALS * 3],
     /// stage pictures, car pictures and decal icons for the menus (see `pics`)
     pics_tex: wgpu::Texture,
     /// frosted blur of the scene behind menus: current amount and where it is heading (0..1)
@@ -481,6 +496,18 @@ fn mesh_to_gpu(device: &wgpu::Device, mb: &MeshBuilder, label: &str) -> GpuMesh 
     }
 }
 
+/// The painted triangles of a body mesh.
+fn paint_tris(mb: &MeshBuilder) -> Vec<[Vec3; 3]> {
+    mb.idx
+        .chunks_exact(3)
+        .filter(|t| t.iter().all(|&i| {
+            let m = mb.verts[i as usize].col[3];
+            m < 0.5 || (m > 7.5 && m < 8.5)
+        }))
+        .map(|t| [0, 1, 2].map(|k| Vec3::from(mb.verts[t[k] as usize].pos)))
+        .collect()
+}
+
 fn inst_buf(device: &wgpu::Device, v: &[Instance], label: &str) -> (wgpu::Buffer, u32) {
     let data: &[Instance] = if v.is_empty() { &[Instance::new(Mat4::ZERO, [0.0; 4])] } else { v };
     (device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some(label), contents: bytemuck::cast_slice(data), usage: wgpu::BufferUsages::VERTEX }), v.len() as u32)
@@ -561,6 +588,7 @@ impl Renderer {
                 ent(5, fr, tex2d),
                 ent(6, vf, wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: false }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false }),
                 ent(7, vf, tex2d),
+                ent(8, fr, wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D2Array, multisampled: false }),
             ],
         });
         let tex = |label: &str, w: u32, h: u32, format: wgpu::TextureFormat, data: &[u8]| {
@@ -593,7 +621,18 @@ impl Renderer {
         let sky_samp = device.create_sampler(&wgpu::SamplerDescriptor { mag_filter: linear, min_filter: linear, address_mode_u: wgpu::AddressMode::Repeat, address_mode_v: wgpu::AddressMode::Repeat, ..Default::default() });
         let cmp_samp = device.create_sampler(&wgpu::SamplerDescriptor { mag_filter: linear, min_filter: linear, compare: Some(wgpu::CompareFunction::LessEqual), ..Default::default() });
         let lin_clamp = device.create_sampler(&wgpu::SamplerDescriptor { mag_filter: linear, min_filter: linear, ..Default::default() });
-        let globals_res = GlobalsRes { bgl, sky_view, sky_samp, cmp_samp, ground_view, base_view, rut_view };
+        let decal_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("decals"),
+            size: wgpu::Extent3d { width: DECAL_PX, height: DECAL_PX, depth_or_array_layers: DECAL_LAYERS },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let decal_view = decal_tex.create_view(&wgpu::TextureViewDescriptor { dimension: Some(wgpu::TextureViewDimension::D2Array), ..Default::default() });
+        let globals_res = GlobalsRes { bgl, sky_view, sky_samp, cmp_samp, ground_view, base_view, rut_view, decal_view };
         let bind_groups = vec![globals_res.bind_group(&device, &globals_buf, &shadow_all), globals_res.bind_group(&device, &globals_buf, &shadow_all2)];
         let bgl = &globals_res.bgl;
         let light_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("light bgl"), entries: &[ent(0, wgpu::ShaderStages::VERTEX, uni)] });
@@ -795,7 +834,9 @@ impl Renderer {
         });
         // ---- geometry
         loading("BUILDING THE CAR", 0.52);
-        let body = mesh_to_gpu(&device, &car::build_body(car), "body");
+        let body_mb = car::build_body(car);
+        let body_tris = paint_tris(&body_mb);
+        let body = mesh_to_gpu(&device, &body_mb, "body");
         let glass = mesh_to_gpu(&device, &car::build_glass(car), "glass");
         let interior = mesh_to_gpu(&device, &car::build_interior(car), "interior");
         let lightpod = mesh_to_gpu(&device, &car::build_lightpod(car), "lightpod");
@@ -964,6 +1005,9 @@ impl Renderer {
             garage_inst,
             garage: false,
             no_hud: false,
+            body_tris,
+            decal_tex,
+            decal_rows: [[0.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, -1.0], [0.0; 4]].repeat(DECALS).try_into().unwrap(),
             pics_tex,
             fps: 60.0,
             last_dt: 1.0 / 60.0,
@@ -1069,6 +1113,64 @@ impl Renderer {
         }
         let (x, y) = pics::thumb_at(slot);
         self.put_pic(x, y, tw, th, &out);
+    }
+
+    /// Where a ray (body space) first meets our car's paint: the point and the panel's outward normal.
+    pub fn pick_body(&self, o: Vec3, d: Vec3) -> Option<(Vec3, Vec3)> {
+        let mut best: Option<(f32, Vec3)> = None;
+        for [a, b, c] in &self.body_tris {
+            let (e1, e2) = (*b - *a, *c - *a);
+            let p = d.cross(e2);
+            let det = e1.dot(p);
+            if det.abs() < 1e-9 {
+                continue;
+            }
+            let inv = 1.0 / det;
+            let t0 = o - *a;
+            let u = t0.dot(p) * inv;
+            if !(0.0..=1.0).contains(&u) {
+                continue;
+            }
+            let q = t0.cross(e1);
+            let v = d.dot(q) * inv;
+            if v < 0.0 || u + v > 1.0 {
+                continue;
+            }
+            let t = e2.dot(q) * inv;
+            if t > 0.0 && best.is_none_or(|(bt, _)| t < bt) {
+                let mut n = e1.cross(e2).normalize_or_zero();
+                if n.dot(d) > 0.0 {
+                    n = -n;
+                }
+                best = Some((t, n));
+            }
+        }
+        best.map(|(t, n)| (o + d * t, n))
+    }
+
+    /// Picture `layer` for decals: DECAL_PX square, RGBA (sRGB).
+    pub fn set_decal_image(&mut self, layer: usize, rgba: &[u8]) {
+        if layer as u32 >= DECAL_LAYERS || rgba.len() != (DECAL_PX * DECAL_PX * 4) as usize {
+            return;
+        }
+        self.queue.write_texture(
+            wgpu::TexelCopyTextureInfo { texture: &self.decal_tex, mip_level: 0, origin: wgpu::Origin3d { x: 0, y: 0, z: layer as u32 }, aspect: wgpu::TextureAspect::All },
+            rgba,
+            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(DECAL_PX * 4), rows_per_image: None },
+            wgpu::Extent3d { width: DECAL_PX, height: DECAL_PX, depth_or_array_layers: 1 },
+        );
+    }
+
+    /// The decals on our car: (centre, normal, right along the panel, width, picture layer), body space.
+    pub fn set_decals(&mut self, list: &[(Vec3, Vec3, Vec3, f32, usize)]) {
+        for k in 0..DECALS {
+            self.decal_rows[k * 3 + 1][3] = -1.0;
+        }
+        for (k, (c, n, t, size, layer)) in list.iter().take(DECALS).enumerate() {
+            self.decal_rows[k * 3] = [c.x, c.y, c.z, *size];
+            self.decal_rows[k * 3 + 1] = [n.x, n.y, n.z, *layer as f32];
+            self.decal_rows[k * 3 + 2] = [t.x, t.y, t.z, 0.0];
+        }
     }
 
     /// A decal's picture as menu icon `slot`: ICON x ICON RGBA, see-through parts on the dark of the menus.
@@ -1259,7 +1361,9 @@ impl Renderer {
     /// Swap in a different car: its meshes, proportions and HUD details.
     pub fn set_car(&mut self, car: &CarDef) {
         let d = &self.device;
-        self.body = mesh_to_gpu(d, &car::build_body(car), "body");
+        let body_mb = car::build_body(car);
+        self.body_tris = paint_tris(&body_mb);
+        self.body = mesh_to_gpu(d, &body_mb, "body");
         self.glass = mesh_to_gpu(d, &car::build_glass(car), "glass");
         self.interior = mesh_to_gpu(d, &car::build_interior(car), "interior");
         self.lightpod = mesh_to_gpu(d, &car::build_lightpod(car), "lightpod");
@@ -1693,6 +1797,7 @@ impl Renderer {
             qual2: [self.quality.view, self.quality.soft_shadows as u8 as f32, self.scale, self.quality.bloom_boost as u8 as f32],
             sea: [crate::world::SEA_LEVEL, self.sea, 0.0, 0.0],
             glass: self.glass_state.map(|g| [g.origin.x, g.origin.y, g.origin.z, g.crack]),
+            decals: self.decal_rows,
         };
         let globals = if in_garage {
             // indoors: no weather, no fog, no sky; even light from above and a dark floor below

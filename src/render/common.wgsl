@@ -22,6 +22,7 @@ struct Globals {
     qual2: vec4<f32>,   // plant view distance, soft shadows, render scale, bloom boost
     sea: vec4<f32>,     // sea level, 1 on a stage by the sea, 1 in the garage
     glass: array<vec4<f32>, 6>, // each window: crack origin (body space), crack amount
+    decals: array<vec4<f32>, 24>, // 8 decals: centre + width; normal + picture layer (< 0 none); right
 };
 @group(0) @binding(0) var<uniform> g: Globals;
 @group(0) @binding(1) var sky_tex: texture_2d<f32>;
@@ -31,6 +32,7 @@ struct Globals {
 @group(0) @binding(5) var ground_tex: texture_2d<f32>;
 @group(0) @binding(6) var base_tex: texture_2d<f32>;    // terrain height, one texel per metre
 @group(0) @binding(7) var deform_tex: texture_2d<f32>;  // tyre ruts: height, swept
+@group(0) @binding(8) var decal_tex: texture_2d_array<f32>; // pictures the player stuck on the car
 
 const PI: f32 = 3.14159265;
 const FOG_DENSITY: f32 = 0.0011;

@@ -38,6 +38,22 @@ pub enum Hit {
     Net(u8),
     /// music card: 0 previous, 1 play / pause, 2 next
     Media(u8),
+    /// garage: a decal picture in the tray, and the button that imports one
+    Decal(u8),
+    DecalImport,
+}
+
+/// The garage's decal tray and what the mouse is doing with decals.
+#[derive(Clone, Default)]
+pub struct DecalHud {
+    /// pictures in the library (icons 0..count, see `pics::icon_uv`)
+    pub count: usize,
+    pub max: usize,
+    /// a picture being dragged from the tray, and where the mouse is (drawn at the mouse until
+    /// it is over the car, where the decal itself shows)
+    pub drag: Option<(usize, [f32; 2])>,
+    /// 1: the mouse is over a decal on the car, 2: one is being moved
+    pub hint: u8,
 }
 
 pub const TABS: [&str; 4] = ["HOME", "STAGES", "GARAGE", "SETTINGS"];
@@ -963,7 +979,7 @@ fn stage_detail(ui: &mut Ui, cards: &[StageCard], sel: usize, current: usize, pi
     ui.hints(h - 60.0 * u, &[("A D", "Pictures", None), ("W S", "Other stages", None), ("Enter", "Drive", Some(Hit::Confirm)), ("Esc", "Back", Some(Hit::Back))]);
 }
 
-pub(super) fn garage(ui: &mut Ui, cars: &[CarCard], money: u32, sel: usize, paints: &[Paint], paint: usize, row: u8) {
+pub(super) fn garage(ui: &mut Ui, cars: &[CarCard], money: u32, sel: usize, paints: &[Paint], paint: usize, row: u8, dh: &DecalHud) {
     let (h, u, t) = (ui.h, ui.u, ui.t);
     // keep the right of the screen clear for the car itself
     let w = ui.w;
@@ -979,7 +995,9 @@ pub(super) fn garage(ui: &mut Ui, cars: &[CarCard], money: u32, sel: usize, pain
     let (bw, bh) = (300.0 * u, 54.0 * u);
     let setup_y = bottom - bh;
     let r0 = 22.0 * u;
-    let paint_y = setup_y - 64.0 * u - r0;
+    let is = 52.0 * u;
+    let dec_y = setup_y - 58.0 * u - is;
+    let paint_y = dec_y - 60.0 * u - r0;
     let stat_rows = cars.get(sel).map_or(0, |c| c.stats.len().div_ceil(2));
     let stats_y = paint_y - r0 - 52.0 * u - stat_rows as f32 * 50.0 * u;
     let list_top = 230.0 * u;
@@ -1154,6 +1172,58 @@ pub(super) fn garage(ui: &mut Ui, cars: &[CarCard], money: u32, sel: usize, pain
         b.slant = 0.21;
         b.text(x0 + 60.0 * u, iy, 24.0 * u, "TUNE CAR", ic, Align::Left, false, 0.08);
         b.slant = 0.0;
+    }
+    // ---- decals: imported pictures, dragged from here onto the car
+    section(ui.b, x0, dec_y - 26.0 * u, "DECALS", false, u);
+    {
+        let lw = ui.b.text_width_b("DECALS", 18.0 * u, false, 0.08);
+        let tip = if dh.count == 0 { "Import a picture, then drag it onto the car" } else { "Drag one onto the car" };
+        st(ui.b, x0 + 30.0 * u + lw, dec_y - 26.0 * u, 15.0 * u, tip, DIM, Align::Left, false, 0.0, u);
+    }
+    let step = is + 10.0 * u;
+    let import_w = 120.0 * u;
+    let fits = (((pw - import_w) / step).floor() as usize).max(1);
+    for i in 0..dh.count.min(fits) {
+        let id = Hit::Decal(i as u8);
+        let x = x0 + i as f32 * step;
+        ui.hit(x, dec_y, is, is, id);
+        let hv = ui.ease(id, ui.hovered(id) || dh.drag.is_some_and(|(k, _)| k == i), 16.0);
+        let b = &mut *ui.b;
+        let e = 2.0 * u + 2.0 * u * hv;
+        b.rrect(x - e, dec_y - e, is + 2.0 * e, is + 2.0 * e, 6.0 * u, mix([1.0, 1.0, 1.0, 0.12], ACC, hv));
+        let (uv0, uv1) = crate::render::pics::icon_uv(i);
+        b.pic([[x, dec_y], [x + is, dec_y], [x + is, dec_y + is], [x, dec_y + is]], uv0, uv1, WHITE);
+    }
+    if dh.count < dh.max {
+        let x = x0 + dh.count.min(fits) as f32 * step;
+        ui.hit(x, dec_y, import_w, is, Hit::DecalImport);
+        let hv = ui.ease(Hit::DecalImport, ui.hovered(Hit::DecalImport), 14.0);
+        let b = &mut *ui.b;
+        b.rrect_g(x, dec_y, import_w, is, 6.0 * u, [1.0, 1.0, 1.0, 0.07 + 0.06 * hv], [1.0, 1.0, 1.0, 0.03 + 0.04 * hv]);
+        if hv > 0.01 {
+            b.rrect_g(x, dec_y, import_w * (0.3 + 0.7 * hv), is, 6.0 * u, alpha(ACC, hv), alpha(ORANGE, hv));
+        }
+        let c = mix(TEXT, DARK, hv);
+        let (cx, cy) = (x + 24.0 * u, dec_y + is * 0.5);
+        b.rect(cx - 9.0 * u, cy - 2.0 * u, 18.0 * u, 4.0 * u, c);
+        b.rect(cx - 2.0 * u, cy - 9.0 * u, 4.0 * u, 18.0 * u, c);
+        b.slant = 0.21;
+        b.text(x + 44.0 * u, cy, 19.0 * u, "IMPORT", c, Align::Left, false, 0.08);
+        b.slant = 0.0;
+    }
+    // a picture on its way from the tray to the car
+    if let Some((i, m)) = dh.drag {
+        let b = &mut *ui.b;
+        let sz = 72.0 * u;
+        let (uv0, uv1) = crate::render::pics::icon_uv(i);
+        let (x, y) = (m[0] - sz * 0.5, m[1] - sz * 0.5);
+        b.rrect(x - 3.0 * u, y - 3.0 * u, sz + 6.0 * u, sz + 6.0 * u, 6.0 * u, alpha(ACC, 0.8));
+        b.pic([[x, y], [x + sz, y], [x + sz, y + sz], [x, y + sz]], uv0, uv1, [1.0, 1.0, 1.0, 0.85]);
+    }
+    if dh.hint > 0 {
+        let drag = if dh.hint == 2 { ("Drop", "Off the car to remove") } else { ("Drag", "Move") };
+        ui.hints(h - 60.0 * u, &[drag, ("Wheel", "Size"), ("Shift Wheel", "Turn"), ("Right click", "Remove")].map(|(k, v)| (k, v, None)));
+        return;
     }
     let mut hints = vec![("W S", "Car / paint / setup", None), ("A D", "Change", None)];
     if for_sale.is_some() {

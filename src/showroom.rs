@@ -51,7 +51,7 @@ pub fn knob_view(knob: usize) -> View {
     View { yaw, pitch, dist }
 }
 
-const FREE: View = View { yaw: 0.6, pitch: 0.17, dist: 7.6 };
+const FREE: View = View { yaw: -2.2, pitch: 0.17, dist: 7.6 };
 
 pub struct Showroom {
     pub car: sim::Vehicle,
