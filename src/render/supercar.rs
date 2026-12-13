@@ -32,7 +32,7 @@ const HW: [(f32, f32); 10] = [(-1.08, 0.84), (-0.98, 0.93), (-0.70, 0.985), (0.0
 /// Height of the shoulder / wing crest.
 const SH: [(f32, f32); 11] = [(-1.08, 0.40), (-0.98, 0.50), (-0.70, 0.64), (-0.30, 0.78), (0.0, 0.85), (0.45, 0.80), (1.20, 0.72), (1.90, 0.78), (2.60, 0.89), (3.30, 0.87), (3.58, 0.80)];
 /// Height on the centreline: a low bonnet between the wings, the engine deck behind the canopy.
-const TOP: [(f32, f32); 10] = [(-1.08, 0.38), (-0.98, 0.46), (-0.70, 0.55), (-0.20, 0.64), (0.40, 0.71), (0.70, 0.72), (2.50, 0.72), (2.90, 0.83), (3.30, 0.87), (3.58, 0.82)];
+const TOP: [(f32, f32); 10] = [(-1.08, 0.38), (-0.98, 0.46), (-0.70, 0.55), (-0.20, 0.68), (0.40, 0.74), (0.70, 0.72), (2.50, 0.72), (2.90, 0.83), (3.30, 0.87), (3.58, 0.82)];
 
 /// The body's cross-section at z, sill round to the centreline: seven rails.
 fn section(z: f32) -> [Vec3; 7] {
@@ -69,10 +69,11 @@ fn shell() -> Grid {
             let d = (z - za).abs();
             if d <= CUT + 1e-4 {
                 let y = RR + (CUT * CUT - d * d).max(0.0).sqrt();
-                let i = (0..6).rev().find(|&i| c[i].y <= y).unwrap_or(0);
+                // only the side rails: the bonnet between the wings sits lower than the arch tops
+                let i = (0..4).rev().find(|&i| c[i].y <= y).unwrap_or(0);
                 let t = ((y - c[i].y) / (c[i + 1].y - c[i].y)).clamp(0.0, 1.0);
                 let edge = c[i].lerp(c[i + 1], t);
-                for p in c.iter_mut() {
+                for p in c.iter_mut().take(5) {
                     if p.y < y {
                         *p = edge;
                     }
@@ -301,13 +302,15 @@ fn well(k: &mut Kit, z0: f32) {
     let ang = |i: usize| (i as f32 / N as f32) * std::f32::consts::PI;
     let ring = |i: usize, r: f32, x: f32| v(x, RR + r * ang(i).sin(), z0 + r * ang(i).cos());
     let w = pl(z0, &HW);
+    // the inner face stays under the bonnet's valley between the wings
+    const IN: f32 = 0.80;
     for i in 0..N {
         let hint = -(ring(i, CUT, 0.9) - v(0.9, RR, z0));
-        k.quad([ring(i, CUT, 0.62), ring(i + 1, CUT, 0.62), ring(i + 1, CUT, w), ring(i, CUT, w)], hint, BLACK);
+        k.quad([ring(i, CUT, IN), ring(i + 1, CUT, IN), ring(i + 1, CUT, w), ring(i, CUT, w)], hint, BLACK);
     }
-    let c = v(0.62, RR, z0);
+    let c = v(IN, RR, z0);
     for i in 0..N {
-        k.quad([c, ring(i, CUT, 0.62), ring(i + 1, CUT, 0.62), c], Vec3::X, DARK);
+        k.quad([c, ring(i, CUT, IN), ring(i + 1, CUT, IN), c], Vec3::X, DARK);
     }
 }
 
@@ -350,8 +353,8 @@ pub fn build_interior(def: &CarDef, lite: bool) -> MeshBuilder {
     k.quad([v(0.84, fl, 0.60), v(0.84, fl, 2.30), v(0.84, BELT, 2.30), v(0.84, BELT, 0.60)], -Vec3::X, lining);
     // dashboard under the screen
     k.hexa(
-        [v(0.0, 0.40, 0.66), v(0.84, 0.40, 0.66), v(0.84, 0.58, 1.10), v(0.0, 0.58, 1.10)],
-        [v(0.0, 0.74, 0.66), v(0.84, 0.74, 0.66), v(0.84, 0.80, 1.05), v(0.0, 0.80, 1.05)],
+        [v(0.0, 0.40, 0.80), v(0.80, 0.40, 0.80), v(0.80, 0.58, 1.10), v(0.0, 0.58, 1.10)],
+        [v(0.0, 0.76, 0.80), v(0.80, 0.76, 0.80), v(0.80, 0.80, 1.05), v(0.0, 0.80, 1.05)],
         dash,
     );
     // low carbon-shell buckets
