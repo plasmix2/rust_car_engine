@@ -359,6 +359,8 @@ pub struct Renderer {
     car_color: [f32; 3],
     start: Instant,
     last_frame: Instant,
+    /// when a frame last reached the window (see `render`)
+    last_present: Instant,
     fps: f32,
     last_dt: f32,
     /// frosted blur of the scene behind menus: current amount and where it is heading (0..1)
@@ -939,6 +941,7 @@ impl Renderer {
             car_color: car.body.color,
             start: Instant::now(),
             last_frame: Instant::now(),
+            last_present: Instant::now(),
             fps: 60.0,
             last_dt: 1.0 / 60.0,
             ui_blur: [0.0; 2],
@@ -1226,21 +1229,28 @@ impl Renderer {
             return;
         }
         self.step_effects(s);
+        // After the game thread stalls (a long frame, a dragged window, a GPU hiccup) the swap
+        // chain on Windows can stop handing out images: every acquire then waits out its timeout,
+        // the game crawls and nothing changes until a resize sets the surface up again. Set it up
+        // again ourselves, the same way, after any long gap and whenever an acquire fails.
+        if self.last_present.elapsed().as_secs_f32() > 0.5 {
+            self.surface.configure(&self.device, &self.config);
+        }
         let frame = match self.surface.get_current_texture() {
             Ok(f) => f,
-            Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
+            Err(wgpu::SurfaceError::OutOfMemory) => panic!("GPU out of memory"),
+            Err(_) => {
                 self.surface.configure(&self.device, &self.config);
+                self.last_present = Instant::now();
                 return;
             }
-            Err(wgpu::SurfaceError::Timeout) => return,
-            Err(wgpu::SurfaceError::OutOfMemory) => panic!("GPU out of memory"),
-            Err(_) => return,
         };
         let view = frame.texture.create_view(&Default::default());
         let cmd = self.record(&view, s, cam);
         self.queue.submit([cmd]);
         let subopt = frame.suboptimal;
         frame.present();
+        self.last_present = Instant::now();
         if subopt {
             self.surface.configure(&self.device, &self.config);
         }

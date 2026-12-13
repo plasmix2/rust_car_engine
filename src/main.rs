@@ -1478,13 +1478,10 @@ impl Game {
         self.vehicle.place(st.pos, st.rot);
         self.last_wheels = None;
         self.stage = Stage::new(&self.world, if self.demo.is_some() { None } else { save_file(self.stage_idx, &self.def) });
-        if self.demo.is_none() {
-            // a new engine to listen to
-            self.audio = None;
-            self.audio = audio::AudioEngine::new(&self.def);
-            if let (true, Some(a)) = (self.muted, self.audio.as_mut()) {
-                a.set_master(0.0);
-            }
+        // a new engine to listen to. The audio device stays open: closing it and opening a new
+        // one here (as this used to) stalled the game on Windows every time a car was picked.
+        if let Some(a) = self.audio.as_mut() {
+            a.set_car(&self.def);
         }
         if let Some(r) = self.renderer.as_mut() {
             r.set_car(&self.def);
