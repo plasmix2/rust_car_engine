@@ -108,6 +108,8 @@ pub struct WorldIn {
     pub rough: f32,
     pub grounded: f32,
     pub rain: f32,
+    /// how much of the synthesised rain hiss to keep (less when a recording of rain is playing)
+    pub rain_bed: f32,
     pub night: f32,
     pub inside: f32,
     pub forest: f32,
@@ -175,6 +177,7 @@ pub struct World {
     rain_hp: [Svf; 2],
     rain_lo: [Svf; 2],
     rain: f32,
+    rain_bed: f32,
     roof_lp: [Svf; 2],
     breeze_bp: [Svf; 2],
     breeze_hi: [Svf; 2],
@@ -245,6 +248,7 @@ impl World {
             rain_hp: two(4200.0, 0.4),
             rain_lo: two(900.0, 0.6),
             rain: 0.0,
+            rain_bed: 1.0,
             roof_lp: two(520.0, 0.8),
             breeze_bp: two(480.0, 0.5),
             breeze_hi: two(3600.0, 0.5),
@@ -501,12 +505,15 @@ impl World {
                 self.note(0.0, 520.0, 0.04, 0.12, 0.5, false);
                 self.note(0.08, 390.0, 0.04, 0.18, 0.5, false);
             }
-            Sfx::Thunder => {
+            Sfx::Thunder | Sfx::ThunderFar => {
+                // far off: no crack, and a softer, longer roll
+                let far = s == Sfx::ThunderFar;
                 self.th_t = 0.0;
-                self.th_crack_env = self.rng.range(0.3, 1.0);
+                self.th_crack_env = if far { 0.0 } else { self.rng.range(0.3, 1.0) };
                 let mut t = 0.02;
+                let a = if far { 0.35 } else { 1.0 };
                 for b in self.th_bumps.iter_mut() {
-                    *b = (t, self.rng.range(0.35, 1.0) * (-t / 4.0_f32).exp(), self.rng.range(0.4, 1.3));
+                    *b = (t, a * self.rng.range(0.35, 1.0) * (-t / 4.0_f32).exp(), self.rng.range(0.4, 1.3));
                     t += self.rng.range(0.25, 1.1);
                 }
             }
@@ -560,6 +567,7 @@ impl World {
 
         // rain: individual drops on the bodywork
         self.rain += alpha(0.4, dt) * (p.rain - self.rain);
+        self.rain_bed = p.rain_bed;
         self.glass_t += dt;
         // windscreen wipers in the rain, heard from the cabin: a swish each way, a thunk at each end
         if self.rain > 0.25 && p.inside > 0.5 {
@@ -845,8 +853,8 @@ impl World {
             o.wind[c] = self.wind_f[c].lp(n[c]) * 2.2 * self.g_wind;
             let hp = self.rain_hp[c].bp(m[c]);
             let lo = self.rain_lo[c].bp(m[c]);
-            o.rain_out[c] = (hp * 0.8 + lo * 0.35) * self.rain;
-            o.rain_roof[c] = self.roof_lp[c].lp(m[1 - c]) * 1.6 * self.rain;
+            o.rain_out[c] = (hp * 0.8 + lo * 0.35) * self.rain * self.rain_bed;
+            o.rain_roof[c] = self.roof_lp[c].lp(m[1 - c]) * 1.6 * self.rain * self.rain_bed;
             o.breeze[c] = (self.breeze_bp[c].bp(n[c]) + 0.35 * self.breeze_hi[c].bp(m[c])) * self.g_breeze;
         }
         let wh = self.whistle.bp(n[0]) * self.g_whistle;

@@ -155,6 +155,8 @@ pub struct Vehicle {
     impact: f32,
     /// hardest hit this frame: (speed, where on the car)
     hit: (f32, Vec3),
+    /// what the hardest hit of this frame was against (`hit::*`)
+    hit_with: u8,
     brake_out: f32,
     /// brake line pressure 0..1 (lags the pedal)
     brk_p: f32,
@@ -306,6 +308,7 @@ impl Vehicle {
             shifts: 0,
             impact: 0.0,
             hit: (0.0, Vec3::ZERO),
+            hit_with: 0,
             brake_out: 0.0,
             brk_p: 0.0,
             abs_act: 0.0,
@@ -438,6 +441,16 @@ impl Vehicle {
             self.impact += vn;
             if vn > self.hit.0 {
                 self.hit = (vn, arm_b);
+                // thin and with a top: a guardrail; low: a boulder; thin and endless: a bridge railing
+                self.hit_with = if low {
+                    crate::common::hit::ROCK
+                } else if r < 0.21 && (top.is_finite() || r < 0.15) {
+                    crate::common::hit::RAIL
+                } else if top.is_finite() {
+                    crate::common::hit::ROCK
+                } else {
+                    crate::common::hit::POST
+                };
             }
         }
     }
@@ -539,6 +552,7 @@ impl Vehicle {
         self.impact += vn;
         if vn > self.hit.0 {
             self.hit = (vn, inv * arm);
+            self.hit_with = crate::common::hit::CAR;
         }
         // the push the other car gets, equal and opposite, to send to its game
         Some(-j / mass.max(100.0))
@@ -555,6 +569,7 @@ impl Vehicle {
             let from = self.quat.inverse() * -dv.normalize_or_zero();
             let [w, _, l] = self.def.body.size;
             self.hit = (speed, Vec3::new(from.x * w * 0.5, 0.0, from.z * l * 0.5 - self.c.a + self.c.wb * 0.5));
+            self.hit_with = crate::common::hit::CAR;
         }
     }
 
@@ -1085,6 +1100,7 @@ impl Vehicle {
             if k >= SKID_PLATE || (k < 4 && -vn < BUMPER_KNOCK) { continue; }
             if -vn > 1.5 && -vn > self.hit.0 {
                 self.hit = (-vn, p_b);
+                self.hit_with = crate::common::hit::GROUND;
             }
             if -vn > 1.5 { self.impact = self.impact.max(-vn); }
         }
@@ -1168,6 +1184,7 @@ impl Vehicle {
         s.shift_count = self.shifts;
         s.impact = self.impact;
         s.impact_at = self.hit.1;
+        s.impact_with = self.hit_with;
         s.abs = self.abs_act;
         s.scrape = self.scrape;
         let _ = c;
