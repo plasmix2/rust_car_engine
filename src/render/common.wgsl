@@ -161,17 +161,28 @@ fn cascade(i: i32, m: mat4x4<f32>, wp: vec3<f32>) -> vec2<f32> {
     var s = 0.0;
     let t = g.qual.x;
     if (g.qual2.y > 0.5) {
-        // Ultra: 16 taps on a Poisson disc, turned per pixel so the banding becomes fine noise
-        // (which the supersampling then averages away); the near cascade stays crisp at contact
+        // Ultra: 16 taps on a Poisson disc (the first four one per quadrant, at the rim), turned per
+        // pixel so the banding becomes fine noise (which the supersampling then averages away); the
+        // near cascade stays crisp at contact
         var pd = array<vec2<f32>, 16>(
+            vec2<f32>(0.975, 0.756), vec2<f32>(-0.814, 0.914), vec2<f32>(-0.815, -0.879), vec2<f32>(0.443, -0.975),
             vec2<f32>(-0.942, -0.399), vec2<f32>(0.946, -0.769), vec2<f32>(-0.094, -0.929), vec2<f32>(0.345, 0.294),
-            vec2<f32>(-0.916, 0.458), vec2<f32>(-0.815, -0.879), vec2<f32>(-0.383, 0.277), vec2<f32>(0.975, 0.756),
-            vec2<f32>(0.443, -0.975), vec2<f32>(0.537, -0.474), vec2<f32>(-0.265, -0.419), vec2<f32>(0.792, 0.191),
-            vec2<f32>(-0.242, 0.997), vec2<f32>(-0.814, 0.914), vec2<f32>(0.200, 0.786), vec2<f32>(0.144, -0.141));
+            vec2<f32>(-0.916, 0.458), vec2<f32>(-0.383, 0.277), vec2<f32>(0.537, -0.474), vec2<f32>(-0.265, -0.419),
+            vec2<f32>(0.792, 0.191), vec2<f32>(-0.242, 0.997), vec2<f32>(0.200, 0.786), vec2<f32>(0.144, -0.141));
         let a = hash21(wp.xz * 37.0 + wp.y * 11.0) * 6.2832;
         let cs = vec2<f32>(cos(a), sin(a));
         let rad = t * select(1.6, 2.4, i == 0);
-        for (var k = 0; k < 16; k++) {
+        // the first four taps sit far apart around the disc: when they all agree the pixel is
+        // well inside the light or the shadow, and the other twelve would only say the same
+        // (most of the screen, so this saves most of the filter's cost)
+        for (var k = 0; k < 4; k++) {
+            let o = vec2<f32>(pd[k].x * cs.x - pd[k].y * cs.y, pd[k].x * cs.y + pd[k].y * cs.x);
+            s += textureSampleCompareLevel(shadow_tex, shadow_samp, uv + o * rad, i, c.z);
+        }
+        if (s < 0.001 || s > 3.999) {
+            return vec2<f32>(s * 0.25, 1.0 - smoothstep(0.85, 0.98, edge));
+        }
+        for (var k = 4; k < 16; k++) {
             let o = vec2<f32>(pd[k].x * cs.x - pd[k].y * cs.y, pd[k].x * cs.y + pd[k].y * cs.x);
             s += textureSampleCompareLevel(shadow_tex, shadow_samp, uv + o * rad, i, c.z);
         }
