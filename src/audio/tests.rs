@@ -429,7 +429,8 @@ fn director_events() {
     s.handbrake = 0.0;
     assert_eq!(one(&mut d, &s), vec![Event::Handbrake(false)]);
     s.impact = 5.0;
-    assert!(matches!(one(&mut d, &s)[..], [Event::Crash(a)] if a > 4.0));
+    s.impact_with = crate::common::hit::ROCK;
+    assert!(matches!(one(&mut d, &s)[..], [Event::Crash(a), Event::Impact(crate::common::hit::ROCK, b)] if a > 4.0 && a == b));
     s.impact = 0.0;
     s.wheels[1].susp_vel = 1.5;
     assert!(matches!(one(&mut d, &s)[..], [Event::Thump(1, _)]));
@@ -456,9 +457,10 @@ fn ring_params_and_events_round_trip() {
         }
         assert_eq!(sh.pop(), None);
     }
-    for s in [Sfx::CountBeep, Sfx::CountGo, Sfx::Checkpoint, Sfx::Finish, Sfx::NewRecord, Sfx::Thunder, Sfx::UiTick, Sfx::Reset] {
+    for s in [Sfx::CountBeep, Sfx::CountGo, Sfx::Checkpoint, Sfx::Finish, Sfx::NewRecord, Sfx::Thunder, Sfx::ThunderFar, Sfx::UiTick, Sfx::Reset] {
         assert_eq!(Event::unpack(Event::Sfx(s).pack()), Some(Event::Sfx(s)));
     }
+    assert_eq!(Event::unpack(Event::Impact(4, 7.5).pack()), Some(Event::Impact(4, 7.5)));
     let p = Params { rpm: 4321.0, paused: 1.0, load4: [1.0, 2.0, 3.0, 4.0], con4: [0.0, 1.0, 0.0, 1.0], ..Default::default() };
     sh.store(&p);
     assert_eq!(sh.load(), p);
@@ -802,4 +804,84 @@ fn shipped_recordings_sit_with_the_synth() {
     println!("gravel at 20 m/s: synth {synth:.1} dBFS, with recording {both:.1}");
     assert!(both > synth + 1.0 && both < synth + 8.0);
     write_wav("rec_gravel", &steady(&car, 4.0, Opt { rec: true, ..ALL }, rolling(20.0), Env::default()));
+}
+
+#[test]
+fn recorded_weather_snow_and_impacts() {
+    use super::samples::{Bank, Kind};
+    use crate::common::hit;
+    let bank = Bank::load(concat!(env!("CARGO_MANIFEST_DIR"), "/assets/audio"), SR);
+    // plenty to pick from, so no two crashes sound alike
+    for (k, n) in [(Kind::HitLight, 8), (Kind::HitHeavy, 8), (Kind::HitRock, 4), (Kind::Grind, 6), (Kind::Thunder, 5), (Kind::ThunderFar, 4), (Kind::Snow, 12)] {
+        assert!(bank.takes(k) >= n, "{k:?}: only {} takes", bank.takes(k));
+    }
+    let car = car("rally");
+    let rec = |o: Opt| Opt { rec: true, ..o };
+    let at = |t: f32, x: f32| (t - x).abs() < 0.005;
+
+    // thunder: the recordings sit about where the synth did, the far ones well below the close ones
+    let thunder = |s: Sfx, r: bool| {
+        let x = run(&car, 14.0, Opt { rec: r, ..solo(layer::WORLD) }, |t| (rolling(0.0), Env::default(), if at(t, 0.5) { vec![Event::Sfx(s)] } else { vec![] }));
+        if r {
+            write_wav(&format!("rec_{s:?}").to_lowercase(), &x);
+        }
+        rms_db(&x)
+    };
+    let (synth, near, far) = (thunder(Sfx::Thunder, false), thunder(Sfx::Thunder, true), thunder(Sfx::ThunderFar, true));
+    println!("thunder: synth {synth:.1} dBFS, recorded close {near:.1}, far {far:.1}");
+    assert!((near - synth).abs() < 6.0);
+    assert!(far < near - 3.0 && far > near - 18.0);
+
+    // rain: the recording replaces most of the synthesised hiss, at about the same level, in and out
+    let wet = Env { rain: 1.0, wet: 1.0, ..Default::default() };
+    for inside in [0.0, 1.0] {
+        let e = Env { inside, ..wet };
+        let synth = rms_db(&steady(&car, 4.0, solo(layer::WORLD), rolling(0.0), e));
+        let both = rms_db(&steady(&car, 4.0, rec(solo(layer::WORLD)), rolling(0.0), e));
+        println!("rain, inside {inside}: synth {synth:.1} dBFS, with recording {both:.1}");
+        assert!((both - synth).abs() < 5.0);
+    }
+    write_wav("rec_rain_inside", &steady(&car, 6.0, rec(ALL), rolling(0.0), Env { inside: 1.0, ..wet }));
+
+    // snow: the crunches come with speed and sit on top of the synthesised tyres without burying them
+    let on_snow = |v: f32, slip: f32| {
+        let mut s = rolling(v);
+        s.wheels.iter_mut().for_each(|w| { w.surface = 5; w.slip_speed = slip; });
+        s
+    };
+    let (synth, both) = (
+        rms_db(&steady(&car, 3.0, solo(layer::TIRES), on_snow(12.0, 0.3), Env::default())),
+        rms_db(&steady(&car, 3.0, rec(solo(layer::TIRES)), on_snow(12.0, 0.3), Env::default())),
+    );
+    println!("snow at 12 m/s: synth {synth:.1} dBFS, with recordings {both:.1}");
+    assert!(both > synth + 1.0 && both < synth + 9.0);
+    let slow = rms_db(&steady(&car, 3.0, rec(solo(layer::TIRES)), on_snow(2.0, 0.0), Env::default()));
+    assert!(slow < both - 6.0, "snow at 2 m/s {slow:.1} vs 12 m/s {both:.1}");
+    write_wav("rec_snow", &run(&car, 8.0, rec(ALL), |t| (on_snow(3.0 + 3.0 * t, if t > 5.0 { 6.0 } else { 0.3 }), Env::default(), vec![])));
+
+    // what was hit: a boulder or a guardrail adds its own sound on top of the crash
+    let crash = |with: u8| {
+        let x = run(&car, 2.5, rec(solo(layer::BODY)), |t| {
+            let mut s = rolling(0.0);
+            if at(t, 0.3) {
+                s.impact = 6.0;
+                s.impact_with = with;
+            }
+            (s, Env::default(), vec![])
+        });
+        write_wav(&format!("rec_hit_{with}"), &x);
+        rms_db(&x)
+    };
+    let (post, rock, rail) = (crash(hit::POST), crash(hit::ROCK), crash(hit::RAIL));
+    println!("crash at 6 m/s into a post {post:.1} dBFS, a rock {rock:.1}, a guardrail {rail:.1}");
+    assert!(rock > post + 1.0 && rail > post + 1.0);
+    assert!(rock < post + 9.0 && rail < post + 9.0);
+
+    // scraping starts with a screech
+    let scrape = rms_db(&run(&car, 1.0, rec(solo(layer::BODY)), |t| {
+        let mut s = rolling(8.0);
+        s.scrape = if t > 0.5 { 12000.0 } else { 0.0 };
+        (s, Env::default(), vec![])
+    })[(0.5 * SR) as usize * 2..]);
+    assert!(scrape > -40.0, "scrape start {scrape:.1} dBFS");
 }

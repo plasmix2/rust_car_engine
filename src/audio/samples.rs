@@ -1,5 +1,5 @@
 //! Recorded sound effects. Files in `<sample_dir>/sfx/` named `<kind>_<n>.wav` (16-bit PCM, any
-//! rate, mono or stereo; n = 1..9) are loaded at start-up. When a kind has recordings they play
+//! rate, mono or stereo; n = 1..24) are loaded at start-up. When a kind has recordings they play
 //! instead of the synthesised version of that sound; with none, the synth carries on as before.
 use super::dsp::*;
 
@@ -20,8 +20,26 @@ pub enum Kind {
     Scrape,
     /// loop: tyres rolling over gravel
     Gravel,
+    /// the body striking a boulder: stone on metal
+    HitRock,
+    /// bits of the car clattering down after a big crash
+    Debris,
+    /// a short screech of metal grinding along something (a guardrail, the road)
+    Grind,
+    /// thunder close by: a crack, then the rumble
+    Thunder,
+    /// thunder far away: a low roll
+    ThunderFar,
+    /// loop: rain falling all around, heard outside
+    Rain,
+    /// loop: rain drumming on the roof, heard in the cabin
+    RainRoof,
+    /// one tyre's worth of snow packing down: a crunch, played over and over as the wheels turn
+    Snow,
+    /// loop: the hiss and creak of tyres rolling on snow, under the crunches
+    SnowBed,
 }
-pub const KINDS: [(Kind, &str); 7] = [
+pub const KINDS: [(Kind, &str); 16] = [
     (Kind::HitLight, "hit_light"),
     (Kind::HitHeavy, "hit_heavy"),
     (Kind::Glass, "glass"),
@@ -29,7 +47,63 @@ pub const KINDS: [(Kind, &str); 7] = [
     (Kind::Bottom, "bottom"),
     (Kind::Scrape, "scrape"),
     (Kind::Gravel, "gravel"),
+    (Kind::HitRock, "hit_rock"),
+    (Kind::Debris, "debris"),
+    (Kind::Grind, "grind"),
+    (Kind::Thunder, "thunder"),
+    (Kind::ThunderFar, "thunder_far"),
+    (Kind::Rain, "rain"),
+    (Kind::RainRoof, "rain_roof"),
+    (Kind::Snow, "snow"),
+    (Kind::SnowBed, "snow_bed"),
 ];
+/// Most takes of one kind that are looked for.
+pub const MAX_TAKES: u32 = 24;
+
+/// Where a kind's sound goes in the mix.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Bus {
+    Body,
+    Tire,
+    Amb,
+    Rain,
+    Roof,
+}
+fn bus(k: Kind) -> Bus {
+    match k {
+        Kind::Gravel | Kind::Snow | Kind::SnowBed => Bus::Tire,
+        Kind::Thunder | Kind::ThunderFar => Bus::Amb,
+        Kind::Rain => Bus::Rain,
+        Kind::RainRoof => Bus::Roof,
+        _ => Bus::Body,
+    }
+}
+
+/// One frame of recordings, by where they go in the mix.
+#[derive(Clone, Copy, Default)]
+pub struct Out {
+    /// knocks, crashes, scraping: outside the car
+    pub body: [f32; 2],
+    /// tyre sounds (gravel bed, snow)
+    pub tire: [f32; 2],
+    /// thunder
+    pub amb: [f32; 2],
+    /// rain all around, heard outside
+    pub rain: [f32; 2],
+    /// rain on the roof, heard only in the cabin
+    pub roof: [f32; 2],
+}
+impl Out {
+    fn bus(&mut self, b: Bus) -> &mut [f32; 2] {
+        match b {
+            Bus::Body => &mut self.body,
+            Bus::Tire => &mut self.tire,
+            Bus::Amb => &mut self.amb,
+            Bus::Rain => &mut self.rain,
+            Bus::Roof => &mut self.roof,
+        }
+    }
+}
 
 #[derive(Default, Clone)]
 pub struct Bank {
@@ -41,7 +115,7 @@ impl Bank {
         let sets = KINDS
             .iter()
             .map(|(_, name)| {
-                (1..=9)
+                (1..=MAX_TAKES)
                     .filter_map(|n| super::voice::find(&format!("{dir}/sfx/{name}_{n}.wav")))
                     .filter_map(|p| std::fs::read(p).ok())
                     .filter_map(|b| decode_wav(&b))
@@ -54,6 +128,10 @@ impl Bank {
     }
     pub fn has(&self, k: Kind) -> bool {
         self.sets.get(k as usize).is_some_and(|s| !s.is_empty())
+    }
+    /// How many takes of `k` were found.
+    pub fn takes(&self, k: Kind) -> usize {
+        self.sets.get(k as usize).map_or(0, |s| s.len())
     }
     fn get(&self, k: Kind, pick: u32) -> Option<&[f32]> {
         let s = self.sets.get(k as usize)?;
@@ -76,6 +154,8 @@ struct Shot {
 /// A looping recording whose level (and a little pitch) follows the game.
 #[derive(Clone, Copy, Default)]
 struct Loop {
+    /// which take is playing; a fresh one is picked each time the loop starts from silence
+    clip: u32,
     pos: f32,
     gain: f32,
     target: f32,
@@ -84,17 +164,19 @@ struct Loop {
 
 pub struct Player {
     bank: Bank,
-    shots: [Shot; 16],
-    loops: [Loop; 2],
+    shots: [Shot; SHOTS],
+    loops: [Loop; LOOPS],
     rng: Rng,
     a_loop: f32,
 }
 
-const LOOP_KINDS: [Kind; 2] = [Kind::Scrape, Kind::Gravel];
+const SHOTS: usize = 40;
+const LOOPS: usize = 5;
+const LOOP_KINDS: [Kind; LOOPS] = [Kind::Scrape, Kind::Gravel, Kind::Rain, Kind::RainRoof, Kind::SnowBed];
 
 impl Player {
     pub fn new(bank: Bank, sr: f32) -> Self {
-        Player { bank, shots: [Shot::default(); 16], loops: [Loop { rate: 1.0, ..Default::default() }; 2], rng: Rng::new(0x5a3c), a_loop: alpha(0.05, 1.0 / sr) }
+        Player { bank, shots: [Shot::default(); SHOTS], loops: [Loop { rate: 1.0, ..Default::default() }; LOOPS], rng: Rng::new(0x5a3c), a_loop: alpha(0.05, 1.0 / sr) }
     }
     pub fn has(&self, k: Kind) -> bool {
         self.bank.has(k)
@@ -102,16 +184,28 @@ impl Player {
     /// Play a recording of `k` (a random take, slightly varied in pitch). `gain` linear, `pan` -1..1.
     /// Returns false if there is none, so the caller can fall back to the synth.
     pub fn play(&mut self, k: Kind, gain: f32, pan: f32, delay_s: f32, sr: f32) -> bool {
+        let rate = 1.0 + 0.06 * self.rng.white();
+        self.play_at(k, gain, pan, delay_s, rate, sr)
+    }
+    /// As `play`, at a given playback rate (1 = as recorded, 2 = an octave up and twice as short).
+    pub fn play_at(&mut self, k: Kind, gain: f32, pan: f32, delay_s: f32, rate: f32, sr: f32) -> bool {
         if !self.bank.has(k) {
             return false;
         }
         let clip = self.rng.next_u32();
-        let rate = 1.0 + 0.06 * self.rng.white();
-        // free voice, else the oldest
+        // a free voice, else the oldest snow crunch (there are plenty more coming), else the oldest
         let i = self.shots.iter().position(|s| !s.on).unwrap_or_else(|| {
-            self.shots.iter().enumerate().max_by(|a, b| a.1.pos.total_cmp(&b.1.pos)).map(|x| x.0).unwrap_or(0)
+            let oldest = |snow: bool| {
+                self.shots
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, s)| !snow || s.kind == Kind::Snow as usize)
+                    .max_by(|a, b| a.1.pos.total_cmp(&b.1.pos))
+                    .map(|x| x.0)
+            };
+            oldest(true).or_else(|| oldest(false)).unwrap_or(0)
         });
-        self.shots[i] = Shot { kind: k as usize, clip, pos: 0.0, rate, delay: (delay_s * sr) as u32, gain, pan: pan.clamp(-1.0, 1.0), on: true };
+        self.shots[i] = Shot { kind: k as usize, clip, pos: 0.0, rate: rate.clamp(0.25, 4.0), delay: (delay_s * sr) as u32, gain, pan: pan.clamp(-1.0, 1.0), on: true };
         true
     }
     /// Set a loop's level 0..1 and pitch (1 = as recorded).
@@ -126,11 +220,10 @@ impl Player {
         self.loops.iter_mut().for_each(|l| l.gain = 0.0);
     }
 
-    /// One frame: (body sounds, tyre sounds).
+    /// One frame of everything recorded that is playing.
     #[inline]
-    pub fn tick(&mut self) -> ([f32; 2], [f32; 2]) {
-        let mut o = [0.0; 2];
-        let mut t = [0.0; 2];
+    pub fn tick(&mut self) -> Out {
+        let mut o = Out::default();
         for s in self.shots.iter_mut() {
             if !s.on {
                 continue;
@@ -139,7 +232,8 @@ impl Player {
                 s.delay -= 1;
                 continue;
             }
-            let Some(x) = self.bank.get(KINDS[s.kind].0, s.clip) else {
+            let k = KINDS[s.kind].0;
+            let Some(x) = self.bank.get(k, s.clip) else {
                 s.on = false;
                 continue;
             };
@@ -150,38 +244,62 @@ impl Player {
             }
             let f = s.pos - i as f32;
             let y = (x[i] + (x[i + 1] - x[i]) * f) * s.gain;
-            o[0] += y * (0.5 * (1.0 - s.pan)).sqrt() * 1.41;
-            o[1] += y * (0.5 * (1.0 + s.pan)).sqrt() * 1.41;
+            let out = o.bus(bus(k));
+            out[0] += y * (0.5 * (1.0 - s.pan)).sqrt() * 1.41;
+            out[1] += y * (0.5 * (1.0 + s.pan)).sqrt() * 1.41;
             s.pos += s.rate;
         }
         for (l, k) in self.loops.iter_mut().zip(LOOP_KINDS) {
+            if l.gain < 1e-4 && l.target > 0.0 {
+                // starting from silence: a fresh take, from somewhere in the middle
+                l.clip = self.rng.next_u32();
+                if let Some(x) = self.bank.get(k, l.clip) {
+                    l.pos = self.rng.uniform() * 0.5 * x.len() as f32;
+                }
+            }
             l.gain += self.a_loop * (l.target - l.gain);
             if l.gain < 1e-4 {
                 continue;
             }
-            let Some(x) = self.bank.get(k, 0) else { continue };
+            let Some(x) = self.bank.get(k, l.clip) else { continue };
             let n = x.len() as f32;
             if n < 4.0 {
                 continue;
             }
             // crossfade the loop point over 50 ms so it never clicks
             let fade = (n * 0.25).min(2400.0);
-            let i = l.pos as usize;
-            let mut y = x[i];
-            if l.pos > n - fade {
-                let w = (l.pos - (n - fade)) / fade;
-                let j = ((l.pos - (n - fade)) as usize).min(x.len() - 1);
-                y = y * (1.0 - w) + x[j] * w;
+            if l.pos >= n - 1.0 {
+                l.pos = 0.0;
             }
-            let y = y * l.gain;
-            let out = if k == Kind::Gravel { &mut t } else { &mut o };
+            let at = |p: f32| {
+                let i = (p as usize).min(x.len() - 1);
+                let mut y = x[i];
+                if p > n - fade {
+                    let w = (p - (n - fade)) / fade;
+                    let j = ((p - (n - fade)) as usize).min(x.len() - 1);
+                    y = y * (1.0 - w) + x[j] * w;
+                }
+                y
+            };
+            let y = at(l.pos) * l.gain;
+            // weather all around: the right ear hears another stretch of the same recording
+            let y_r = if matches!(k, Kind::Rain | Kind::RainRoof) {
+                let mut p = l.pos + 0.5 * (n - fade);
+                if p >= n - 1.0 {
+                    p -= n - fade;
+                }
+                at(p) * l.gain
+            } else {
+                y
+            };
+            let out = o.bus(bus(k));
             out[0] += y;
-            out[1] += y;
+            out[1] += y_r;
             l.pos += l.rate;
             if l.pos >= n - 1.0 {
                 l.pos -= n - fade;
             }
         }
-        (o, t)
+        o
     }
 }

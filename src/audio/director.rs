@@ -65,12 +65,14 @@ pub enum Event {
     Bottom(u8, f32),
     Land(f32),
     Crash(f32),
+    /// what a crash was against (`common::hit::*`) and how hard, sent just after its `Crash`
+    Impact(u8, f32),
     Handbrake(bool),
     Clunk(f32),
     Shift,
 }
-const SFX: [Sfx; 8] =
-    [Sfx::CountBeep, Sfx::CountGo, Sfx::Checkpoint, Sfx::Finish, Sfx::NewRecord, Sfx::Thunder, Sfx::UiTick, Sfx::Reset];
+const SFX: [Sfx; 9] =
+    [Sfx::CountBeep, Sfx::CountGo, Sfx::Checkpoint, Sfx::Finish, Sfx::NewRecord, Sfx::Thunder, Sfx::UiTick, Sfx::Reset, Sfx::ThunderFar];
 
 impl Event {
     pub fn pack(self) -> u64 {
@@ -85,6 +87,7 @@ impl Event {
             Event::Handbrake(on) => (7, on as u8, 0.0),
             Event::Clunk(a) => (8, 0, a),
             Event::Shift => (9, 0, 0.0),
+            Event::Impact(m, a) => (10, m, a),
         };
         code << 40 | (b as u64) << 32 | f.to_bits() as u64
     }
@@ -102,6 +105,7 @@ impl Event {
             7 => Event::Handbrake(b != 0),
             8 => Event::Clunk(a),
             9 => Event::Shift,
+            10 => Event::Impact(b, a),
             _ => return None,
         })
     }
@@ -119,6 +123,8 @@ pub struct Director {
     crash_acc: f32,
     crash_lock: f32,
     crash_last: f32,
+    /// what the hardest hit gathered so far was against, and how hard it was
+    crash_with: (u8, f32),
     rough: f32,
 }
 
@@ -136,6 +142,7 @@ impl Director {
             crash_acc: 0.0,
             crash_lock: 0.0,
             crash_last: 0.0,
+            crash_with: (0, 0.0),
             rough: 0.0,
         }
     }
@@ -210,8 +217,16 @@ impl Director {
         if self.crash_lock <= 0.0 {
             self.crash_last = 0.0;
         }
+        if self.crash_acc < 0.05 {
+            self.crash_with = (0, 0.0);
+        }
+        if hit > self.crash_with.1 {
+            self.crash_with = (s.impact_with, hit);
+        }
         if hit > 0.0 && self.crash_acc > 0.5 && self.crash_acc > 1.6 * self.crash_last {
             emit(Event::Crash(self.crash_acc));
+            emit(Event::Impact(self.crash_with.0, self.crash_acc));
+            self.crash_with = (0, 0.0);
             self.crash_last = self.crash_acc;
             self.crash_lock = 0.15;
             self.crash_acc = 0.0;

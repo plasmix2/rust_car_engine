@@ -423,7 +423,10 @@ struct Game {
     lights: Option<bool>,
     flash: f32,
     next_bolt: f32,
-    thunder: Vec<f32>,
+    /// seconds to the next far-off roll of thunder with no bolt in sight
+    next_rumble: f32,
+    /// thunder on its way: (seconds until it arrives, close or far)
+    thunder: Vec<(f32, Sfx)>,
     rng: u32,
     last_wheels: Option<[Vec3; 4]>,
     muted: bool,
@@ -712,6 +715,7 @@ impl Game {
             lights: None,
             flash: 0.0,
             next_bolt: 6.0,
+            next_rumble: 12.0,
             thunder: Vec::new(),
             rng: 0x9E37_79B9,
             last_wheels: None,
@@ -2717,19 +2721,30 @@ impl Game {
             self.next_bolt -= dt;
             if self.next_bolt < 0.0 {
                 self.next_bolt = 7.0 + 16.0 * self.rnd();
-                self.flash = 0.5 + 0.6 * self.rnd();
-                let delay = 0.8 + 2.5 * self.rnd();
-                self.thunder.push(delay);
+                // sound takes about 3 s a kilometre: a late clap is a distant one
+                let delay = 0.8 + 3.5 * self.rnd();
+                self.flash = (0.5 + 0.6 * self.rnd()) * if delay > 3.0 { 0.5 } else { 1.0 };
+                self.thunder.push((delay, if delay > 3.0 { Sfx::ThunderFar } else { Sfx::Thunder }));
             }
         }
-        let mut due = 0;
-        self.thunder.retain_mut(|t| {
+        // and further off still, behind the clouds, while it is raining at all
+        if self.rain > 0.3 {
+            self.next_rumble -= dt;
+            if self.next_rumble < 0.0 {
+                self.next_rumble = 14.0 + 26.0 * self.rnd();
+                self.flash = self.flash.max(0.12 * self.rnd());
+                let delay = 4.0 + 4.0 * self.rnd();
+                self.thunder.push((delay, Sfx::ThunderFar));
+            }
+        }
+        let mut due = Vec::new();
+        self.thunder.retain_mut(|(t, s)| {
             *t -= dt;
-            if *t <= 0.0 { due += 1; }
+            if *t <= 0.0 { due.push(*s); }
             *t > 0.0
         });
-        for _ in 0..due {
-            self.sfx(Sfx::Thunder);
+        for s in due {
+            self.sfx(s);
         }
 
         // ---- stage

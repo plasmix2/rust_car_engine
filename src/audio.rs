@@ -232,6 +232,10 @@ pub struct Mixer {
     world: world::World,
     voice: voice::Voice,
     rec: samples::Player,
+    /// recorded-sound bookkeeping: scraping now, and each wheel's run up to its next snow crunch
+    scraping: bool,
+    snow_run: [f32; 4],
+    rng: Rng,
     rev: Reverb,
     p: Params,
     g: G,
@@ -271,6 +275,9 @@ impl Mixer {
             world: world::World::new(sr),
             voice: voice::Voice::new(clips, sr),
             rec: samples::Player::new(samples::Bank::default(), sr),
+            scraping: false,
+            snow_run: [0.0; 4],
+            rng: Rng::new(0x51ed),
             rev: Reverb::new(sr),
             p: Params { master: 1.0, rpm: car.engine.idle_rpm, ..Default::default() },
             g: G {
@@ -345,7 +352,17 @@ impl Mixer {
     pub fn event(&mut self, e: Event) {
         let paused = self.p.paused > 0.5;
         match e {
-            Event::Sfx(Sfx::Thunder) if paused => {}
+            Event::Sfx(Sfx::Thunder | Sfx::ThunderFar) if paused => {}
+            Event::Sfx(s @ (Sfx::Thunder | Sfx::ThunderFar)) => {
+                use samples::Kind;
+                let (k, g) = if s == Sfx::Thunder { (Kind::Thunder, 1.0) } else { (Kind::ThunderFar, 0.8) };
+                let pan = 0.6 * self.rng.white();
+                // a touch of pitch spread on top of the player's own: no two storms sound the same
+                let rate = self.rng.range(0.88, 1.08);
+                if !self.rec.play_at(k, g * self.rng.range(0.75, 1.0), pan, 0.0, rate, self.sr) {
+                    self.world.sfx(s);
+                }
+            }
             Event::Sfx(s) => self.world.sfx(s),
             Event::Voice(i) => self.voice.push(i),
             Event::VoiceFlush => self.voice.flush(),
@@ -367,12 +384,44 @@ impl Mixer {
                 let k = if a > 6.0 && self.rec.has(Kind::HitHeavy) { Kind::HitHeavy } else { Kind::HitLight };
                 // the synth crash is compressed (soft knocks still carry), so follow it
                 let g = (1.6 * (a / 5.0).max(0.0).powf(0.6)).clamp(0.3, 2.4);
-                if self.rec.play(k, g, 0.0, 0.0, self.sr) {
+                let pan = 0.25 * self.rng.white();
+                if self.rec.play(k, g, pan, 0.0, self.sr) {
+                    // a middling knock sometimes has a second panel give a moment later
+                    if (2.5..6.0).contains(&a) && self.rng.uniform() < 0.4 {
+                        self.rec.play(Kind::HitLight, 0.45 * g, -pan, self.rng.range(0.03, 0.09), self.sr);
+                    }
                     if a > 7.0 {
                         self.rec.play(Kind::Glass, g, 0.2, 0.01, self.sr);
                     }
+                    // a big one sheds bits that clatter down after it
+                    if a > 9.0 {
+                        let d = self.rng.range(0.12, 0.3);
+                        self.rec.play(Kind::Debris, 0.5 * g, 0.5 * self.rng.white(), d, self.sr);
+                    }
                 } else {
                     self.world.crash(a);
+                }
+            }
+            Event::Impact(with, a) => {
+                use crate::common::hit;
+                use samples::Kind;
+                // on top of the crash: what it was against
+                let g = (1.4 * (a / 5.0).max(0.0).powf(0.6)).clamp(0.25, 2.2);
+                let pan = 0.3 * self.rng.white();
+                match with {
+                    hit::ROCK => {
+                        self.rec.play(Kind::HitRock, g, pan, 0.0, self.sr);
+                    }
+                    hit::RAIL => {
+                        self.rec.play(Kind::Grind, 0.9 * g, pan, 0.02, self.sr);
+                    }
+                    hit::CAR => {
+                        self.rec.play(Kind::HitLight, 0.6 * g, pan, self.rng.range(0.01, 0.04), self.sr);
+                    }
+                    hit::GROUND if a > 3.0 => {
+                        self.rec.play(Kind::Land, 0.8 * g, pan, 0.0, self.sr);
+                    }
+                    _ => {}
                 }
             }
             Event::Handbrake(on) => self.world.handbrake(on),
@@ -409,9 +458,46 @@ impl Mixer {
         self.rev.tunnel += a(0.25) * (p.tunnel - self.rev.tunnel);
         self.tires.bridge = p.bridge;
         self.rec.set_loop(samples::Kind::Scrape, 1.5 * p.scrape, 0.85 + 0.3 * (p.speed / 10.0).min(1.0));
+        let fast = (p.speed / 25.0).min(1.0);
+        // metal meeting the ground: a screech as the drag starts
+        if !self.scraping && p.scrape > 0.15 && p.paused < 0.5 {
+            self.scraping = true;
+            self.rec.play(samples::Kind::Grind, (1.6 * p.scrape).min(1.4), 0.4 * self.rng.white(), 0.0, self.sr);
+        } else if self.scraping && p.scrape < 0.04 {
+            self.scraping = false;
+        }
+        // real rain: all around outside, and drumming on the roof in the cabin
+        let rain_rec = self.rec.has(samples::Kind::Rain);
+        self.rec.set_loop(samples::Kind::Rain, 1.9 * p.rain, 1.0);
+        self.rec.set_loop(samples::Kind::RainRoof, 1.3 * p.rain * wi, 1.0);
+        // snow: a bed of hiss and creak, and a crunch every so often under each wheel on snow
+        let on_snow = |i: usize| p.con4[i] * (p.surf4[i].round() == 4.0) as u8 as f32;
+        let snow = (0..4).map(on_snow).sum::<f32>() / 4.0;
+        self.rec.set_loop(samples::Kind::SnowBed, 0.3 * snow * smoothstep(0.3, 5.0, p.speed) * (0.35 + 0.65 * fast), 0.8 + 0.4 * fast);
+        if self.rec.has(samples::Kind::Snow) && p.paused < 0.5 {
+            let mean = (p.load4.iter().sum::<f32>() / 4.0).max(1.0);
+            for i in 0..4 {
+                if on_snow(i) < 0.5 || p.speed < 0.2 {
+                    continue;
+                }
+                // the tread packs a fresh patch every few tens of centimetres; sliding grinds faster
+                let v = p.speed + 0.6 * p.slip4[i];
+                let before = self.snow_run[i];
+                self.snow_run[i] -= v * dt;
+                if self.snow_run[i] <= 0.0 {
+                    let delay = (before / v.max(0.1)).clamp(0.0, dt);
+                    self.snow_run[i] = self.rng.range(0.25, 0.55) * (1.0 + 0.02 * p.speed);
+                    let heavy = (p.load4[i] / mean).sqrt().min(1.6);
+                    let g = 0.18 * heavy * self.rng.range(0.6, 1.0) * smoothstep(0.2, 3.0, p.speed) * (0.6 + 0.4 * fast);
+                    let slide = (p.slip4[i] / 6.0).min(1.0);
+                    // faster, and squeakier when sliding: the crunches shorten and rise
+                    let rate = self.rng.range(1.0, 1.35) * (1.0 + 0.3 * fast + 0.25 * slide);
+                    self.rec.play_at(samples::Kind::Snow, g * (1.0 + 0.5 * slide), [-0.6, 0.6, -0.6, 0.6][i], delay, rate, self.sr);
+                }
+            }
+        }
         // recorded tyres-on-gravel bed under the synthesised stones, for wheels down on gravel
         let gravel = (0..4).map(|i| p.con4[i] * (p.surf4[i].round() <= 1.0) as u8 as f32).sum::<f32>() / 4.0;
-        let fast = (p.speed / 25.0).min(1.0);
         self.rec.set_loop(samples::Kind::Gravel, gravel * smoothstep(0.3, 4.0, p.speed) * (0.3 + 0.7 * fast), 0.75 + 0.45 * fast);
 
         self.eng.control(
@@ -432,6 +518,7 @@ impl Mixer {
                 rough: p.rough * (p.speed / 3.0).min(1.0),
                 grounded: p.grounded,
                 rain: p.rain,
+                rain_bed: if rain_rec { 0.35 } else { 1.0 },
                 night: p.night,
                 inside: wi,
                 forest: p.forest,
@@ -466,7 +553,8 @@ impl Mixer {
         let e = self.eng.tick();
         let t = self.tires.tick();
         let w = self.world.tick();
-        let (rc, rt) = self.rec.tick();
+        let r = self.rec.tick();
+        let (rc, rt) = (r.body, r.tire);
         let wi = self.inside;
         let [de, dr] = self.duck;
 
@@ -487,7 +575,7 @@ impl Mixer {
         let send = exhaust
             + (0.5 * (w.ext[0] + w.ext[1]) * g.body + w.horn * g.horn) * l_body
             + 0.2 * (t.crunch[0] + t.crunch[1]) * g.stones * l_tire
-            + (0.4 * w.thunder[0] * g.thunder + 1.2 * (w.birds[0] + w.birds[1]) * g.birds) * l_world
+            + (0.4 * (w.thunder[0] + r.amb[0] + r.amb[1]) * g.thunder + 1.2 * (w.birds[0] + w.birds[1]) * g.birds) * l_world
             // in a tunnel the walls throw back everything, tyres and engine included
             + self.rev.tunnel * (0.6 * exhaust + e.intake * g.intake * l_eng * de + 0.5 * (t.roar[0] + t.roar[1]) * g.roar * l_tire);
         let rv = self.rev.tick(send);
@@ -498,13 +586,15 @@ impl Mixer {
             let amb = w.wind[c] * g.wind
                 + w.rain_out[c] * g.rain_out
                 + w.thunder[c] * g.thunder
+                + r.amb[c] * g.thunder
+                + r.rain[c] * g.rain_out
                 + w.birds[c] * g.birds
                 + w.crickets[c] * g.crickets
                 + w.breeze[c] * g.breeze;
             let ext = mono_ext + (tire * l_tire + (w.ext[c] + rc[c]) * g.body * l_body + amb * l_world) * dr + rv[c] * g.reverb * (1.0 + 1.2 * self.rev.tunnel);
             // cabin: outside sounds have to come through the bodywork
             let ext = if wi > 0.01 { self.cab[c].lp(ext) * self.c_out } else { ext };
-            let int = mono_int + (w.int[c] * g.body * self.c_body * l_body + w.rain_roof[c] * g.rain_roof * wi * l_world) * dr;
+            let int = mono_int + (w.int[c] * g.body * self.c_body * l_body + (w.rain_roof[c] * wi + r.roof[c]) * g.rain_roof * l_world) * dr;
             o[c] = ext + int;
         }
         let v = self.voice.tick() * g.voice * on(layer::VOICE);

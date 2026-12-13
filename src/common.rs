@@ -68,6 +68,7 @@ pub struct VehicleState {
     pub shift_count: u32,  // goes up by one on every gear change
     pub impact: f32,       // m/s of speed lost in body collisions since the previous frame (0 = none)
     pub impact_at: Vec3,   // where on the car the hardest of those hits landed (body space)
+    pub impact_with: u8,   // what that hit was against: one of `hit::*`
     pub abs: f32,          // 0..1 how hard ABS is working (releasing the brakes)
     pub scrape: f32,       // body shell dragging on the ground: normal force (N) x sliding speed (m/s)
     pub wheels: [WheelState; 4],
@@ -85,6 +86,20 @@ pub struct Env {
     pub bridge: f32,  // 1 = on a bridge deck (plank rumble)
 }
 
+/// What the car struck, for `VehicleState::impact_with` (picks the crash sound).
+pub mod hit {
+    /// the ground, rolling over
+    pub const GROUND: u8 = 0;
+    /// a tree, post or wall
+    pub const POST: u8 = 1;
+    /// a boulder
+    pub const ROCK: u8 = 2;
+    /// another car
+    pub const CAR: u8 = 3;
+    /// a steel guardrail or bridge railing
+    pub const RAIL: u8 = 4;
+}
+
 /// One-shot sounds.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Sfx {
@@ -94,6 +109,8 @@ pub enum Sfx {
     Finish,
     NewRecord,
     Thunder,
+    /// thunder far off, with no flash to speak of
+    ThunderFar,
     UiTick,
     Reset,
 }
