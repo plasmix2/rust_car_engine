@@ -375,6 +375,8 @@ pub struct StageHud {
     pub tab: Option<usize>,
     /// prize money, shown under the tabs
     pub money: Option<String>,
+    /// command console, when open: the line being typed and recent lines
+    pub console: Option<(String, Vec<String>)>,
     /// update notice: (headline, detail, key hint, progress 0..1 or negative for none)
     pub update: Option<UpdateNote>,
 }
@@ -1183,6 +1185,26 @@ impl Hud {
             if controls_visible {
                 menus::controls(&mut ui, controls, &car.name);
             }
+        }
+
+        // =============== Command console ===============
+        if let Some((line, log)) = &stage.console {
+            let px = 22.0 * u;
+            let lh = 30.0 * u;
+            let rows = log.len() as f32 + 1.0;
+            let ch = (24.0 * u + rows * lh + 16.0 * u).max(170.0 * u);
+            b.quad([[0.0, 0.0], [w, 0.0], [w, ch], [0.0, ch]], [[0.01, 0.012, 0.03, 0.97]; 4]);
+            b.quad([[0.0, ch], [w, ch], [w, ch + 3.0 * u], [0.0, ch + 3.0 * u]], [ACC, [1.0, 0.50, 0.05, 1.0], [1.0, 0.50, 0.05, 1.0], ACC]);
+            let x = 40.0 * u;
+            let mut y = 24.0 * u + lh * 0.5;
+            for l in log {
+                let c = if l.starts_with('>') { [1.0, 1.0, 1.0, 0.55] } else { TEXT };
+                b.text(x, y, px, l, c, Align::Left, true, 0.0);
+                y += lh;
+            }
+            let blink = if (time * 2.0).fract() < 0.5 { "_" } else { " " };
+            b.text(x, y, px, &format!("> {line}{blink}"), [1.0, 0.82, 0.25, 1.0], Align::Left, true, 0.0);
+            b.text(w - x, y, 16.0 * u, "` or Esc to close  ·  type help", [1.0, 1.0, 1.0, 0.4], Align::Right, false, 0.0);
         }
     }
 }

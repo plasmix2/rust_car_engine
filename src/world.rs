@@ -211,6 +211,42 @@ pub struct Bridge {
     pub deck: Vec<Vec3>,
     lo: Vec2,
     hi: Vec2,
+    /// how it is built; only the looks change, the deck and its railings are the same for all
+    pub kind: BridgeKind,
+}
+
+/// The kinds of bridge, picked per bridge from where it stands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BridgeKind {
+    /// timber deck on deep steel plate girders and stone piers
+    Girder,
+    /// old stone viaduct: round arches, spandrel walls and a parapet
+    StoneArch,
+    /// steel through-truss with overhead bracing
+    Truss,
+    /// two concrete towers, sagging main cables and hangers
+    Suspension,
+    /// a steel bowstring arch over the road on each side, hangers down to the deck
+    Bowstring,
+}
+
+impl BridgeKind {
+    pub const ALL: [BridgeKind; 5] = [BridgeKind::Girder, BridgeKind::StoneArch, BridgeKind::Truss, BridgeKind::Suspension, BridgeKind::Bowstring];
+}
+
+/// How far out from the road centre a guardrail runs (on the verge, clear of the road).
+pub const RAIL_OFF: f32 = ROAD_HALF_WIDTH + 0.9;
+/// Height of the top of a guardrail above the road.
+pub const RAIL_TOP: f32 = 0.78;
+
+/// A run of steel guardrail along the edge of the road, where the land drops away or a bend
+/// tightens over a slope.
+#[derive(Clone, Debug)]
+pub struct Guardrail {
+    /// the foot of the rail line at road height, about every 2 m
+    pub pts: Vec<Vec3>,
+    /// level unit vector pointing away from the road at each point
+    pub out: Vec<Vec3>,
 }
 
 /// Half the width inside a tunnel, wall to wall.
@@ -260,6 +296,8 @@ pub struct Layout<'a> {
     pub rivers: u8,
     /// tunnels through hills
     pub tunnels: u8,
+    /// what each bridge is, in the order they are built (cycles through all kinds past the end)
+    pub bridge_kinds: &'a [BridgeKind],
 }
 /// Stretches of the lap (fraction start, end) that are tarmac, and how long each end blends into gravel.
 /// Tarmac stretches of the original stage, as fractions of the lap.
@@ -267,6 +305,117 @@ pub const ASPHALT: [(f32, f32); 2] = [(0.18, 0.36), (0.62, 0.78)];
 const ASPHALT_FADE: f32 = 0.024;
 
 /// How much of the road is tarmac at `t` (0..1 round the lap) for the given stretches.
+/// Level unit vector across a bridge deck at point `i` (to the left of the direction of travel).
+pub fn deck_side(deck: &[Vec3], i: usize) -> Vec3 {
+    let f = (deck[(i + 1).min(deck.len() - 1)] - deck[i.saturating_sub(1)]) * Vec3::new(1.0, 0.0, 1.0);
+    Vec3::new(-f.z, 0.0, f.x).normalize_or_zero()
+}
+
+/// Where a suspension bridge's towers stand (deck indices), how far out from the centre their legs
+/// are, and how far back along the road the cables are anchored.
+pub fn suspension_towers(deck: &[Vec3]) -> (usize, usize) {
+    (2.min(deck.len() / 3), (deck.len() - 3).max(deck.len() * 2 / 3))
+}
+pub const TOWER_OUT: f32 = DECK_HALF + 0.75;
+pub const ANCHOR_BACK: f32 = 7.0;
+
+/// The anchor block of a suspension cable: on the ground beyond deck end `k` (0 or the last), on
+/// side `s`.
+pub fn cable_anchor(deck: &[Vec3], k: usize, s: f32) -> Vec3 {
+    let inward = if k == 0 { deck[1] - deck[0] } else { deck[k - 1] - deck[k] };
+    let f = (inward * Vec3::new(1.0, 0.0, 1.0)).normalize_or_zero();
+    deck[k] - f * ANCHOR_BACK + deck_side(deck, k) * (s * TOWER_OUT)
+}
+
+/// The tower legs and cable anchors of a suspension bridge: (centre, radius) of each footing.
+fn suspension_footings(deck: &[Vec3]) -> Vec<(Vec3, f32)> {
+    let (t0, t1) = suspension_towers(deck);
+    let mut v = Vec::new();
+    for s in [-1.0f32, 1.0] {
+        for t in [t0, t1] {
+            v.push((deck[t] + deck_side(deck, t) * (s * TOWER_OUT), 0.6));
+        }
+        for k in [0, deck.len() - 1] {
+            v.push((cable_anchor(deck, k, s), 0.8));
+        }
+    }
+    v
+}
+
+/// Guardrail runs: on each side of the road wherever the land falls away steeply beside it, or on
+/// the outside of a bend over a slope; not on bridges (they have railings), in tunnels, at the start
+/// or over a river bank. `skip(i)` rules out centreline points.
+fn place_guardrails(w: &World, skip: &dyn Fn(usize) -> bool) -> Vec<Guardrail> {
+    let n = w.centerline.len();
+    let dir = |i: usize| (w.centerline[(i + 1) % n] - w.centerline[i % n]) * Vec3::new(1.0, 0.0, 1.0);
+    let side = |i: usize| { let d = (dir(i + n - 1) + dir(i)).normalize_or_zero(); Vec3::new(-d.z, 0.0, d.x) };
+    let mut out = Vec::new();
+    for s in [-1.0f32, 1.0] {
+        // 1. where the land drops away (or a bend runs out over a slope)
+        let want: Vec<bool> = (0..n)
+            .map(|i| {
+                let p = w.centerline[i];
+                let sd = side(i) * s;
+                let ground = |o: f32| { let q = p + sd * o; w.height(q.x, q.z) };
+                let drop = p.y - ground(ROAD_HALF_WIDTH + 6.0).min(ground(ROAD_HALF_WIDTH + 12.0)).min(ground(ROAD_HALF_WIDTH + 18.0));
+                let (d0, d1) = (dir(i + n - 6).normalize_or_zero(), dir(i + 6).normalize_or_zero());
+                // > 0 when the road bends away from this side, so this side is the outside
+                let turn = -(d0.x * d1.z - d0.z * d1.x) * s;
+                let sea = w.sea_depth(p.x + sd.x * (ROAD_HALF_WIDTH + 9.0), p.z + sd.z * (ROAD_HALF_WIDTH + 9.0)) > 0.0;
+                drop > 3.6 || (turn > 0.10 && drop > 2.0) || (sea && drop > 2.4)
+            })
+            .collect();
+        // 2. bridge small gaps, drop short bits, run on a few metres past each end
+        let mut on = want.clone();
+        for i in 0..n {
+            if want[i] {
+                for o in 1..=5 {
+                    if want[(i + o + 1) % n] {
+                        for k in 1..=o { on[(i + k) % n] = true; }
+                        break;
+                    }
+                }
+            }
+        }
+        let grown: Vec<bool> = (0..n).map(|i| (0..=6).any(|o| on[(i + n + 3 - o) % n])).collect();
+        // 3. never where something else stands
+        let ok = |i: usize| {
+            let p = w.centerline[i];
+            let q = p + side(i) * (s * RAIL_OFF);
+            !skip(i)
+                && (i + n - GATE_INDEX) % n > 12 && (GATE_INDEX + n - i) % n > 6
+                && w.deck_height(q.x, q.z).is_none()
+                && w.river_dist(q.x, q.z) > 26.0
+                && w.trees.iter().all(|t| (t.pos.x - q.x).hypot(t.pos.z - q.z) > 0.9 + 0.2 * t.scale)
+                && w.rocks.iter().all(|r| (r.0.x - q.x).hypot(r.0.z - q.z) > 0.75 * r.1 + 0.3)
+        };
+        let keep: Vec<bool> = (0..n).map(|i| grown[i] && ok(i)).collect();
+        // 4. collect the runs (a run may wrap round the lap's end), at least 24 m long
+        if keep.iter().all(|&k| k) {
+            continue;
+        }
+        let first = (0..n).find(|&i| !keep[i]).unwrap();
+        let mut i = 0;
+        while i < n {
+            let st = (first + i) % n;
+            if !keep[st] { i += 1; continue; }
+            let mut len = 0;
+            while i + len < n && keep[(st + len) % n] { len += 1; }
+            i += len;
+            if len < 12 { continue; }
+            let (mut pts, mut outs) = (Vec::with_capacity(len), Vec::with_capacity(len));
+            for o in 0..len {
+                let k = (st + o) % n;
+                let sd = side(k) * s;
+                pts.push(w.centerline[k] + sd * RAIL_OFF);
+                outs.push(sd);
+            }
+            out.push(Guardrail { pts, out: outs });
+        }
+    }
+    out
+}
+
 pub fn asphalt_in(spans: &[(f32, f32)], t: f32) -> f32 {
     spans.iter().map(|&(a, b)| smoothstep(a - ASPHALT_FADE, a + ASPHALT_FADE, t) * (1.0 - smoothstep(b - ASPHALT_FADE, b + ASPHALT_FADE, t))).fold(0.0, f32::max)
 }
@@ -391,6 +540,9 @@ pub struct World {
     rivers: Vec<River>,
     pub bridges: Vec<Bridge>,
     pub tunnels: Vec<Tunnel>,
+    pub guardrails: Vec<Guardrail>,
+    /// guardrail posts and bridge towers, kept apart from `solid` so they do not count as forest
+    rail_solid: std::collections::HashMap<(i32, i32), Vec<(f32, f32, f32, f32)>>,
     /// water surface along each river: (centre, half the width across), in runs
     pub water: Vec<Vec<(Vec3, Vec3)>>,
     /// Centreline indices of the jump crests.
@@ -869,7 +1021,7 @@ impl World {
         }
 
         // ---- 4. trees -----------------------------------------------------------------------------
-        let mut w = World { heights, surf, asphalt, mud, snow: layout.snow, grip, road_dist: dist.clone(), centerline, trees: Vec::new(), rocks: Vec::new(), solid: Default::default(), stones: Default::default(), deform: crate::deform::Deform::new(), rivers: rivers.clone(), bridges: Vec::new(), tunnels: Vec::new(), water: Vec::new(), jumps, wet: 0.0, length, coast: coast.clone() };
+        let mut w = World { heights, surf, asphalt, mud, snow: layout.snow, grip, road_dist: dist.clone(), centerline, trees: Vec::new(), rocks: Vec::new(), solid: Default::default(), stones: Default::default(), deform: crate::deform::Deform::new(), rivers: rivers.clone(), bridges: Vec::new(), tunnels: Vec::new(), guardrails: Vec::new(), rail_solid: Default::default(), water: Vec::new(), jumps, wet: 0.0, length, coast: coast.clone() };
         // bridge decks follow the road over the gorge, a little past each bank
         for &(st, len) in &spans {
             let deck: Vec<Vec3> = (0..len + 6).map(|o| w.centerline[(st + n_pts + o - 3) % n_pts]).collect();
@@ -878,7 +1030,9 @@ impl World {
                 lo = lo.min(Vec2::new(p.x, p.z));
                 hi = hi.max(Vec2::new(p.x, p.z));
             }
-            w.bridges.push(Bridge { deck, lo: lo - DECK_HALF, hi: hi + DECK_HALF });
+            let k = w.bridges.len();
+            let kind = layout.bridge_kinds.get(k).copied().unwrap_or(BridgeKind::ALL[k % BridgeKind::ALL.len()]);
+            w.bridges.push(Bridge { deck, lo: lo - DECK_HALF, hi: hi + DECK_HALF, kind });
         }
         // tunnels: the road through each, and the hillside that roofs it over
         for &(st, len, _) in &tunnel_spans {
@@ -1059,11 +1213,41 @@ impl World {
         for s in solids {
             w.solid.entry(((s.0 / 10.0).floor() as i32, (s.1 / 10.0).floor() as i32)).or_default().push(s);
         }
+
+        // guardrails, along drops and over the outside of bends on slopes. Placed after everything
+        // else and from no random numbers, so the rest of the stage is just as it was
+        w.guardrails = place_guardrails(&w, &|i| near_tunnel(i, 14) || near_bridge(i, 8));
+        // suspension bridge towers and cable anchors stand on the banks beside the road (kept with
+        // the guardrails, apart from the trees, so the forest sounds just as before)
+        for b in &w.bridges {
+            if b.kind == BridgeKind::Suspension {
+                for (p, r) in suspension_footings(&b.deck) {
+                    w.rail_solid.entry(((p.x / 10.0).floor() as i32, (p.z / 10.0).floor() as i32)).or_default().push((p.x, p.z, r, f32::INFINITY));
+                }
+            }
+        }
+        for g in &w.guardrails {
+            for pair in g.pts.windows(2) {
+                for f in [0.0, 0.5] {
+                    let p = pair[0].lerp(pair[1], f);
+                    w.rail_solid.entry(((p.x / 10.0).floor() as i32, (p.z / 10.0).floor() as i32)).or_default().push((p.x, p.z, 0.2, p.y + RAIL_TOP));
+                }
+            }
+            let p = *g.pts.last().unwrap();
+            w.rail_solid.entry(((p.x / 10.0).floor() as i32, (p.z / 10.0).floor() as i32)).or_default().push((p.x, p.z, 0.2, p.y + RAIL_TOP));
+        }
         w
     }
 
     /// Solid obstacles (x, z, radius, height of the top) near a point.
     pub fn solids_near(&self, x: f32, z: f32) -> impl Iterator<Item = &(f32, f32, f32, f32)> {
+        let (cx, cz) = ((x / 10.0).floor() as i32, (z / 10.0).floor() as i32);
+        let cells = move || (-1..=1).flat_map(move |j| (-1..=1).map(move |i| (cx + i, cz + j)));
+        cells().filter_map(|k| self.solid.get(&k)).flatten().chain(cells().filter_map(|k| self.rail_solid.get(&k)).flatten())
+    }
+
+    /// Trees, rocks and posts (not guardrails) near a point.
+    fn things_near(&self, x: f32, z: f32) -> impl Iterator<Item = &(f32, f32, f32, f32)> {
         let (cx, cz) = ((x / 10.0).floor() as i32, (z / 10.0).floor() as i32);
         (-1..=1).flat_map(move |j| (-1..=1).map(move |i| (cx + i, cz + j))).filter_map(|k| self.solid.get(&k)).flatten()
     }
@@ -1112,7 +1296,7 @@ impl World {
 
     /// Rough tree density around a point, 0..1.
     pub fn forest(&self, x: f32, z: f32) -> f32 {
-        (self.solids_near(x, z).count() as f32 / 14.0).min(1.0)
+        (self.things_near(x, z).count() as f32 / 14.0).min(1.0)
     }
 
     /// Pose on the road at centreline index `i`, facing along the stage.
@@ -1266,7 +1450,21 @@ mod tests {
             }
             for b in &w.bridges {
                 let i = w.centerline.iter().position(|p| *p == b.deck[0]).unwrap();
-                println!("  bridge at {:.3} of the lap, {:.0} m long, {:.1} m above the river bed", i as f32 / n as f32, b.deck.len() as f32 * 2.0, b.deck[b.deck.len() / 2].y - w.height(b.deck[b.deck.len() / 2].x, b.deck[b.deck.len() / 2].z));
+                println!("  {:?} bridge at {:.3} of the lap, {:.0} m long, {:.1} m above the river bed", b.kind, i as f32 / n as f32, b.deck.len() as f32 * 2.0, b.deck[b.deck.len() / 2].y - w.height(b.deck[b.deck.len() / 2].x, b.deck[b.deck.len() / 2].z));
+            }
+            let rail: f32 = w.guardrails.iter().map(|g| g.pts.len() as f32 * 2.0).sum();
+            println!("  {} guardrails, {rail:.0} m in all", w.guardrails.len());
+            if std::env::var("DROPS").is_ok() {
+                let mut ds: Vec<f32> = (0..n).flat_map(|i| { let p = w.centerline[i]; let d = (w.centerline[(i + 1) % n] - p).normalize(); [-1.0f32, 1.0].map(|s| { let q = p + Vec3::new(-d.z, 0.0, d.x) * s * 22.0; p.y - w.height(q.x, q.z) }) }).collect();
+                ds.sort_by(|a, b| a.total_cmp(b));
+                println!("  drop at 22 m: p50 {:.1} p75 {:.1} p90 {:.1} p97 {:.1}", ds[ds.len() / 2], ds[ds.len() * 3 / 4], ds[ds.len() * 9 / 10], ds[ds.len() * 97 / 100]);
+            }
+            for g in &w.guardrails {
+                // on the verge, never across the road or into a tunnel
+                for p in &g.pts {
+                    let d = w.centerline.iter().map(|c| Vec2::new(c.x - p.x, c.z - p.z).length()).fold(f32::MAX, f32::min);
+                    assert!(d > ROAD_HALF_WIDTH + 0.5, "{}: guardrail on the road", st.name);
+                }
             }
             assert!(w.length > 2000.0 && w.length < 5000.0, "{}", st.name);
             assert!(max_grade < 0.22, "{} too steep", st.name);
@@ -1352,3 +1550,4 @@ mod tests {
         assert!(Ground::grip(&w, mid.x, mid.z) > Ground::grip(&w, p.x, p.z) + 0.15);
     }
 }
+

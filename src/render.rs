@@ -19,6 +19,8 @@ mod geom;
 pub mod car;
 #[path = "render/hud.rs"]
 pub mod hud;
+#[path = "render/bridges.rs"]
+mod bridges;
 #[path = "render/nature.rs"]
 mod nature;
 #[path = "render/pics.rs"]

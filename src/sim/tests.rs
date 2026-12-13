@@ -1148,3 +1148,40 @@ fn rock_garden_shakes_but_is_drivable() {
         assert!(work > 4.0 * calm, "{f}: the Rock Garden should work the suspension far harder ({work} vs {calm})");
     }
 }
+
+/// A car that runs wide into a guardrail is held on the road, not launched over it or let through.
+#[test]
+fn guardrails_hold_the_car() {
+    let def = rally();
+    let mut tried = 0;
+    for st in crate::stages::STAGES.iter() {
+        let w = crate::world::World::generate_with(st.seed, st.layout());
+        let n = w.centerline.len();
+        for g in w.guardrails.iter().filter(|g| g.pts.len() > 20).take(2) {
+            let q = g.pts[g.pts.len() / 2];
+            let i = (0..n).min_by(|&a, &b| (w.centerline[a] - q).length().total_cmp(&(w.centerline[b] - q).length())).unwrap();
+            let (p, r) = w.pose_at(i);
+            let out = g.out[g.pts.len() / 2];
+            // turned 35 degrees towards the rail at 60 km/h
+            let fwd = r * -Vec3::Z;
+            let turn = if fwd.cross(out).y > 0.0 { 0.6 } else { -0.6 };
+            let mut v = Vehicle::new(&def, p);
+            v.place(p, r * Quat::from_rotation_y(turn));
+            set_speed(&mut v, 16.7, 3);
+            v.vel = v.quat * Vec3::new(0.0, 0.0, -16.7);
+            let mut furthest = 0.0f32;
+            for _ in 0..3000 {
+                v.step(DT, &Input { brake: 0.3, ..Default::default() }, &w);
+                let near: Vec<_> = w.solids_near(v.pos.x, v.pos.z).copied().collect();
+                v.collide(near.iter());
+                let off = (v.pos - w.centerline[i]).dot(out);
+                furthest = furthest.max(off);
+                assert!(finite(&v), "{}: blew up", st.name);
+            }
+            println!("{}: into the guardrail, got {furthest:.1} m out (rail at {:.1})", st.name, crate::world::RAIL_OFF);
+            assert!(furthest < crate::world::RAIL_OFF + 0.3, "{}: went through the guardrail", st.name);
+            tried += 1;
+        }
+    }
+    assert!(tried > 5);
+}
