@@ -23,6 +23,10 @@ pub const INTERP_DELAY: f32 = 0.12;
 pub const MAX_REMOTE: usize = 15;
 
 pub type PlayerId = u32;
+/// Who the control panel's messages come from: the server never gives a player this id.
+pub const HOST: PlayerId = 0;
+/// The most money one gift from the panel can carry (the server allows the same).
+pub const MAX_GIFT: u32 = 10_000_000;
 
 /// Everything needed to draw someone else's car: small enough to send 20 times a second.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -166,6 +170,11 @@ pub enum Msg {
     /// `id` set off the Doomsday's warhead at `pos` (ground zero), heading `fwd`. The server passes
     /// it to everyone else in the room. Games (and servers) that don't know it just ignore it.
     Nuke { id: PlayerId, pos: [f32; 3], fwd: [f32; 3] },
+    /// server -> client, from the host's control panel (the web page at /panel): money for your
+    /// bank. Only the panel can send it; the server never passes one on from a game.
+    Gift { amount: u32 },
+    /// server -> clients, from the control panel: a line to show on everyone's screen
+    Notice { text: String },
 }
 
 impl Msg {
@@ -298,6 +307,10 @@ pub enum NetEvent {
     Bumped(PlayerId, Vec3),
     /// player `by` (named) set off a nuke at this spot, heading this way
     Nuke { by: PlayerId, name: String, pos: Vec3, fwd: Vec3 },
+    /// the host sent us money from the control panel
+    Gift(u32),
+    /// the host says something from the control panel
+    Notice(String),
 }
 
 /// The game's side of multiplayer: who is in the room and where their cars are.
@@ -364,6 +377,10 @@ impl Session {
     }
 
     fn name_of(&self, id: PlayerId) -> String {
+        // id 0 is the host's control panel
+        if id == HOST {
+            return "The host".into();
+        }
         self.remotes.get(&id).map_or_else(|| "Someone".into(), |r| r.info.name.clone())
     }
 
@@ -443,6 +460,13 @@ impl Session {
                 Msg::Stage { id, stage } => {
                     let by = if Some(id) == self.me { "You".into() } else { self.name_of(id) };
                     self.events.push(NetEvent::Stage { by, stage });
+                }
+                Msg::Gift { amount } if self.me.is_some() && amount > 0 => self.events.push(NetEvent::Gift(amount.min(MAX_GIFT))),
+                Msg::Notice { text } if self.me.is_some() => {
+                    let text: String = text.chars().filter(|c| !c.is_control()).take(60).collect();
+                    if !text.trim().is_empty() {
+                        self.events.push(NetEvent::Notice(text));
+                    }
                 }
                 Msg::Snap { id, snap } if Some(id) != self.me => {
                     if let Some(r) = self.remotes.get_mut(&id) {
@@ -529,6 +553,43 @@ mod tests {
         assert!(matches!(snap, Some(Msg::Snap { id: 1, snap }) if snap.pos == [1.0, 2.0, 3.0] && snap.gear == 2));
         assert_eq!(Msg::decode(r#"{"type":"left","id":1}"#), Some(Msg::Left { id: 1 }));
         assert!(matches!(Msg::decode(r#"{"type":"refused","reason":"room is full"}"#), Some(Msg::Refused { .. })));
+        // from the control panel
+        assert_eq!(Msg::decode(r#"{"type":"gift","amount":50000}"#), Some(Msg::Gift { amount: 50000 }));
+        assert_eq!(Msg::decode(r#"{"type":"notice","text":"next race in 5"}"#), Some(Msg::Notice { text: "next race in 5".into() }));
+    }
+
+    /// What the host does from the control panel reaches the game as something to show.
+    #[test]
+    fn the_control_panel_reaches_the_game() {
+        let mut s = Session::new(Box::new(Loopback { inbox: Vec::new(), echo_as: 9 }));
+        let me = VehicleState::default();
+        // nothing counts before we are in a room
+        s.transport.send(&Msg::Gift { amount: 5 });
+        s.tick(0.1, &me, false);
+        assert!(!s.take_events().iter().any(|e| matches!(e, NetEvent::Gift(_))));
+        s.join("room", "stage1", PlayerInfo { name: "Me".into(), car: "rally".into(), paint: 0 });
+        s.tick(0.1, &me, false);
+        s.take_events();
+        s.transport.send(&Msg::Gift { amount: 50_000 });
+        s.transport.send(&Msg::Gift { amount: u32::MAX });
+        s.transport.send(&Msg::Notice { text: "race at 9\nok".into() });
+        s.transport.send(&Msg::Stage { id: HOST, stage: "coast".into() });
+        s.tick(0.1, &me, false);
+        let ev = s.take_events();
+        assert!(ev.contains(&NetEvent::Gift(50_000)), "{ev:?}");
+        assert!(ev.contains(&NetEvent::Gift(MAX_GIFT)), "a gift is capped: {ev:?}");
+        assert!(ev.contains(&NetEvent::Notice("race at 9ok".into())), "{ev:?}");
+        assert!(ev.contains(&NetEvent::Stage { by: "The host".into(), stage: "coast".into() }), "{ev:?}");
+    }
+
+    /// The panel's map picker (server/src/stages.ts) lists every stage, with the game's names.
+    #[test]
+    fn panel_knows_every_stage() {
+        let ts = include_str!("../server/src/stages.ts");
+        for s in crate::stages::STAGES {
+            assert!(ts.contains(&format!(r#"{{ id: "{}", name: "{}" }}"#, s.id, s.name)), "add {} to server/src/stages.ts", s.id);
+            assert!(ts.contains(&format!(r#"../../assets/stages/{}_1.jpg"#, s.id)), "add {}'s picture to server/src/stages.ts", s.id);
+        }
     }
 
     #[test]

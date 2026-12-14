@@ -1,0 +1,475 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#0a0a0f">
+<meta name="robots" content="noindex">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<title>Apex Rally Control</title>
+<style>
+  :root {
+    --bg: #0a0a0f; --card: #15151c; --card2: #1d1d26; --line: #2a2a36;
+    --text: #f2f4f8; --dim: #9aa0ad; --orange: #ff800d; --green: #3ccf6e; --red: #ff4d4d;
+  }
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  html, body { margin: 0; background: var(--bg); color: var(--text); font: 16px/1.35 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+  body { padding: env(safe-area-inset-top) 0 calc(24px + env(safe-area-inset-bottom)); min-height: 100vh; }
+  header { position: sticky; top: 0; z-index: 5; display: flex; align-items: center; gap: 10px; padding: 14px 16px; background: rgba(10,10,15,.92); backdrop-filter: blur(10px); border-bottom: 1px solid var(--line); }
+  header h1 { flex: 1; margin: 0; font-size: 18px; letter-spacing: .08em; font-weight: 800; }
+  header h1 span { color: var(--orange); }
+  .live { width: 9px; height: 9px; border-radius: 50%; background: var(--green); box-shadow: 0 0 8px var(--green); }
+  .live.off { background: var(--red); box-shadow: 0 0 8px var(--red); }
+  main { padding: 16px; max-width: 560px; margin: 0 auto; }
+  h2 { margin: 22px 0 10px; font-size: 13px; letter-spacing: .12em; color: var(--dim); font-weight: 700; text-transform: uppercase; }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 16px; padding: 14px; margin-bottom: 12px; }
+  button, .btn { appearance: none; border: 0; border-radius: 12px; padding: 13px 16px; font: inherit; font-weight: 700; color: var(--text); background: var(--card2); cursor: pointer; }
+  button:active { transform: scale(.97); }
+  button.primary { background: var(--orange); color: #140800; }
+  button.danger { background: #3a1616; color: #ff9b9b; }
+  button.ghost { background: transparent; color: var(--dim); padding: 8px 10px; }
+  button[disabled] { opacity: .45; }
+  input { width: 100%; padding: 14px; border-radius: 12px; border: 1px solid var(--line); background: #0f0f15; color: var(--text); font: inherit; font-size: 17px; }
+  input:focus { outline: 2px solid var(--orange); border-color: transparent; }
+  .row { display: flex; gap: 10px; align-items: center; }
+  .row > .grow { flex: 1; min-width: 0; }
+  .muted { color: var(--dim); font-size: 14px; }
+  .room { display: flex; gap: 12px; align-items: center; padding: 10px; cursor: pointer; }
+  .room img { width: 96px; height: 54px; object-fit: cover; border-radius: 10px; background: var(--card2); }
+  .code { font: 800 22px/1 ui-monospace, SFMono-Regular, Menlo, monospace; letter-spacing: .12em; }
+  .pill { display: inline-block; padding: 3px 9px; border-radius: 99px; background: var(--card2); font-size: 13px; color: var(--dim); }
+  .pill.on { background: rgba(60,207,110,.15); color: var(--green); }
+  .hero { position: relative; border-radius: 16px; overflow: hidden; margin-bottom: 12px; border: 1px solid var(--line); }
+  .hero img { display: block; width: 100%; aspect-ratio: 16/9; object-fit: cover; }
+  .hero .over { position: absolute; inset: auto 0 0 0; padding: 14px; background: linear-gradient(transparent, rgba(0,0,0,.85)); }
+  .hero .code { font-size: 34px; }
+  .maps { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+  .map { position: relative; border-radius: 12px; overflow: hidden; border: 2px solid transparent; padding: 0; background: var(--card2); }
+  .map img { display: block; width: 100%; aspect-ratio: 16/9; object-fit: cover; }
+  .map span { position: absolute; left: 0; right: 0; bottom: 0; padding: 6px 8px; font-size: 12px; letter-spacing: .05em; background: linear-gradient(transparent, rgba(0,0,0,.85)); text-align: left; }
+  .map.sel { border-color: var(--orange); }
+  .player { display: flex; align-items: center; gap: 10px; padding: 10px 0; border-top: 1px solid var(--line); }
+  .player:first-child { border-top: 0; }
+  .dot { width: 14px; height: 14px; border-radius: 50%; flex: none; border: 2px solid rgba(255,255,255,.25); }
+  .amounts { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; margin: 10px 0; }
+  .amounts button { padding: 11px 4px; font-size: 14px; }
+  .amounts button.sel { background: var(--orange); color: #140800; }
+  .sheet-bg { position: fixed; inset: 0; background: rgba(0,0,0,.6); z-index: 10; display: none; }
+  .sheet { position: fixed; left: 0; right: 0; bottom: 0; z-index: 11; background: var(--card); border-radius: 20px 20px 0 0; padding: 18px 16px calc(18px + env(safe-area-inset-bottom)); max-height: 85vh; overflow: auto; transform: translateY(105%); transition: transform .22s ease; border-top: 1px solid var(--line); }
+  .sheet.open { transform: none; }
+  .sheet-bg.open { display: block; }
+  .sheet h3 { margin: 0 0 12px; font-size: 18px; }
+  #toast { position: fixed; left: 50%; bottom: calc(24px + env(safe-area-inset-bottom)); transform: translate(-50%, 40px); opacity: 0; background: #23232e; padding: 12px 18px; border-radius: 12px; z-index: 20; transition: all .2s; font-weight: 600; max-width: 90vw; text-align: center; border: 1px solid var(--line); }
+  #toast.show { opacity: 1; transform: translate(-50%, 0); }
+  #toast.bad { color: #ff9b9b; }
+  .login { max-width: 380px; margin: 12vh auto 0; text-align: center; }
+  .logo { font-size: 30px; font-weight: 900; letter-spacing: .1em; margin: 0 0 6px; }
+  .logo span { color: var(--orange); }
+  .empty { text-align: center; padding: 30px 10px; color: var(--dim); }
+  label.check { display: flex; gap: 8px; align-items: center; justify-content: center; color: var(--dim); font-size: 14px; margin: 12px 0; }
+  label.check input { width: auto; }
+  .stack > * + * { margin-top: 10px; }
+  .w100 { width: 100%; }
+  [hidden] { display: none !important; }
+</style>
+</head>
+<body>
+
+<div id="login" class="login" hidden>
+  <main>
+    <p class="logo">APEX <span>RALLY</span></p>
+    <p class="muted">Control panel. Only the host gets in.</p>
+    <div class="stack" style="margin-top:28px">
+      <input id="key" type="password" placeholder="Panel password" autocomplete="current-password" autocapitalize="off" spellcheck="false">
+      <label class="check"><input id="remember" type="checkbox" checked> Remember on this phone</label>
+      <button id="unlock" class="primary w100">Unlock</button>
+      <p id="loginMsg" class="muted"></p>
+    </div>
+  </main>
+</div>
+
+<div id="app" hidden>
+  <header>
+    <button id="back" class="ghost" hidden aria-label="Back">&#8592;</button>
+    <h1>APEX <span>CONTROL</span></h1>
+    <div id="live" class="live" title="Connected"></div>
+    <button id="lock" class="ghost" aria-label="Lock">Lock</button>
+  </header>
+
+  <main id="roomsView">
+    <button id="newRoom" class="primary w100">+ New room</button>
+    <h2>Rooms right now</h2>
+    <div id="rooms"></div>
+  </main>
+
+  <main id="roomView" hidden>
+    <div class="hero">
+      <img id="heroPic" alt="">
+      <div class="over row">
+        <div class="grow">
+          <div id="heroCode" class="code"></div>
+          <div id="heroMap" class="muted" style="color:#ddd"></div>
+        </div>
+        <button id="copyCode">Copy code</button>
+      </div>
+    </div>
+
+    <h2>Drivers <span id="count"></span></h2>
+    <div class="card" id="players"></div>
+
+    <h2>Give money</h2>
+    <div class="card">
+      <div class="muted">Goes straight into their bank in the game. They must be in this room.</div>
+      <div class="amounts" id="amounts"></div>
+      <div class="row">
+        <input id="amount" class="grow" type="number" inputmode="numeric" min="1" max="10000000" placeholder="Amount">
+      </div>
+      <div class="row" style="margin-top:10px">
+        <button id="giveAll" class="primary grow">Give everyone</button>
+      </div>
+    </div>
+
+    <h2>Change map</h2>
+    <div class="maps" id="maps"></div>
+
+    <h2>Message everyone</h2>
+    <div class="card row">
+      <input id="say" class="grow" maxlength="60" placeholder="Shows on everyone's screen">
+      <button id="sayBtn" class="primary">Send</button>
+    </div>
+
+    <h2>Room</h2>
+    <button id="closeRoom" class="danger w100">Close room</button>
+  </main>
+</div>
+
+<div id="sheetBg" class="sheet-bg"></div>
+<div id="sheet" class="sheet"></div>
+<div id="toast"></div>
+
+<script>
+"use strict";
+// Everything the server sends (player names especially) is shown with textContent, never as HTML.
+const $ = (id) => document.getElementById(id);
+// the game's paints in order (src/main.rs PAINTS); Factory shows grey
+const PAINTS = ["#8a8f99", "#f5c218", "#c41a1a", "#1f4fc4", "#6cc41a", "#ff6a14", "#7a2fc4", "#eceef2", "#1a1a1f"];
+const AMOUNTS = [1000, 10000, 100000, 1000000];
+let KEY = localStorage.getItem("apexKey") || sessionStorage.getItem("apexKey") || "";
+let stages = [];
+let current = null; // open room code
+let timer = null;
+let amount = 10000;
+
+function el(tag, props = {}, ...kids) {
+  const e = document.createElement(tag);
+  for (const [k, v] of Object.entries(props)) {
+    if (k === "class") e.className = v;
+    else if (k === "text") e.textContent = v;
+    else if (k.startsWith("on")) e.addEventListener(k.slice(2), v);
+    else e.setAttribute(k, v);
+  }
+  for (const k of kids) if (k != null) e.append(k);
+  return e;
+}
+const money = (n) => "$" + Number(n).toLocaleString("en-US");
+const stageName = (id) => (stages.find((s) => s.id === id) || {}).name || (id ? id.toUpperCase() : "Not picked yet");
+const pic = (id) => (stages.some((s) => s.id === id) ? `/panel/map/${id}.jpg` : "");
+const lapTime = (t) => `${Math.floor(t / 60)}:${(t % 60).toFixed(2).padStart(5, "0")}`;
+
+let toastT = 0;
+function toast(text, bad = false) {
+  const t = $("toast");
+  t.textContent = text;
+  t.className = "show" + (bad ? " bad" : "");
+  clearTimeout(toastT);
+  toastT = setTimeout(() => (t.className = ""), 2600);
+}
+
+async function api(path, body) {
+  const res = await fetch("/admin" + path, {
+    method: body ? "POST" : "GET",
+    headers: { Authorization: "Bearer " + KEY, ...(body ? { "content-type": "application/json" } : {}) },
+    body: body ? JSON.stringify(body) : undefined,
+    cache: "no-store",
+  });
+  const data = await res.json().catch(() => ({}));
+  if (res.status === 401) {
+    lock("Wrong password.");
+    throw new Error("locked");
+  }
+  if (!res.ok) throw new Error(data.error || "Something went wrong.");
+  return data;
+}
+
+function lock(msg = "") {
+  KEY = "";
+  localStorage.removeItem("apexKey");
+  sessionStorage.removeItem("apexKey");
+  clearInterval(timer);
+  $("app").hidden = true;
+  $("login").hidden = false;
+  $("loginMsg").textContent = msg;
+  $("key").value = "";
+}
+
+async function unlock() {
+  KEY = $("key").value.trim();
+  if (!KEY) return;
+  $("unlock").disabled = true;
+  $("loginMsg").textContent = "";
+  try {
+    await api("/check");
+    ($("remember").checked ? localStorage : sessionStorage).setItem("apexKey", KEY);
+    start();
+  } catch (e) {
+    if (e.message !== "locked") $("loginMsg").textContent = e.message;
+  } finally {
+    $("unlock").disabled = false;
+  }
+}
+
+function start() {
+  $("login").hidden = true;
+  $("app").hidden = false;
+  showRooms();
+}
+
+function every(fn) {
+  clearInterval(timer);
+  fn();
+  timer = setInterval(() => !document.hidden && fn(), 3000);
+}
+
+function setLive(ok) {
+  $("live").className = "live" + (ok ? "" : " off");
+}
+
+// ---- the list of rooms ----
+
+function showRooms() {
+  current = null;
+  $("roomsView").hidden = false;
+  $("roomView").hidden = true;
+  $("back").hidden = true;
+  every(loadRooms);
+}
+
+async function loadRooms() {
+  try {
+    const d = await api("/rooms");
+    stages = d.stages;
+    setLive(true);
+    const box = $("rooms");
+    box.replaceChildren();
+    if (!d.rooms.length) box.append(el("div", { class: "card empty", text: "No rooms open. Make one with + New room, or create one in the game." }));
+    for (const r of d.rooms) {
+      const n = r.players.length;
+      box.append(
+        el("div", { class: "card room", onclick: () => showRoom(r.code) },
+          el("img", { src: pic(r.stage) || "data:,", alt: "" }),
+          el("div", { class: "grow" },
+            el("div", { class: "row" }, el("span", { class: "code", text: r.code }), el("span", { class: "pill" + (n ? " on" : ""), text: n ? `${n} driving` : "empty" })),
+            el("div", { class: "muted", text: stageName(r.stage) }),
+            n ? el("div", { class: "muted", text: r.players.map((p) => p.name).join(", ") }) : null),
+          el("span", { class: "muted", text: "›" }))
+      );
+    }
+  } catch (e) {
+    if (e.message !== "locked") setLive(false);
+  }
+}
+
+function newRoom() {
+  openSheet("New room on which map?", (box) => {
+    const grid = el("div", { class: "maps" });
+    for (const s of stages) {
+      grid.append(el("button", { class: "map", onclick: async () => {
+        closeSheet();
+        try {
+          const d = await api("/create", { stage: s.id });
+          toast(`Room ${d.code} is open`);
+          showRoom(d.code);
+        } catch (e) { if (e.message !== "locked") toast(e.message, true); }
+      } }, el("img", { src: pic(s.id), alt: "" }), el("span", { text: s.name })));
+    }
+    box.append(grid, el("p", { class: "muted", text: "An empty room closes by itself after 10 minutes if nobody joins." }));
+  });
+}
+
+// ---- one room ----
+
+function showRoom(code) {
+  current = code;
+  shownStage = null;
+  $("roomsView").hidden = true;
+  $("roomView").hidden = false;
+  $("back").hidden = false;
+  $("heroCode").textContent = code;
+  window.scrollTo(0, 0);
+  every(loadRoom);
+}
+
+let shownStage = null;
+async function loadRoom() {
+  const code = current;
+  if (!code) return;
+  try {
+    const d = await api(`/room/${code}`);
+    if (code !== current) return;
+    setLive(true);
+    renderRoom(d);
+  } catch (e) {
+    if (e.message === "locked" || code !== current) return;
+    if (/closed|Not found/.test(e.message)) {
+      toast("That room has closed.");
+      showRooms();
+    } else setLive(false);
+  }
+}
+
+function renderRoom(d) {
+  $("heroMap").textContent = stageName(d.stage);
+  if (shownStage !== d.stage) {
+    shownStage = d.stage;
+    $("heroPic").src = pic(d.stage) || "data:,";
+    renderMaps(d.stage);
+  }
+  $("count").textContent = `(${d.players.length})`;
+  const box = $("players");
+  box.replaceChildren();
+  if (!d.players.length) box.append(el("div", { class: "empty", text: "Nobody here yet. Send your friends the code." }));
+  for (const p of d.players) {
+    const info = [p.car ? p.car.replace(/[_-]/g, " ") : null, p.kmh != null ? `${p.kmh} km/h` : null, p.best ? `best ${lapTime(p.best)}` : null].filter(Boolean).join(" · ");
+    box.append(el("div", { class: "player" },
+      el("div", { class: "dot", style: `background:${PAINTS[((p.paint % PAINTS.length) + PAINTS.length) % PAINTS.length]}` }),
+      el("div", { class: "grow" }, el("div", { text: p.name, style: "font-weight:700" }), el("div", { class: "muted", text: info })),
+      el("button", { text: "$", "aria-label": "Give money", onclick: () => give(p) }),
+      el("button", { class: "danger", text: "Kick", onclick: () => kick(p) })));
+  }
+}
+
+function renderMaps(sel) {
+  const box = $("maps");
+  box.replaceChildren();
+  for (const s of stages) {
+    box.append(el("button", { class: "map" + (s.id === sel ? " sel" : ""), onclick: () => pickMap(s) },
+      el("img", { src: pic(s.id), alt: "", loading: "lazy" }), el("span", { text: s.name })));
+  }
+}
+
+async function pickMap(s) {
+  if (s.id === shownStage) return;
+  try {
+    const d = await api(`/room/${current}/stage`, { stage: s.id });
+    toast(`Everyone is going to ${s.name}`);
+    renderRoom(d);
+  } catch (e) { if (e.message !== "locked") toast(e.message, true); }
+}
+
+function chosenAmount() {
+  const typed = Number($("amount").value);
+  return typed > 0 ? Math.floor(typed) : amount;
+}
+
+function renderAmounts() {
+  const box = $("amounts");
+  box.replaceChildren();
+  for (const a of AMOUNTS) {
+    box.append(el("button", { class: a === amount && !$("amount").value ? "sel" : "", text: a >= 1e6 ? `$${a / 1e6}M` : `$${a / 1e3}k`, onclick: () => {
+      amount = a;
+      $("amount").value = "";
+      renderAmounts();
+    } }));
+  }
+}
+
+async function sendMoney(to, who) {
+  const a = chosenAmount();
+  try {
+    const d = await api(`/room/${current}/gift`, { to, amount: a });
+    toast(`Sent ${money(a)} to ${who}${!to && d.sent > 1 ? ` (${d.sent} drivers)` : ""}`);
+  } catch (e) { if (e.message !== "locked") toast(e.message, true); }
+}
+
+function give(p) {
+  openSheet(`Give money to ${p.name}`, (box) => {
+    const row = el("div", { class: "amounts" });
+    for (const a of AMOUNTS) row.append(el("button", { text: a >= 1e6 ? `$${a / 1e6}M` : `$${a / 1e3}k`, onclick: () => { amount = a; $("amount").value = ""; renderAmounts(); closeSheet(); sendMoney(p.id, p.name); } }));
+    box.append(row, el("p", { class: "muted", text: `Or type an amount in the Give money box and tap $ again. Now set: ${money(chosenAmount())}` }),
+      el("button", { class: "primary w100", text: `Give ${money(chosenAmount())}`, onclick: () => { closeSheet(); sendMoney(p.id, p.name); } }));
+  });
+}
+
+function kick(p) {
+  openSheet(`Kick ${p.name}?`, (box) => {
+    box.append(el("p", { class: "muted", text: "They are sent back to the menu. They can join again with the code." }),
+      el("div", { class: "row" },
+        el("button", { class: "grow", text: "Cancel", onclick: closeSheet }),
+        el("button", { class: "danger grow", text: "Kick", onclick: async () => {
+          closeSheet();
+          try { renderRoom(await api(`/room/${current}/kick`, { id: p.id })); toast(`${p.name} was kicked`); }
+          catch (e) { if (e.message !== "locked") toast(e.message, true); }
+        } })));
+  });
+}
+
+function closeRoom() {
+  openSheet(`Close room ${current}?`, (box) => {
+    box.append(el("p", { class: "muted", text: "Everyone in it goes back to the menu and the code stops working." }),
+      el("div", { class: "row" },
+        el("button", { class: "grow", text: "Cancel", onclick: closeSheet }),
+        el("button", { class: "danger grow", text: "Close room", onclick: async () => {
+          closeSheet();
+          try { await api(`/room/${current}/close`, {}); toast("Room closed"); showRooms(); }
+          catch (e) { if (e.message !== "locked") toast(e.message, true); }
+        } })));
+  });
+}
+
+async function say() {
+  const text = $("say").value.trim();
+  if (!text) return;
+  try {
+    await api(`/room/${current}/say`, { text });
+    $("say").value = "";
+    toast("Message sent");
+  } catch (e) { if (e.message !== "locked") toast(e.message, true); }
+}
+
+// ---- bottom sheet ----
+
+function openSheet(title, fill) {
+  const s = $("sheet");
+  s.replaceChildren(el("h3", { text: title }));
+  fill(s);
+  s.classList.add("open");
+  $("sheetBg").classList.add("open");
+}
+function closeSheet() {
+  $("sheet").classList.remove("open");
+  $("sheetBg").classList.remove("open");
+}
+
+$("unlock").addEventListener("click", unlock);
+$("key").addEventListener("keydown", (e) => e.key === "Enter" && unlock());
+$("lock").addEventListener("click", () => lock("Locked."));
+$("back").addEventListener("click", showRooms);
+$("newRoom").addEventListener("click", newRoom);
+$("copyCode").addEventListener("click", async () => {
+  try { await navigator.clipboard.writeText(current); toast("Code copied"); } catch { toast(current); }
+});
+$("giveAll").addEventListener("click", () => sendMoney(0, "everyone"));
+$("amount").addEventListener("input", renderAmounts);
+$("sayBtn").addEventListener("click", say);
+$("say").addEventListener("keydown", (e) => e.key === "Enter" && say());
+$("closeRoom").addEventListener("click", closeRoom);
+$("sheetBg").addEventListener("click", closeSheet);
+document.addEventListener("visibilitychange", () => { if (!document.hidden && KEY) (current ? loadRoom : loadRooms)(); });
+renderAmounts();
+
+if (KEY) api("/check").then(start).catch((e) => e.message !== "locked" && lock(e.message));
+else lock();
+</script>
+</body>
+</html>
