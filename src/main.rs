@@ -16,6 +16,7 @@ mod stage;
 mod update;
 mod world;
 mod wheel;
+mod rumble;
 mod media;
 mod decals;
 mod showroom;
@@ -130,6 +131,7 @@ enum Item {
     Weather,
     Sound,
     Music,
+    Rumble,
     Fullscreen,
     Controls,
     Updates,
@@ -138,8 +140,8 @@ enum Item {
     Back,
 }
 
-const PAUSE_ITEMS: [Item; 14] = [Item::Resume, Item::Restart, Item::Mode, Item::Graphics, Item::Hud, Item::Camera, Item::TimeOfDay, Item::Weather, Item::Sound, Item::Music, Item::Fullscreen, Item::Controls, Item::MainMenu, Item::Quit];
-const SETTINGS_ITEMS: [Item; 11] = [Item::Graphics, Item::Hud, Item::Camera, Item::TimeOfDay, Item::Weather, Item::Sound, Item::Music, Item::Fullscreen, Item::Controls, Item::Updates, Item::Back];
+const PAUSE_ITEMS: [Item; 15] = [Item::Resume, Item::Restart, Item::Mode, Item::Graphics, Item::Hud, Item::Camera, Item::TimeOfDay, Item::Weather, Item::Sound, Item::Music, Item::Rumble, Item::Fullscreen, Item::Controls, Item::MainMenu, Item::Quit];
+const SETTINGS_ITEMS: [Item; 12] = [Item::Graphics, Item::Hud, Item::Camera, Item::TimeOfDay, Item::Weather, Item::Sound, Item::Music, Item::Rumble, Item::Fullscreen, Item::Controls, Item::Updates, Item::Back];
 
 /// Buttons on the multiplayer screen, by their hit id (`Hit::Net`).
 mod net_btn {
@@ -245,6 +247,8 @@ struct Settings {
     wheel: Option<wheel::WheelCfg>,
     /// show what Spotify / the music app is playing
     music: Option<bool>,
+    /// controller rumble: 0 off .. 3 strong
+    rumble: Option<u8>,
     /// prize money in the bank
     money: Option<u32>,
     /// cars bought in the garage (file names without .toml); free cars are always owned
@@ -514,6 +518,9 @@ struct Game {
     /// now playing: Spotify or another music app
     media: media::Media,
     music_on: bool,
+    rumble: rumble::Rumble,
+    /// seconds left of the buzz that shows off a new rumble strength
+    rumble_taste: f32,
     /// last track seen (title, artist), seconds left on the driving toast, and how far it is shown
     music_last: Option<(String, String)>,
     music_toast: f32,
@@ -819,6 +826,8 @@ impl Game {
             muted: false,
             media: media::Media::start(),
             music_on: saved.as_ref().and_then(|s| s.music).unwrap_or(true),
+            rumble_taste: 0.0,
+            rumble: rumble::Rumble::new(saved.as_ref().and_then(|s| s.rumble).unwrap_or(2)),
             music_last: None,
             music_toast: 0.0,
             music_show: 0.0,
@@ -995,7 +1004,7 @@ impl Game {
             return;
         }
         let car = std::path::Path::new(&self.cars[self.car_idx].0).file_stem().map(|s| s.to_string_lossy().into_owned());
-        let st = Settings { graphics: Some(self.preset.name().into()), hud: Some(self.hud_mode.name().into()), camera: Some(self.camera), car, paint: Some(self.paint), stage: Some(stages::STAGES[self.stage_idx].id.into()), tunes: self.tunes.clone(), name: Some(self.player_name.clone()), server: self.server.clone(), wheel: Some(self.wheel.cfg.clone()), music: Some(self.music_on), money: Some(self.money), owned: self.owned.iter().cloned().collect() };
+        let st = Settings { graphics: Some(self.preset.name().into()), hud: Some(self.hud_mode.name().into()), camera: Some(self.camera), car, paint: Some(self.paint), stage: Some(stages::STAGES[self.stage_idx].id.into()), tunes: self.tunes.clone(), name: Some(self.player_name.clone()), server: self.server.clone(), wheel: Some(self.wheel.cfg.clone()), music: Some(self.music_on), rumble: Some(self.rumble.level), money: Some(self.money), owned: self.owned.iter().cloned().collect() };
         if let (Some(p), Ok(t)) = (settings_path(), toml::to_string(&st)) {
             let _ = std::fs::write(p, t);
         }
@@ -1024,6 +1033,7 @@ impl Game {
             Item::Weather => ("Weather", if self.rain_on { "Rain" } else { "Clear" }.into(), true, "Rain makes the gravel slippery\nand the tarmac shiny. P while driving."),
             Item::Sound => ("Sound", on(!self.muted), true, "N while driving."),
             Item::Music => ("Now playing", on(self.music_on), true, "Shows what Spotify (or another\nmusic app) is playing, with play,\npause and skip in the menus.\nNo sign-in: just have the app open."),
+            Item::Rumble => ("Rumble", self.rumble.name().into(), true, "Controller vibration: gravel, mud,\nbumps, landings, crashes and\nscraping. PS4 / PS5 pads on USB,\nXbox pads, and Steam / DS4Windows."),
             Item::Fullscreen => ("Full screen", on(self.window.as_ref().is_some_and(|w| w.fullscreen().is_some())), true, "F11 at any time."),
             Item::Controls => ("Controls", String::new(), false, "Show every key. F1 while driving."),
             Item::Updates => ("Updates", match update::status() {
@@ -1087,6 +1097,14 @@ impl Game {
             Item::Music => {
                 self.music_on = !self.music_on;
                 self.save_settings();
+            }
+            Item::Rumble => {
+                self.rumble.level = (self.rumble.level as i32 + dir).rem_euclid(rumble::LEVELS.len() as i32) as u8;
+                self.save_settings();
+                // a short taste of the new strength
+                if self.screen == Screen::Settings || self.paused {
+                    self.rumble_taste = 0.25;
+                }
             }
             Item::Fullscreen => self.toggle_fullscreen(),
             _ => {}
@@ -3198,6 +3216,10 @@ impl Game {
         let (state, cam) = self.update(if self.paused || self.map.open { 0.0 } else { dt });
         let live = !self.paused && !self.map.open && self.screen == Screen::Playing && self.demo.is_none();
         self.wheel.set_force(if live { wheel::feedback(&state, self.pad.steer) } else { 0.0 });
+        let (big, small) = if live { self.rumble.mix(&state, dt) } else { (0.0, 0.0) };
+        self.rumble_taste = (self.rumble_taste - dt).max(0.0);
+        let taste = if self.rumble_taste > 0.0 { 0.6 * rumble::LEVELS.len().min(self.rumble.level as usize + 1) as f32 / 4.0 } else { 0.0 };
+        self.rumble.send(self.pads.as_mut(), big.max(taste), small.max(taste));
         if let Some(r) = self.renderer.as_mut() {
             r.render(&state, &cam);
         }
