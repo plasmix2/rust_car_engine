@@ -35,6 +35,8 @@ A rally driving game for Windows written in Rust with wgpu. The physics, graphic
 - Updates itself: the game checks for a new build, shows *Update needed*, and U downloads and installs it
 - **Multiplayer rooms**: create a room and share its 5-letter code, or join a friend's, then drive
   the stage together and see each other's cars and lap times live (server setup: [docs/multiplayer.md](docs/multiplayer.md))
+- **Phone control panel**: the host opens `/panel` on the server from their phone to see rooms,
+  change the map, give money, message or kick drivers. Password-protected ([setup](docs/multiplayer.md#control-panel-on-your-phone))
 
 - Car physics at 1000 steps per second: tyre slip, suspension, turbo, differentials, gearbox, driving assists
 - Tyres dig real ruts, which stay there and affect the car. Gravel only marks lightly, mud ruts

@@ -108,6 +108,60 @@ npx wrangler dev          # runs the rooms on http://localhost:8787
 Then run the game with `server = "http://localhost:8787"` in `settings.toml`. Two copies of the
 game on one computer can join the same room.
 
+## Control panel on your phone
+
+The server has a web page for the host: open
+`https://apex-rally-rooms.<your-subdomain>.workers.dev/panel` on your phone. From it you can:
+
+- see every open room and who is driving in it (car, speed, best lap)
+- open a new room on any map and copy its code to send to friends
+- change the map for everyone in a room
+- give money to one driver or everyone in a room (straight into their bank, up to $10,000,000 at a time)
+- put a message on everyone's screen
+- kick a driver, or close a room
+
+Tip: in your phone's browser choose **Share > Add to Home Screen** (iPhone) or **Add to Home
+screen** (Android), and it opens like an app.
+
+### Setting the password (one time, about 2 minutes)
+
+The panel is locked until you give it a password, and only someone with that password can use it.
+The password lives in Cloudflare as a *secret*: it is never in the game, on GitHub, or in this
+repository.
+
+1. In the Cloudflare dashboard open **Workers & Pages** and pick **apex-rally-rooms**.
+2. Open **Settings**, then **Variables and Secrets**, and choose **Add**.
+3. Type: **Secret**. Variable name: `ADMIN_KEY`. Value: your password. Use a long one nobody
+   could guess, like four random words (`purple-tractor-oven-glacier`). At least 8 characters,
+   or the panel stays off.
+4. **Deploy**. Open `/panel` on your phone and type the password once. With
+   "Remember on this phone" ticked you stay signed in; **Lock** signs you out.
+
+To change the password, edit `ADMIN_KEY` the same way. Phones that had the old one are asked again.
+
+### How it is kept safe
+
+- Every panel action checks the password on the server. The page itself holds no power: without
+  the password the server answers "Wrong password" and does nothing.
+- After 8 wrong passwords from one internet address, that address is locked out for 15 minutes.
+- Players' games can't send money or change other people's rooms: money only comes from the
+  panel, and the server caps each gift.
+- The page only talks to your own server, over HTTPS.
+
+### How the panel works
+
+- `GET /panel` serves `server/src/panel.html`; `/panel/map/<id>.jpg` are the game's stage pictures.
+- `/admin/...` calls go to the `Lobby` Durable Object, which checks `Authorization: Bearer
+  <ADMIN_KEY>` (timing-safe), counts wrong guesses, and keeps the list of open rooms (each room
+  tells it when players join or leave or the map changes).
+- Room actions reach the room's own Durable Object, which sends the game `stage` (from id 0, "the
+  host"), `gift` and `notice` messages, or `refused` to kick. Older games ignore `gift` and
+  `notice`, so no `PROTOCOL` bump was needed.
+- The map list is `server/src/stages.ts`. A new stage must be added there too (the game test
+  `panel_knows_every_stage` checks).
+- Testing on your own computer: put `ADMIN_KEY="something-long"` in `server/.dev.vars` (ignored by
+  git), run `npx wrangler dev`, and open <http://localhost:8787/panel>.
+
 ## How it works
 
 - Every game simulates **its own car** and sends a small snapshot of it (position, rotation,
@@ -130,6 +184,8 @@ game on one computer can join the same room.
 | `GET /` | says it is up, and its protocol version |
 | `WS /create` | makes a new room with a fresh code (no 0/O or 1/I/L) and joins it |
 | `WS /room/<CODE>` | joins an open room; unknown codes are refused with a message |
+| `GET /panel` | the host's control panel (see above) |
+| `/admin/...` | what the panel calls; needs the `ADMIN_KEY` password |
 
 The room:
 - stamps each message with the sender's real id

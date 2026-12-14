@@ -7,11 +7,35 @@ compatibility_date = "2026-12-01"
 name = "ROOMS"
 class_name = "Room"
 
+# the list of open rooms, and the control panel's door (/panel, needs the ADMIN_KEY secret)
+[[durable_objects.bindings]]
+name = "LOBBY"
+class_name = "Lobby"
+
 [[migrations]]
 tag = "v1"
 new_sqlite_classes = ["Room"]
+
+[[migrations]]
+tag = "v2"
+new_sqlite_classes = ["Lobby"]
+
+# src/panel.html is served as text, and the game's stage pictures as they are
+[[rules]]
+type = "Text"
+globs = ["**/*.html"]
+fallthrough = true
+
+[[rules]]
+type = "Data"
+globs = ["**/*.jpg"]
+fallthrough = true
 
 # pull-request previews get their own rooms
 [[previews.durable_objects.bindings]]
 name = "ROOMS"
 class_name = "Room"
+
+[[previews.durable_objects.bindings]]
+name = "LOBBY"
+class_name = "Lobby"

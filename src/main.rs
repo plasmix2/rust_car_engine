@@ -2954,6 +2954,20 @@ impl Game {
                     }
                 }
                 net::NetEvent::Nuke { by, name, pos, fwd } => self.watch_nuke(by, &name, pos, fwd),
+                // from the host's control panel on their phone
+                net::NetEvent::Gift(amount) => {
+                    self.earn(amount);
+                    if self.demo.is_some() {
+                        println!("gift {amount}, bank {}", self.money);
+                    }
+                    self.banner(&format!("+{}  FROM THE HOST", render::hud::fmt_money(amount)), 3.5, [0.25, 0.95, 0.45, 1.0]);
+                }
+                net::NetEvent::Notice(text) => {
+                    if self.demo.is_some() {
+                        println!("notice {text}");
+                    }
+                    self.banner(&text.to_uppercase(), 5.0, [1.0, 0.80, 0.25, 1.0]);
+                }
                 net::NetEvent::Bumped(from, dv) => {
                     // they saw the crash first; don't bounce off them again for it
                     if self.demo.is_some() && self.rival_cool.get(&from).is_some_and(|c| *c > 0.0) {
