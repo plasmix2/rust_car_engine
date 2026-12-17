@@ -77,7 +77,6 @@ fn shade_ground(in: TOut) -> vec4<f32> {
     let gt = gt4.rgb;
     let snow = g.shadow_c.w;
     let d = gt.r * 12.75;
-    let canopy = gt.g;
     let Nb = normalize(vec3<f32>(in.nxz.x, sqrt(max(1.0 - dot(in.nxz, in.nxz), 0.01)), in.nxz.y));
 
     // ---- tyre ruts
@@ -95,6 +94,9 @@ fn shade_ground(in: TOut) -> vec4<f32> {
     let nf = vnoise(p * 13.0);
 
     // ---- where the road is
+    let packed_road_data = gt.b > 0.45 && d < 4.5;
+    let packed_green = gt.g * 255.0;
+    let canopy = select(gt.g, floor(packed_green / 16.0) / 15.0, packed_road_data);
     let de = d + (nm - 0.47) * 1.7;
     let road = 1.0 - smoothstep(3.5, 4.3, de);
     let verge = 1.0 - smoothstep(4.2, 6.2, de);
@@ -148,8 +150,13 @@ fn shade_ground(in: TOut) -> vec4<f32> {
     tar = mix(tar, tar * 0.62, smoothstep(0.60, 0.66, fbm(p * 0.11 + vec2<f32>(13.0, 7.0))));
     tar = mix(tar, tar * 0.82, clamp(rut, 0.0, 1.0) * 0.6); // polished wheel tracks
     let wear = smoothstep(0.30, 0.55, nm + (nf - 0.5) * 0.3);
-    let lines = (1.0 - smoothstep(0.05, 0.10, abs(d - 3.0))) + (1.0 - smoothstep(0.045, 0.085, d)) * 0.9;
-    tar = mix(tar, vec3<f32>(0.72, 0.70, 0.62), clamp(lines, 0.0, 1.0) * wear * smoothstep(0.85, 0.98, gt.b));
+    let green_code = packed_green - floor(packed_green / 16.0) * 16.0;
+    let dash_on = smoothstep(3.0, 12.0, green_code);
+    let edge_line = 1.0 - smoothstep(0.055, 0.105, abs(d - 3.02));
+    let centre_line = (1.0 - smoothstep(0.045, 0.085, d)) * dash_on;
+    // Reflective edge lines stay continuous; the centre stripe follows the road's curve in dashes.
+    let lines = clamp(edge_line + centre_line, 0.0, 1.0);
+    tar = mix(tar, vec3<f32>(0.86, 0.84, 0.77), lines * (0.72 + 0.28 * wear) * smoothstep(0.78, 0.95, gt.b));
     alb = mix(alb, tar, asp);
     // sparse growth down the middle of the track
     let mid_g = (1.0 - smoothstep(0.05, 0.42, d)) * smoothstep(0.50, 0.66, nm + (nf - 0.5) * 0.2) * road * (1.0 - asp);
