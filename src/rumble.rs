@@ -74,24 +74,38 @@ impl Rumble {
         self.thump *= (-dt / 0.16).exp();
 
         // bumps, potholes, rocks and kerbs: the springs being punched
-        let punch: f32 = grounded.iter().map(|w| (w.susp_vel.abs() - 0.25).max(0.0)).sum::<f32>() * 0.3;
+        let punch: f32 = grounded
+            .iter()
+            .map(|w| (w.susp_vel.abs() - 0.18).max(0.0).powf(1.25))
+            .sum::<f32>()
+            * 0.34;
         let k = if punch > self.bumps { 1.0 - (-dt / 0.02).exp() } else { 1.0 - (-dt / 0.09).exp() };
         self.bumps += (punch.min(1.0) - self.bumps) * k;
 
         // the ground's grain, with a little wobble so it feels like texture, not a hum
         let n = grounded.len().max(1) as f32;
         let grain = grounded.iter().map(|w| texture(w.surface)).sum::<f32>() / n * (grounded.len() as f32 / 4.0);
-        let wobble = 0.8 + 0.2 * (self.clock * 37.0).sin() * (self.clock * 11.0).sin();
+        // Irregular grain avoids a smooth electric hum while keeping a steady contact bed.
+        let wobble = 0.82
+            + 0.11 * (self.clock * 31.0).sin() * (self.clock * 7.7).sin()
+            + 0.07 * (self.clock * 53.0 + 0.7).sin();
         let mud = grounded.iter().filter(|w| w.surface == SURF_MUD).count() as f32 / 4.0;
-        let slide = grounded.iter().map(|w| w.slip_speed).fold(0.0f32, f32::max);
+        let slide = grounded.iter().map(|w| w.slip_speed.max(0.0)).fold(0.0f32, f32::max);
+        let lateral = grounded
+            .iter()
+            .map(|w| (w.slip_angle.abs() / 0.32).clamp(0.0, 1.0) * (v / 12.0).clamp(0.0, 1.0))
+            .fold(0.0f32, f32::max);
         let scrape = (s.scrape.max(0.0) / 36000.0).sqrt().min(1.0);
-        let abs = if (self.clock * 15.0).fract() < 0.5 { s.abs.clamp(0.0, 1.0) } else { 0.0 };
+        // ABS chatters in short pulses rather than switching the motor fully off every other frame.
+        let abs_pulse = (0.58 + 0.42 * (self.clock * 75.4).sin()).max(0.0);
+        let abs = s.abs.clamp(0.0, 1.0) * abs_pulse;
 
         let big = self.hit + self.thump + self.bumps + mud * pace * 0.15 + scrape * 0.2;
         let small = grain * pace * wobble
-            + (slide / 8.0).min(1.0) * 0.15
+            + (slide / 7.0).min(1.0) * 0.22
+            + lateral * 0.20
             + scrape * 0.6
-            + abs * 0.3
+            + abs * 0.36
             + self.hit * 0.7
             + self.thump * 0.4
             + self.bumps * 0.5;

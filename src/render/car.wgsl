@@ -247,6 +247,14 @@ fn livery_super(rp: vec3<f32>, n: vec3<f32>, px: f32, paint: vec3<f32>) -> Skin 
     var gap = 10.0;
     if (abs(n.x) > 0.35 && rp.y > 0.2 && rp.y < 0.80) {
         gap = min(abs(rp.z - 0.66 - 0.25 * (rp.y - 0.2)), abs(rp.z - 1.62));
+        let plaque_p = vec2<f32>((rp.z - 1.10) / 0.42 + 0.5, (rp.y - 0.49) / 0.20 + 0.5);
+        let plaque_edge = max(abs(plaque_p.x - 0.5) - 0.49, abs(plaque_p.y - 0.5) - 0.43);
+        let plaque = cov(plaque_edge, px);
+        c = mix(c, vec3<f32>(0.012, 0.018, 0.024), plaque);
+        let lettering = cov(word_apex(plaque_p), px * 0.8) * plaque;
+        c = mix(c, vec3<f32>(0.36, 0.84, 0.98), lettering);
+        let pin = cov(abs(plaque_p.y - 0.08) - 0.014, px) * plaque;
+        c = mix(c, vec3<f32>(0.10, 0.53, 0.78), pin);
     }
     if (n.y > 0.6 && rp.z < 0.55) { gap = abs(ax - 0.70); }
     let seam = cov(gap - 0.0045, px) * clamp(0.02 / px, 0.0, 1.0);

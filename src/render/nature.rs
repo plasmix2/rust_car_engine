@@ -227,8 +227,11 @@ pub fn build_terrain(w: &World) -> Terrain {
 #[allow(non_snake_case)]
 pub fn build_ground_map(w: &World, sun: Vec3) -> Vec<u8> {
     let (N, CELL, HALF_EXTENT) = (w.grid_n(), w.grid_cell(), w.half());
-    // R distance to the road, G canopy shade (added below), B tarmac, A mud
-    let mut px: Vec<u8> = w.road_dist_grid().iter().zip(w.asphalt_grid()).zip(w.mud_grid()).flat_map(|((d, a), m)| [(d.min(12.75) * 20.0) as u8, 0, (a * 255.0) as u8, (m * 255.0) as u8]).collect();
+    // R distance to road, G canopy shade (or packed dash phase beneath asphalt), B tarmac, A mud.
+    let mut px: Vec<u8> = w.road_dist_grid().iter().zip(w.asphalt_grid()).zip(w.mud_grid()).zip(w.road_phase_grid()).flat_map(|(((d, a), m), phase)| {
+        let dash = if *d < ROAD_HALF_WIDTH + 6.0 && *a > 0.45 && phase.rem_euclid(8.0) < 4.0 { 15 } else { 0 };
+        [((*d).min(12.75) * 20.0) as u8, dash, (*a * 255.0) as u8, (*m * 255.0) as u8]
+    }).collect();
     // the road through a tunnel lies in deep shade, lightening towards each end
     for t in &w.tunnels {
         let n = t.path.len();
@@ -240,8 +243,15 @@ pub fn build_ground_map(w: &World, sun: Vec3) -> Vec<u8> {
                     if i < 0 || j < 0 || i >= N as i32 || j >= N as i32 {
                         continue;
                     }
-                    let k = (j as usize * N + i as usize) * 4 + 1;
-                    px[k] = px[k].max((shade * 255.0) as u8);
+                    let cell = j as usize * N + i as usize;
+                    let k = cell * 4 + 1;
+                    if w.asphalt_grid()[cell] > 0.45 {
+                        let old = px[k];
+                        let crown = ((old >> 4).max((shade * 15.0) as u8)).min(15);
+                        px[k] = (crown << 4) | (old & 0x0F);
+                    } else {
+                        px[k] = px[k].max((shade * 255.0) as u8);
+                    }
                 }
             }
         }
@@ -259,8 +269,15 @@ pub fn build_ground_map(w: &World, sun: Vec3) -> Vec<u8> {
                 }
                 let d = ((i as f32 - cx).powi(2) + (j as f32 - cz).powi(2)).sqrt() / r;
                 let a = (1.0 - d * d).max(0.0) * 170.0;
-                let k = (j as usize * N + i as usize) * 4 + 1;
-                px[k] = (px[k] as f32 + a).min(255.0) as u8;
+                let cell = j as usize * N + i as usize;
+                let k = cell * 4 + 1;
+                if w.asphalt_grid()[cell] > 0.45 && w.road_dist_grid()[cell] < ROAD_HALF_WIDTH + 6.0 {
+                    let old = px[k];
+                    let shade = ((old >> 4) as f32 + a / 17.0).min(15.0) as u8;
+                    px[k] = (shade << 4) | (old & 0x0F);
+                } else {
+                    px[k] = (px[k] as f32 + a).min(255.0) as u8;
+                }
             }
         }
     }

@@ -610,6 +610,13 @@ impl World {
         // wide roads: the painted centre line of a stage road would be a broad white stripe down the
         // middle, so the shader is never told it is right on the centre; lanes are painted on instead
         let road_dist: Vec<f32> = dist.iter().map(|d| if *d < 0.3 { 0.3 } else { *d }).collect();
+        let mut road_lengths = Vec::with_capacity(roads.len() + 1);
+        road_lengths.push(length);
+        road_lengths.extend(roads.iter().map(|r| {
+            let open_length: f32 = r.pts.windows(2).map(|p| p[0].distance(p[1])).sum();
+            if r.closed { open_length + r.pts.last().unwrap().distance(r.pts[0]) } else { open_length }
+        }));
+        let road_phase: Vec<f32> = which.iter().map(|(id, f)| *f * road_lengths[*id as usize]).collect();
 
         let mut w = World {
             heights,
@@ -619,6 +626,7 @@ impl World {
             snow: false,
             grip,
             road_dist,
+            road_phase,
             centerline,
             trees: Vec::new(),
             rocks: Vec::new(),

@@ -3,7 +3,7 @@
 //! and warped to the `CarDef` (x = metres from the centreline, y = metres above the road,
 //! z = metres behind the front axle), for a 2.00 x 1.14 x 4.66 m car on 0.345 m tyres.
 use super::car::{BLACK, CARBON, DARK, Grid, Kit, M_CABIN, Mat, PAINT, PANE_FRONT_SIDE, PANE_REAR, PANE_REAR_SIDE, PANE_SCREEN, Ref, STEEL, glass_pane, warp_ref};
-use super::geom::{M_HEAD, M_TAIL, MeshBuilder};
+use super::geom::{M_HEAD, M_RIM, M_TAIL, MeshBuilder};
 use crate::car_def::CarDef;
 use glam::{Quat, Vec3, vec3};
 
@@ -405,6 +405,16 @@ pub fn build_body(def: &CarDef) -> MeshBuilder {
     }
     // Fine black mesh across the lower nose intake, behind the horizontal grille bars.
     for side in [-1.0f32, 1.0] {
+        // Small carbon front canards with alloy fasteners add a readable, functional aero edge.
+        k.hexa(
+            [v(side * 0.66, 0.235, -0.86), v(side * 0.91, 0.235, -0.86), v(side * 0.91, 0.245, -0.58), v(side * 0.66, 0.245, -0.58)],
+            [v(side * 0.78, 0.125, -0.91), v(side * 1.01, 0.125, -0.91), v(side * 1.01, 0.145, -0.40), v(side * 0.80, 0.145, -0.40)],
+            CARBON,
+        );
+        k.tube(&[v(side * 0.82, 0.23, -0.72), v(side * 0.91, 0.15, -0.68)], 0.012, BLACK);
+        for z in [-0.81f32, -0.53] {
+            k.cyl(v(side * 0.93, 0.146, z), v(side * 0.93, 0.151, z), [0.012, 0.012], 8, 0, true, (M_RIM, [0.52, 0.54, 0.56]));
+        }
         for i in 0..7 {
             let x = side * (0.07 + i as f32 * 0.075);
             k.bx(v(x, 0.235, fz + 0.006), v(0.0025, 0.058, 0.002), Quat::IDENTITY, CARBON);
@@ -460,7 +470,7 @@ pub fn build_body(def: &CarDef) -> MeshBuilder {
         [v(0.0, 0.14, 2.95), v(0.80, 0.14, 2.95), v(0.82, 0.27, TAIL + 0.01), v(0.0, 0.27, TAIL + 0.01)],
         CARBON,
     );
-    for x in [0.16f32, 0.36, 0.56] {
+    for x in [0.08f32, 0.21, 0.34, 0.47, 0.60, 0.73] {
         k.hexa(
             [v(x, 0.08, 3.0), v(x + 0.014, 0.08, 3.0), v(x + 0.014, 0.12, TAIL + 0.04), v(x, 0.12, TAIL + 0.04)],
             [v(x, 0.14, 3.0), v(x + 0.014, 0.14, 3.0), v(x + 0.014, 0.25, TAIL + 0.03), v(x, 0.25, TAIL + 0.03)],

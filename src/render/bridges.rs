@@ -99,18 +99,54 @@ pub fn build_bridge(mb: &mut MeshBuilder, w: &World, b: &Bridge) {
                 }
             }
             _ => {
-                // tarmac with a white edge line
+                // Tarmac with crisp edge lines, reflective studs and a broken centre stripe.
                 let e = DECK_HALF - 0.55;
-                mb.quad([a - sa * e + UP * top, c - sc * e + UP * top, c + sc * e + UP * top, a + sa * e + UP * top], [UP; 4], DECK_TAR, M_PROP);
+                let slab_tone = 0.97 + h1((i / 6) as u32 + 0x51) * 0.04;
+                mb.quad([a - sa * e + UP * top, c - sc * e + UP * top, c + sc * e + UP * top, a + sa * e + UP * top], [UP; 4], shade(DECK_TAR, slab_tone), M_PROP);
+                // Slightly polished wheel paths break up the broad deck and match road wear.
+                for x in [-0.58f32, 0.58] {
+                    let half = 0.31;
+                    let x0 = x - half;
+                    let x1 = x + half;
+                    mb.quad([a + sa * x0 + UP * (top + 0.003), c + sc * x0 + UP * (top + 0.003), c + sc * x1 + UP * (top + 0.003), a + sa * x1 + UP * (top + 0.003)], [UP; 4], shade(DECK_TAR, 0.82 + h1(i as u32 + (x > 0.0) as u32) * 0.08), M_PROP);
+                }
+                // Short sealed slab joints catch a little less light than the surrounding asphalt.
+                if i % 8 == 0 && i > 0 {
+                    let half = 0.018;
+                    mb.quad([a - f * half - sa * e + UP * (top + 0.004), a + f * half - sa * e + UP * (top + 0.004), a + f * half + sa * e + UP * (top + 0.004), a - f * half + sa * e + UP * (top + 0.004)], [UP; 4], [0.045, 0.045, 0.048], M_PROP);
+                }
+                if i % 4 < 2 {
+                    let w = 0.055;
+                    mb.quad([a - sa * w + UP * (top + 0.006), c - sc * w + UP * (top + 0.006), c + sc * w + UP * (top + 0.006), a + sa * w + UP * (top + 0.006)], [UP; 4], [0.82, 0.81, 0.75], M_PROP);
+                }
                 for s in [-1.0f32, 1.0] {
                     let (i0, i1) = (e, e - 0.18);
                     mb.quad([a + sa * (s * i1) + UP * (top + 0.005), c + sc * (s * i1) + UP * (top + 0.005), c + sc * (s * i0) + UP * (top + 0.005), a + sa * (s * i0) + UP * (top + 0.005)], [UP; 4], [0.75; 3], M_PROP);
+                    // Flush amber cat's-eye markers at the road edge, spaced every 8 m.
+                    if i % 4 == 0 {
+                        let x = s * (e - 0.27);
+                        let p0 = a + sa * x + UP * (top + 0.008);
+                        let p1 = c + sc * x + UP * (top + 0.008);
+                        let along = (p1 - p0).normalize_or_zero();
+                        let side = along * 0.10;
+                        let across = along.cross(UP) * 0.035;
+                        let mid = (p0 + p1) * 0.5;
+                        mb.quad([mid - side - across, mid + side - across, mid + side + across, mid - side + across], [UP; 4], [0.85, 0.53, 0.12], M_PROP);
+                    }
                     // a raised concrete kerb out to the deck edge
                     let (k0, k1) = (e, DECK_HALF);
                     mb.quad([a + sa * (s * k0) + UP * (top + 0.15), c + sc * (s * k0) + UP * (top + 0.15), c + sc * (s * k1) + UP * (top + 0.15), a + sa * (s * k1) + UP * (top + 0.15)], [UP; 4], PALE_CONCRETE, M_PROP);
                     mb.quad([a + sa * (s * k0) + UP * top, c + sc * (s * k0) + UP * top, c + sc * (s * k0) + UP * (top + 0.15), a + sa * (s * k0) + UP * (top + 0.15)], [-sa * s; 4], shade(PALE_CONCRETE, 0.8), M_PROP);
                 }
             }
+        }
+        // A dark expansion joint at each bank gives the road a visible, believable bridge entry.
+        if i == 0 || i + 2 == m {
+            let e = DECK_HALF - 0.52;
+            let joint = if i == 0 { a } else { c };
+            let side = if i == 0 { sa } else { sc };
+            let half = 0.075;
+            mb.quad([joint - f * half - side * e + UP * (top + 0.012), joint + f * half - side * e + UP * (top + 0.012), joint + f * half + side * e + UP * (top + 0.012), joint - f * half + side * e + UP * (top + 0.012)], [UP; 4], [0.025, 0.029, 0.032], M_PROP);
         }
         if kind != BridgeKind::StoneArch {
             let under = if kind == BridgeKind::Girder { shade(TIMBER[1], 0.6) } else { shade(CONCRETE, 0.7) };

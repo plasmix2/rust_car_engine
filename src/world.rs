@@ -531,6 +531,8 @@ pub struct World {
     grip: Vec<f32>,
     /// Distance (m) to the road centreline per grid vertex; f32::MAX when far away.
     road_dist: Vec<f32>,
+    /// Distance along the centreline (m) at each terrain-grid vertex, for marking dashes.
+    road_phase: Vec<f32>,
     /// Closed loop centreline (x, y, z), ~2 m spacing. Last point connects back to the first.
     pub centerline: Vec<Vec3>,
     pub trees: Vec<Tree>,
@@ -929,9 +931,10 @@ impl World {
         let mut dist = vec![f32::MAX; N * N];
         let mut ry = vec![0.0f32; N * N];
         let mut seg = vec![0u32; N * N];
+        let mut road_phase = vec![0.0f32; N * N];
         // where along the lap each cell sits, in road points (only the rough stage needs it)
         let mut along = vec![0.0f32; if land.rough > 0.0 { N * N } else { 0 }];
-        let to_i = |v: f32| ((v + HALF_EXTENT) / CELL);
+        let to_i = |v: f32| (v + HALF_EXTENT) / CELL;
         for si in 0..n_pts {
             let a = centerline[si];
             let b = centerline[(si + 1) % n_pts];
@@ -956,6 +959,7 @@ impl World {
                         dist[idx] = d;
                         ry[idx] = a.y + (b.y - a.y) * t;
                         seg[idx] = si as u32;
+                        road_phase[idx] = (si as f32 + t) * spacing;
                         if let Some(a) = along.get_mut(idx) { *a = si as f32 + t; }
                     }
                 }
@@ -1081,7 +1085,7 @@ impl World {
         }
 
         // ---- 4. trees -----------------------------------------------------------------------------
-        let mut w = World { heights, surf, asphalt, mud, snow: layout.snow, grip, road_dist: dist.clone(), centerline, trees: Vec::new(), rocks: Vec::new(), solid: Default::default(), stones: Default::default(), deform: crate::deform::Deform::new(), rivers: rivers.clone(), bridges: Vec::new(), tunnels: Vec::new(), guardrails: Vec::new(), rail_solid: Default::default(), water: Vec::new(), jumps, wet: 0.0, length, coast: coast.clone(), n: N, half: HALF_EXTENT, cell: CELL, roads: Vec::new(), towns: Vec::new(), buildings: Vec::new() };
+        let mut w = World { heights, surf, asphalt, mud, snow: layout.snow, grip, road_dist: dist.clone(), road_phase, centerline, trees: Vec::new(), rocks: Vec::new(), solid: Default::default(), stones: Default::default(), deform: crate::deform::Deform::new(), rivers: rivers.clone(), bridges: Vec::new(), tunnels: Vec::new(), guardrails: Vec::new(), rail_solid: Default::default(), water: Vec::new(), jumps, wet: 0.0, length, coast: coast.clone(), n: N, half: HALF_EXTENT, cell: CELL, roads: Vec::new(), towns: Vec::new(), buildings: Vec::new() };
         // bridge decks follow the road over the gorge, a little past each bank
         for &(st, len) in &spans {
             let deck: Vec<Vec3> = (0..len + 6).map(|o| w.centerline[(st + n_pts + o - 3) % n_pts]).collect();
@@ -1407,6 +1411,7 @@ impl World {
     pub fn mud_grid(&self) -> &[f32] { &self.mud }
     pub fn grip_grid(&self) -> &[f32] { &self.grip }
     pub fn road_dist_grid(&self) -> &[f32] { &self.road_dist }
+    pub fn road_phase_grid(&self) -> &[f32] { &self.road_phase }
 
     #[inline]
     fn cell(&self, x: f32, z: f32) -> (usize, f32, f32) {
