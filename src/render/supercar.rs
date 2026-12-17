@@ -2,7 +2,7 @@
 //! wing and a full-width tail lamp. Built like the hatch in car.rs: authored once in reference space
 //! and warped to the `CarDef` (x = metres from the centreline, y = metres above the road,
 //! z = metres behind the front axle), for a 2.00 x 1.14 x 4.66 m car on 0.345 m tyres.
-use super::car::{BLACK, CARBON, DARK, Grid, Kit, M_CABIN, Mat, PAINT, PANE_FRONT_SIDE, PANE_REAR, PANE_REAR_SIDE, PANE_SCREEN, Ref, STEEL, glass_pane, pl, warp_ref};
+use super::car::{BLACK, CARBON, DARK, Grid, Kit, M_CABIN, Mat, PAINT, PANE_FRONT_SIDE, PANE_REAR, PANE_REAR_SIDE, PANE_SCREEN, Ref, STEEL, glass_pane, warp_ref};
 use super::geom::{M_HEAD, M_TAIL, MeshBuilder};
 use crate::car_def::CarDef;
 use glam::{Quat, Vec3, vec3};
@@ -16,6 +16,8 @@ const NOSE: f32 = -1.08;
 const TAIL: f32 = 3.58;
 /// Wheel-opening radius cut out of the body sides.
 const CUT: f32 = 0.45;
+/// Columns round each wheel opening.
+const ARCH_SEGS: usize = 28;
 /// Canopy: the bottom of the side glass sits on the body at BELT; the roof is at ROOF.
 const BELT: f32 = 0.74;
 const ROOF: f32 = 1.13;
@@ -34,9 +36,77 @@ const SH: [(f32, f32); 11] = [(-1.08, 0.40), (-0.98, 0.50), (-0.70, 0.64), (-0.3
 /// Height on the centreline: a low bonnet between the wings, the engine deck behind the canopy.
 const TOP: [(f32, f32); 10] = [(-1.08, 0.38), (-0.98, 0.46), (-0.70, 0.55), (-0.20, 0.68), (0.40, 0.74), (0.70, 0.72), (2.50, 0.72), (2.90, 0.83), (3.30, 0.87), (3.58, 0.82)];
 
-/// The body's cross-section at z, sill round to the centreline: seven rails.
-fn section(z: f32) -> [Vec3; 7] {
-    let (w, sh, top) = (pl(z, &HW), pl(z, &SH), pl(z, &TOP));
+/// Smooth (monotone cubic) lookup in a profile table: the body flows nose to tail without the
+/// creases a straight-line lookup leaves at every key. Clamped at both ends.
+fn sm(x: f32, k: &[(f32, f32)]) -> f32 {
+    let n = k.len();
+    if x <= k[0].0 {
+        return k[0].1;
+    }
+    if x >= k[n - 1].0 {
+        return k[n - 1].1;
+    }
+    let i = (0..n - 1).find(|&i| x < k[i + 1].0).unwrap_or(n - 2);
+    let h = |j: usize| k[j + 1].0 - k[j].0;
+    let d = |j: usize| (k[j + 1].1 - k[j].1) / h(j);
+    // slopes at the keys: weighted harmonic mean, flat at a peak or a dip, so nothing overshoots
+    let m = |j: usize| -> f32 {
+        if j == 0 {
+            return d(0);
+        }
+        if j == n - 1 {
+            return d(n - 2);
+        }
+        let (a, b) = (d(j - 1), d(j));
+        if a * b <= 0.0 {
+            return 0.0;
+        }
+        let (w1, w2) = (2.0 * h(j) + h(j - 1), h(j) + 2.0 * h(j - 1));
+        (w1 + w2) / (w1 / a + w2 / b)
+    };
+    let t = (x - k[i].0) / h(i);
+    let (t2, t3) = (t * t, t * t * t);
+    (2.0 * t3 - 3.0 * t2 + 1.0) * k[i].1 + (t3 - 2.0 * t2 + t) * h(i) * m(i) + (-2.0 * t3 + 3.0 * t2) * k[i + 1].1 + (t3 - t2) * h(i) * m(i + 1)
+}
+
+/// Rails added between each pair of the section's seven key rails.
+const SUB: usize = 3;
+/// Rails in the finished section.
+const RAILS: usize = 6 * SUB + 1;
+/// The finished rail of key rail `r` (0..=6).
+const fn key(r: usize) -> usize {
+    r * SUB
+}
+
+/// The body's cross-section at z, sill round to the centreline: the seven key rails joined by a
+/// centripetal Catmull-Rom curve, level where it meets its mirror image on the centreline.
+fn section(z: f32) -> [Vec3; RAILS] {
+    let k = key_section(z);
+    let mut out = [Vec3::ZERO; RAILS];
+    let ghost0 = k[0] * 2.0 - k[1];
+    let ghost7 = vec3(-k[5].x, k[5].y, z);
+    let pt = |i: i32| if i < 0 { ghost0 } else if i > 6 { ghost7 } else { k[i as usize] };
+    for seg in 0..6 {
+        let (p0, p1, p2, p3) = (pt(seg as i32 - 1), pt(seg as i32), pt(seg as i32 + 1), pt(seg as i32 + 2));
+        let kt = |a: Vec3, b: Vec3| a.distance(b).max(1e-4).sqrt();
+        let (t1, t2, t3) = (kt(p0, p1), kt(p0, p1) + kt(p1, p2), kt(p0, p1) + kt(p1, p2) + kt(p2, p3));
+        for j in 0..SUB {
+            let t = t1 + (t2 - t1) * j as f32 / SUB as f32;
+            let a1 = p0 * ((t1 - t) / t1) + p1 * (t / t1);
+            let a2 = p1 * ((t2 - t) / (t2 - t1)) + p2 * ((t - t1) / (t2 - t1));
+            let a3 = p2 * ((t3 - t) / (t3 - t2)) + p3 * ((t - t2) / (t3 - t2));
+            let b1 = a1 * ((t2 - t) / t2) + a2 * (t / t2);
+            let b2 = a2 * ((t3 - t) / (t3 - t1)) + a3 * ((t - t1) / (t3 - t1));
+            out[key(seg) + j] = b1 * ((t2 - t) / (t2 - t1)) + b2 * ((t - t1) / (t2 - t1));
+        }
+    }
+    out[RAILS - 1] = k[6];
+    out
+}
+
+/// The seven key rails of the cross-section at z.
+fn key_section(z: f32) -> [Vec3; 7] {
+    let (w, sh, top) = (sm(z, &HW), sm(z, &SH), sm(z, &TOP));
     let yb = 0.13 + 0.03 * ((z + 0.9) / 0.4).clamp(0.0, 1.0);
     let p = [
         (0.93 * w, yb),
@@ -52,17 +122,26 @@ fn section(z: f32) -> [Vec3; 7] {
 
 /// The shell: columns nose to tail, rows the seven rails. Rails under a wheel opening fold onto its edge.
 fn shell() -> Grid {
-    let mut zs = vec![NOSE, -1.06, -1.02, -0.92, -0.80, -0.62];
+    let mut zs = vec![NOSE, -1.075, -1.065, -1.05, -1.02, -0.98, -0.92, -0.86, -0.80, -0.71, -0.62];
     let arch = |zs: &mut Vec<f32>, za: f32| {
-        for i in 0..=14 {
-            zs.push(za - CUT * (i as f32 / 14.0 * std::f32::consts::PI).cos());
+        for i in 0..=ARCH_SEGS {
+            zs.push(za - CUT * (i as f32 / ARCH_SEGS as f32 * std::f32::consts::PI).cos());
         }
     };
     arch(&mut zs, 0.0);
     zs.extend([0.62, 0.90, 1.30, 1.66, 1.70, 2.06, 2.10]);
     arch(&mut zs, WB);
-    zs.extend([3.28, 3.42, 3.52, 3.56, TAIL]);
+    zs.extend([3.20, 3.28, 3.35, 3.42, 3.48, 3.52, 3.545, 3.56, 3.572, TAIL]);
+    // no long flat stretches: split any gap over 12 cm
+    let mut fine = vec![zs[0]];
+    for w in zs.windows(2) {
+        let n = ((w[1] - w[0]) / 0.12).ceil().max(1.0) as usize;
+        for j in 1..=n {
+            fine.push(w[0] + (w[1] - w[0]) * j as f32 / n as f32);
+        }
+    }
     let mut cols = Vec::new();
+    let zs = fine;
     for z in zs {
         let mut c = section(z).to_vec();
         for za in [0.0, WB] {
@@ -70,20 +149,21 @@ fn shell() -> Grid {
             if d <= CUT + 1e-4 {
                 let y = RR + (CUT * CUT - d * d).max(0.0).sqrt();
                 // only the side rails: the bonnet between the wings sits lower than the arch tops
-                let i = (0..4).rev().find(|&i| c[i].y <= y).unwrap_or(0);
+                let i = (0..key(4)).rev().find(|&i| c[i].y <= y).unwrap_or(0);
                 let t = ((y - c[i].y) / (c[i + 1].y - c[i].y)).clamp(0.0, 1.0);
                 let edge = c[i].lerp(c[i + 1], t);
-                for p in c.iter_mut().take(5) {
+                for p in c.iter_mut().take(key(4) + 1) {
                     if p.y < y {
                         *p = edge;
                     }
                 }
             }
         }
-        // round the nose and tail off in plan
+        // round the nose and tail off in plan and in profile
         let end = ((z - NOSE).min(TAIL - z) / 0.06).clamp(0.0, 1.0);
+        let round = (1.0 - (1.0 - end).powi(2)).sqrt();
         for p in c.iter_mut() {
-            p.x *= 0.94 + 0.06 * end.sqrt();
+            p.x *= 0.94 + 0.06 * round;
         }
         cols.push(c);
     }
@@ -92,7 +172,15 @@ fn shell() -> Grid {
 
 /// Columns of the shell nearest these z.
 fn col_at(g: &Grid, z: f32) -> usize {
-    (0..g.p.len()).min_by(|&a, &b| (g.p[a][6].z - z).abs().total_cmp(&(g.p[b][6].z - z).abs())).unwrap()
+    (0..g.p.len()).min_by(|&a, &b| (g.p[a][0].z - z).abs().total_cmp(&(g.p[b][0].z - z).abs())).unwrap()
+}
+
+/// A point on column `c` of the shell, `r` counted in key rails (4.5 = halfway from rail 4 to 5),
+/// following the curve between them.
+fn rail(g: &Grid, c: usize, r: f32) -> Vec3 {
+    let f = (r * SUB as f32).clamp(0.0, (RAILS - 1) as f32);
+    let i = (f as usize).min(RAILS - 2);
+    g.p[c][i].lerp(g.p[c][i + 1], f - i as f32)
 }
 
 /// Flat cap over one end of the shell (fan from the middle).
@@ -106,7 +194,10 @@ fn cap(k: &mut Kit, c: &[Vec3], facing: f32, m: Mat) {
 }
 
 // ------------------------------------------------------------------ canopy
-const CAB_ROWS: [(f32, f32); 4] = [(BELT, 0.86), (0.79, 0.84), (1.06, 0.63), (ROOF, 0.52)];
+/// (height, half width) up the canopy side; the last rows round the cant rail into the roof.
+const CAB_ROWS: [(f32, f32); 6] = [(BELT, 0.86), (0.79, 0.84), (1.06, 0.63), (1.09, 0.605), (1.115, 0.565), (ROOF, 0.52)];
+/// The roof row.
+const CAB_TOP: usize = CAB_ROWS.len() - 1;
 fn lift(y: f32) -> f32 {
     ((y - BELT) / (ROOF - BELT)).clamp(0.0, 1.0)
 }
@@ -135,12 +226,14 @@ fn cab() -> Cab {
     };
     let fx = [0.0, 0.5, 0.86, 1.0];
     let crown = |x: f32, w: f32| 0.035 * (1.0 - (x / w).powi(2));
+    // the roof gets more columns across than the glass, so its crown is a curve
+    let roof_fx = [0.0, 0.2, 0.4, 0.58, 0.74, 0.86, 0.94, 1.0];
     let roof = Grid {
-        p: fx.iter().map(|f| side.p.iter().map(|c| { let e = c[3]; vec3(e.x * f, e.y + crown(e.x * f, e.x), e.z) }).collect()).collect(),
+        p: roof_fx.iter().map(|f| side.p.iter().map(|c| { let e = c[CAB_TOP]; vec3(e.x * f, e.y + crown(e.x * f, e.x), e.z) }).collect()).collect(),
         core: |m| m - Vec3::Y,
     };
     let across = |c: &Vec<Vec3>| -> Vec<Vec<Vec3>> {
-        fx.iter().map(|f| c.iter().enumerate().map(|(r, e)| vec3(e.x * f, e.y + if r == 3 { crown(e.x * f, e.x) } else { 0.0 }, e.z)).collect()).collect()
+        fx.iter().map(|f| c.iter().enumerate().map(|(r, e)| vec3(e.x * f, e.y + if r == CAB_TOP { crown(e.x * f, e.x) } else { 0.0 }, e.z)).collect()).collect()
     };
     let screen = Grid { p: across(&side.p[0]), core: |m| m + vec3(0.0, -1.0, 1.5) };
     let back = Grid { p: across(side.p.last().unwrap()), core: |m| m - vec3(0.0, 1.0, 0.8) };
@@ -157,12 +250,12 @@ pub fn build_body(def: &CarDef) -> MeshBuilder {
     let n = s.p.len();
     // side intake ahead of the rear wheel, sunk into the body
     let (i0, i1) = (col_at(&s, 1.70), col_at(&s, 2.06));
-    s.emit(&mut k, &|c, r| match r {
+    s.emit(&mut k, &|c, r| match r / SUB {
         0 => Some(CARBON),
         2 if (i0..i1).contains(&c) => None,
         _ => Some(PAINT),
     });
-    s.sink(&mut k, (i0, i1), (2, 3), 0.06, Some(DARK), BLACK);
+    s.sink(&mut k, (i0, i1), (key(2), key(3)), 0.06, Some(DARK), BLACK);
     cap(&mut k, &s.p[0], -1.0, PAINT);
     cap(&mut k, &s.p[n - 1], 1.0, PAINT);
 
@@ -213,7 +306,7 @@ pub fn build_body(def: &CarDef) -> MeshBuilder {
     // headlamps: slim blades on the top of the nose, a running-light line over them
     let (h0, h1) = (col_at(&s, -0.98), col_at(&s, -0.62));
     for c in h0..h1 {
-        let at = |c: usize, t: f32| s.p[c][4].lerp(s.p[c][5], t) + v(0.0, 0.006, 0.0);
+        let at = |c: usize, t: f32| rail(&s, c, 4.0 + t) + v(0.0, 0.006, 0.0);
         k.quad([at(c, 0.06), at(c + 1, 0.06), at(c + 1, 0.38), at(c, 0.38)], Vec3::Y, (M_HEAD, [1.0, 0.0, 0.0]));
         k.quad([at(c, 0.42), at(c + 1, 0.42), at(c + 1, 0.50), at(c, 0.50)], Vec3::Y, (M_HEAD, [0.0, 0.0, 0.0]));
         k.quad([at(c, 0.38), at(c + 1, 0.38), at(c + 1, 0.42), at(c, 0.42)], Vec3::Y, BLACK);
@@ -221,17 +314,39 @@ pub fn build_body(def: &CarDef) -> MeshBuilder {
     }
     // ---- mirrors on stalks from the doors
     k.tube(&[v(0.88, 0.80, 0.78), v(0.99, 0.85, 0.80)], 0.016, BLACK);
-    k.hexa(
-        [v(0.95, 0.83, 0.76), v(1.10, 0.83, 0.80), v(1.10, 0.83, 0.86), v(0.95, 0.83, 0.86)],
-        [v(0.95, 0.92, 0.76), v(1.10, 0.92, 0.80), v(1.10, 0.92, 0.86), v(0.95, 0.92, 0.86)],
-        PAINT,
-    );
-    k.quad([v(0.955, 0.835, 0.862), v(1.095, 0.835, 0.862), v(1.095, 0.915, 0.862), v(0.955, 0.915, 0.862)], Vec3::Z, (super::geom::M_RIM, [0.16, 0.17, 0.19]));
+    // a rounded pod: a rounded-rectangle face, swept forward into a shorter, smaller nose
+    let pod = |grow: f32| -> Vec<Vec3> {
+        let (c, h, r) = (v(1.025, 0.875, 0.0), v(0.075, 0.045, 0.0) * grow, 0.032 * grow);
+        (0..16)
+            .map(|i| {
+                let q = i / 4;
+                let a = (i % 4) as f32 / 3.0 * std::f32::consts::FRAC_PI_2 + q as f32 * std::f32::consts::FRAC_PI_2;
+                let sx = if q == 0 || q == 3 { 1.0 } else { -1.0 };
+                let sy = if q < 2 { 1.0 } else { -1.0 };
+                c + v(sx * (h.x - r) + r * a.cos(), sy * (h.y - r) + r * a.sin(), 0.0)
+            })
+            .collect()
+    };
+    let (back, mid, nose) = (pod(1.0), pod(0.92), pod(0.55));
+    let mz = |p: Vec3, z: f32| v(p.x, p.y, z);
+    for i in 0..16 {
+        let j = (i + 1) % 16;
+        let out = back[i] + back[j] - v(2.05, 1.75, 0.0);
+        k.quad([mz(back[i], 0.862), mz(back[j], 0.862), mz(mid[j], 0.80), mz(mid[i], 0.80)], out, PAINT);
+        k.quad([mz(mid[i], 0.80), mz(mid[j], 0.80), mz(nose[j], 0.745), mz(nose[i], 0.745)], out - Vec3::Z, PAINT);
+        k.tri(v(1.025, 0.875, 0.735), mz(nose[j], 0.745), mz(nose[i], 0.745), PAINT);
+    }
+    let glass_ring: Vec<Vec3> = pod(0.86).into_iter().map(|p| mz(p, 0.866)).collect();
+    for i in 0..16 {
+        let j = (i + 1) % 16;
+        k.quad([mz(back[i], 0.862), mz(back[j], 0.862), glass_ring[j] - Vec3::Z * 0.008, glass_ring[i] - Vec3::Z * 0.008], Vec3::Z, BLACK);
+        k.tri(v(1.025, 0.875, 0.858), glass_ring[i] - Vec3::Z * 0.008, glass_ring[j] - Vec3::Z * 0.008, (super::geom::M_RIM, [0.16, 0.17, 0.19]));
+    }
 
     // ---- engine deck: louvres behind the glass
     for i in 0..5 {
         let z = 3.04 + i as f32 * 0.05;
-        let y = pl(z, &TOP) + 0.004;
+        let y = sm(z, &TOP) + 0.004;
         k.bx(v(0.0, y, z), v(0.34, 0.006, 0.012), Quat::IDENTITY, BLACK);
     }
 
@@ -239,18 +354,28 @@ pub fn build_body(def: &CarDef) -> MeshBuilder {
     let wy = 1.10;
     let (wz0, wz1) = (3.18, 3.50);
     for x in [0.50f32] {
-        let base = pl(3.36, &TOP) - 0.01;
+        let base = sm(3.36, &TOP) - 0.01;
         k.hexa(
             [v(x - 0.012, base, 3.30), v(x + 0.012, base, 3.30), v(x + 0.012, base, 3.44), v(x - 0.012, base, 3.44)],
             [v(x - 0.012, wy + 0.04, 3.36), v(x + 0.012, wy + 0.04, 3.36), v(x + 0.012, wy + 0.04, 3.46), v(x - 0.012, wy + 0.04, 3.46)],
             CARBON,
         );
     }
-    k.hexa(
-        [v(0.0, wy, wz0), v(0.95, wy, wz0), v(0.95, wy + 0.055, wz1), v(0.0, wy + 0.055, wz1)],
-        [v(0.0, wy + 0.035, wz0 - 0.005), v(0.95, wy + 0.035, wz0 - 0.005), v(0.95, wy + 0.085, wz1), v(0.0, wy + 0.085, wz1)],
-        CARBON,
-    );
+    // the blade: an aerofoil section (NACA 4-digit thickness on a straight, raked chord)
+    let foil = {
+        let half = |c: f32| 5.0 * 0.046 * (0.2969 * c.sqrt() - 0.126 * c - 0.3516 * c * c + 0.2843 * c.powi(3) - 0.1036 * c.powi(4));
+        let at = |c: f32, side: f32| {
+            let (z, y) = (wz0 + (wz1 - wz0) * c, wy + 0.018 + 0.052 * c);
+            // the chord rises 52 mm over its length: offset the thickness square to it
+            let n = vec3(0.0, wz1 - wz0, -0.052).normalize();
+            vec3(0.0, y, z) + n * half(c) * side
+        };
+        let cs = [0.0f32, 0.015, 0.05, 0.11, 0.2, 0.32, 0.46, 0.62, 0.78, 0.9, 1.0];
+        let mut o: Vec<Vec3> = cs.iter().map(|&c| at(c, 1.0)).collect();
+        o.extend(cs.iter().rev().skip(1).take(cs.len() - 2).map(|&c| at(c, -1.0)));
+        o
+    };
+    k.prism(&foil, Vec3::X * 0.95, CARBON);
     k.hexa(
         [v(0.95, wy - 0.07, wz0 - 0.04), v(0.965, wy - 0.07, wz0 - 0.04), v(0.965, wy - 0.07, wz1 + 0.03), v(0.95, wy - 0.07, wz1 + 0.03)],
         [v(0.95, wy + 0.13, wz0 - 0.04), v(0.965, wy + 0.13, wz0 - 0.04), v(0.965, wy + 0.13, wz1 + 0.03), v(0.95, wy + 0.13, wz1 + 0.03)],
@@ -298,10 +423,10 @@ pub fn build_body(def: &CarDef) -> MeshBuilder {
 /// One wheel opening on the right: a black lip round the edge and a dark well behind it.
 fn well(k: &mut Kit, z0: f32) {
     let v = vec3;
-    const N: usize = 20;
+    const N: usize = ARCH_SEGS;
     let ang = |i: usize| (i as f32 / N as f32) * std::f32::consts::PI;
     let ring = |i: usize, r: f32, x: f32| v(x, RR + r * ang(i).sin(), z0 + r * ang(i).cos());
-    let w = pl(z0, &HW);
+    let w = sm(z0, &HW);
     // the inner face stays under the bonnet's valley between the wings
     const IN: f32 = 0.80;
     for i in 0..N {
