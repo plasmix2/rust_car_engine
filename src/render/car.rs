@@ -1409,26 +1409,33 @@ pub fn flap_hinges(def: &CarDef) -> Vec<Flap> {
 }
 
 // ------------------------------------------------------------------ wheel
+/// Supercar tread: groove depth (fraction of the radius) and how far the lateral grooves sweep
+/// back, in segments per unit of tyre width.
+const TREAD_FLOOR: f32 = 0.978;
+const TREAD_SWEEP: f32 = 5.0;
 /// Gravel tyre, eight-spoke rim, brake disc and caliper. Axle along X, both faces finished.
 pub fn build_wheel(def: &CarDef) -> MeshBuilder {
     use std::f32::consts::TAU;
     let (r, w) = (def.tires.radius, def.tires.width);
     let mut k = Kit::new(false);
-    const N: usize = 28;
-    // the supercar: low-profile road tyres on big rims, so everything inside the tread grows
+    // the supercar: low-profile road tyres on big rims, so everything inside the tread grows. It is
+    // the high-detail car: twice the segments round, a cut tread pattern and a rounded shoulder.
     let low = def.body.style == BodyStyle::Super;
+    let n_seg: usize = if low { 64 } else { 28 };
     let rr = move |x: f32| if !low || x >= 0.955 { x } else if x >= 0.60 { 0.955 - (0.955 - x) * 0.55 } else { x * (0.955 - 0.355 * 0.55) / 0.60 };
     let at = |a: f32, rad: f32, t: f32| {
-        let ph = t / N as f32 * TAU;
+        let ph = t / n_seg as f32 * TAU;
         let rad = rr(rad);
         vec3(a * w, rad * r * ph.cos(), rad * r * ph.sin())
     };
     let rubber = (M_TIRE, [0.020, 0.019, 0.018]);
     let groove = (M_TIRE, [0.045, 0.036, 0.027]);
+    // floor of the supercar's tread grooves: in shade, so darker than the rubber on top
+    let floor = (M_TIRE, [0.009, 0.009, 0.009]);
     let dusty = (M_TIRE, [0.045, 0.037, 0.029]);
     let rimc = (M_RIM, [0.74, 0.74, 0.72]);
     let dark = (M_RIM, [0.10, 0.10, 0.11]);
-    for i in 0..N {
+    for i in 0..n_seg {
         let t = i as f32;
         for s in [-1.0f32, 1.0] {
             let mut strip = |a0: f32, r0: f32, a1: f32, r1: f32, hint: (f32, f32), m: Mat| {
@@ -1437,16 +1444,24 @@ pub fn build_wheel(def: &CarDef) -> MeshBuilder {
                 k.quad(q, Vec3::X * hint.0 * s + rad * hint.1, m);
             };
             if low {
-                // smooth tread with two thin grooves
-                strip(0.0, 1.0, 0.16, 1.0, (0.0, 1.0), rubber);
-                strip(0.16, 0.99, 0.19, 0.99, (0.0, 1.0), groove);
-                strip(0.19, 1.0, 0.44, 1.0, (0.0, 1.0), rubber);
-                strip(0.44, 1.0, 0.475, 0.91, (1.0, 1.0), rubber);
+                // performance tread: a solid centre rib, two deep circumferential grooves, and
+                // the groove floor under the cut blocks (see below); the shoulder rolls round
+                strip(0.0, 1.0, 0.07, 1.0, (0.0, 1.0), rubber);
+                strip(0.07, 1.0, 0.07, TREAD_FLOOR, (1.0, 0.0), rubber);
+                strip(0.07, TREAD_FLOOR, 0.455, TREAD_FLOOR, (0.0, 1.0), floor);
+                strip(0.455, TREAD_FLOOR, 0.466, 0.962, (1.0, 1.0), rubber);
+                strip(0.466, 0.962, 0.473, 0.94, (1.0, 0.6), rubber);
+                strip(0.473, 0.94, 0.475, 0.91, (1.0, 0.2), rubber);
             } else {
                 strip(0.0, 0.955, 0.43, 0.955, (0.0, 1.0), groove);
                 strip(0.43, 0.955, 0.475, 0.91, (1.0, 1.0), rubber);
             }
-            strip(0.475, 0.91, 0.50, 0.82, (1.0, 0.1), dusty);
+            if low {
+                strip(0.475, 0.91, 0.494, 0.865, (1.0, 0.2), dusty);
+                strip(0.494, 0.865, 0.50, 0.82, (1.0, 0.0), dusty);
+            } else {
+                strip(0.475, 0.91, 0.50, 0.82, (1.0, 0.1), dusty);
+            }
             strip(0.50, 0.82, 0.475, 0.72, (1.0, -0.1), rubber);
             strip(0.475, 0.72, 0.44, 0.685, (1.0, -0.6), rubber);
             // rim: lip, step, barrel
@@ -1456,6 +1471,23 @@ pub fn build_wheel(def: &CarDef) -> MeshBuilder {
         }
         // tread blocks: two centre rows and the shoulders, staggered
         if low {
+            // directional V: the lateral grooves sweep back from the centre rib to the shoulder
+            for s in [-1.0f32, 1.0] {
+                let block = |k: &mut Kit, a0: f32, a1: f32, t0: f32, t1: f32, top1: f32| {
+                    let sw = |a: f32| a * TREAD_SWEEP;
+                    let c = |a: f32, rad: f32, t: f32| at(a * s, rad, t + sw(a));
+                    let lo = [c(a0, TREAD_FLOOR - 0.006, t0), c(a1, TREAD_FLOOR - 0.006, t0), c(a1, TREAD_FLOOR - 0.006, t1), c(a0, TREAD_FLOOR - 0.006, t1)];
+                    let hi = [c(a0, 1.0, t0), c(a1, top1, t0), c(a1, top1, t1), c(a0, 1.0, t1)];
+                    k.hexa(lo, hi, rubber);
+                };
+                // middle row: long blocks every other segment, a thin sipe across each
+                if i % 2 == 0 {
+                    block(&mut k, 0.10, 0.255, t + 0.10, t + 0.95, 1.0);
+                    block(&mut k, 0.10, 0.255, t + 1.05, t + 1.90, 1.0);
+                }
+                // shoulder row: one block per segment, dropping a touch towards the edge
+                block(&mut k, 0.285, 0.455, t + 0.12, t + 0.88, 0.99);
+            }
             continue;
         }
         for (row, (a0, a1)) in [(-0.49f32, -0.27f32), (-0.21, 0.02), (0.06, 0.21), (0.27, 0.49)].into_iter().enumerate() {
@@ -1487,7 +1519,7 @@ pub fn build_wheel(def: &CarDef) -> MeshBuilder {
             k.cyl(x * 0.37 + o, x * 0.395 + o, [0.02 * r, 0.018 * r], 6, 2, false, dark);
         }
         // brake disc
-        k.cyl(x * 0.06, x * 0.065, [rr(0.50) * r, rr(0.495) * r], 24, 2, false, (M_RIM, [0.30, 0.29, 0.28]));
+        k.cyl(x * 0.06, x * 0.065, [rr(0.50) * r, rr(0.495) * r], if low { 40 } else { 24 }, 2, false, (M_RIM, [0.30, 0.29, 0.28]));
         k.cyl(x * 0.06, x * 0.16, [rr(0.26) * r, rr(0.24) * r], 16, 2, false, dark);
     }
     k.cyl(Vec3::X * w * -0.06, Vec3::X * w * 0.06, [rr(0.50) * r, rr(0.50) * r], 24, 0, false, (M_RIM, [0.22, 0.21, 0.20]));

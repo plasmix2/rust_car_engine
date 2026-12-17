@@ -126,6 +126,8 @@ fn camera(view: &str, s: &VehicleState, t: f32, def: &car_def::CarDef) -> Camera
         "high" => (c - fwd * 260.0 + right * 90.0 + Vec3::Y * 190.0, c + fwd * 120.0),
         "sky" => (Vec3::new(c.x * 0.2 - fwd.x * 2200.0, 2100.0, c.z * 0.2 - fwd.z * 2200.0), Vec3::new(c.x * 0.2, 0.0, c.z * 0.2)),
         "close" => (c + right * 2.6 - fwd * 1.2 + Vec3::Y * 0.9, c - fwd * 0.4),
+        // the front-right tyre's tread, from just behind it
+        "tyre" => (c + fwd * 0.35 + right * 1.4 - Vec3::Y * 0.12, c + fwd * 1.5 + right * 0.84 - Vec3::Y * 0.22),
         "cockpit" => {
             let e = c + s.rot * render::driver_eye(def);
             (e, e + fwd * 10.0)
