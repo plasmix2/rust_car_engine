@@ -433,6 +433,8 @@ pub struct Renderer {
     shards: Vec<Shard>,
     ground_y: f32,
     dust_acc: f32,
+    /// Approximate brake rotor heat, accumulated from braking work and speed-dependent cooling.
+    brake_heat: f32,
     /// 0..1 how much mud is caked on the car
     pub car_mud: f32,
     /// 1 when the stage is under snow
@@ -1082,6 +1084,7 @@ impl Renderer {
             blast_vb,
             dust: Vec::with_capacity(MAX_DUST),
             dust_acc: 0.0,
+            brake_heat: 0.0,
             car_mud: 0.0,
             snow: world.snow as u8 as f32,
             sea: world.coast.is_some() as u8 as f32,
@@ -1633,10 +1636,20 @@ impl Renderer {
     /// Advance the dust cloud and throw up more behind every wheel that is moving on the ground.
     fn update_dust(&mut self, s: &VehicleState) {
         let dt = self.last_dt;
+        if self.car_def.body.style == crate::car_def::BodyStyle::Super {
+            let speed = s.vel.length();
+            let heating = s.brake.clamp(0.0, 1.0) * (speed / 32.0).clamp(0.0, 1.5) * 0.24;
+            let cooling = 0.035 + speed * 0.0025;
+            self.brake_heat = (self.brake_heat + dt * (heating - cooling * self.brake_heat)).clamp(0.0, 1.0);
+        } else {
+            self.brake_heat = 0.0;
+        }
         for d in &mut self.dust {
             d.age += dt;
-            d.vel *= (-1.6 * dt).exp();
-            d.vel.y += 0.25 * dt;
+            let flame = d.seed < -1.5;
+            let smoke = d.seed < 0.0 && !flame;
+            d.vel *= ((if smoke { -2.8 } else { -1.6 }) * dt).exp();
+            d.vel.y += (if smoke { 1.1 } else if flame { 0.12 } else { 0.25 }) * dt;
             d.pos += (d.vel + Vec3::new(0.5, 0.0, 0.2)) * dt;
         }
         self.dust.retain(|d| d.age < d.life);
@@ -1683,8 +1696,9 @@ impl Renderer {
                 let slip = (w.slip_ratio.abs() * 2.5 + w.slip_angle.abs() * 2.0).min(1.5);
                 let spinning = w.slip_ratio.abs() > 0.2;
                 let speed = s.vel.length();
+                let tire_smoke = w.surface == crate::world::SURF_ASPHALT && speed > 8.0 && (w.slip_angle.abs() > 0.12 || w.slip_ratio.abs() > 0.18);
                 let power = ((speed - 3.0) / 22.0).clamp(0.0, 1.0) * 0.45 + slip * 0.5 * if spinning { 1.0 } else { (speed / 8.0).min(1.0) };
-                if !w.on_ground || w.surface == crate::world::SURF_ASPHALT || self.dust.len() >= MAX_DUST || self.rnd() > power {
+                if !w.on_ground || (w.surface == crate::world::SURF_ASPHALT && !tire_smoke) || self.dust.len() >= MAX_DUST || self.rnd() > power {
                     continue;
                 }
                 let j = Vec3::new(self.rnd() - 0.5, self.rnd(), self.rnd() - 0.5);
@@ -1692,14 +1706,36 @@ impl Renderer {
                 let (a, b, c, e) = (self.rnd(), self.rnd(), self.rnd(), self.rnd());
                 self.dust.push(Dust {
                     pos: w.pos - Vec3::Y * (self.tire_r * 0.75) + j * 0.25,
-                    vel: s.vel * 0.22 + kick + Vec3::new(j.x * 1.8, 0.5 + j.y * 1.2, j.z * 1.8),
+                    vel: s.vel * if tire_smoke { 0.06 } else { 0.22 } + kick + Vec3::new(j.x * 1.8, (if tire_smoke { 1.0 } else { 0.5 }) + j.y * 1.2, j.z * 1.8),
                     age: 0.0,
-                    life: 0.9 + a * 1.5,
-                    size: 0.30 + b * 0.25,
-                    alpha: (0.10 + 0.22 * power.min(1.0)) * (0.7 + 0.6 * c),
+                    life: if tire_smoke { 0.55 + a * 0.55 } else { 0.9 + a * 1.5 },
+                    size: if tire_smoke { 0.22 + b * 0.20 } else { 0.30 + b * 0.25 },
+                    alpha: (if tire_smoke { 0.15 + 0.25 * power.min(1.0) } else { 0.10 + 0.22 * power.min(1.0) }) * (0.7 + 0.6 * c),
                     spin: e * 6.28,
-                    seed: e,
+                    seed: if tire_smoke { -e.max(0.001) } else { e },
                 });
+            }
+        }
+        // Short exhaust backfires at high rpm on throttle lifts and limiter cuts.
+        if self.car_def.body.style == crate::car_def::BodyStyle::Super && self.dust.len() + 2 < MAX_DUST {
+            let limiter = self.car_def.engine.limiter_rpm;
+            let popping = s.rpm > limiter * 0.78 && (s.throttle < 0.30 || s.on_limiter) && v > 10.0;
+            if popping && self.rnd() < 22.0 * dt {
+                let body = Mat4::from_rotation_translation(s.rot, s.pos);
+                for x in [-0.15f32, 0.15] {
+                    let local = Vec3::new(x, 0.43, 3.70);
+                    let (life, size, spin) = (0.07 + self.rnd() * 0.055, 0.055 + self.rnd() * 0.045, self.rnd() * 6.28);
+                    self.dust.push(Dust {
+                        pos: body.transform_point3(local),
+                        vel: s.vel * 0.28 + s.rot * Vec3::new(0.0, 0.15, 4.5),
+                        age: 0.0,
+                        life,
+                        size,
+                        alpha: 0.82,
+                        spin,
+                        seed: -2.0,
+                    });
+                }
             }
         }
     }
@@ -2043,7 +2079,8 @@ impl Renderer {
             // the tyre flattens under load, so the hub sits that much lower
             let squash = if wh.on_ground { (wh.load / 180_000.0).clamp(0.0, 0.05) } else { 0.0 };
             let m = Mat4::from_translation(wh.pos - Vec3::Y * squash) * Mat4::from_quat(s.rot) * Mat4::from_rotation_y(-wh.steer_angle) * Mat4::from_rotation_x(-wh.spin_angle);
-            insts[i + 1] = Instance::new(m, [1.0, 1.0, 1.0, squash]);
+            let heat = if self.car_def.body.style == crate::car_def::BodyStyle::Super { self.brake_heat } else { 0.0 };
+            insts[i + 1] = Instance::new(m, [1.0, 1.0, heat, squash]);
         }
         let turn = (s.wheels[0].steer_angle + s.wheels[1].steer_angle) * 4.5;
         insts[5] = Instance::new(body_m * car::steering_wheel_matrix(&self.car_def, turn), [1.0; 4]);

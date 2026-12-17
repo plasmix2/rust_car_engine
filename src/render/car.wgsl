@@ -441,16 +441,16 @@ fn droplets(uv: vec2<f32>, upright: f32, wet: f32, t: f32) -> vec3<f32> {
         q.y *= mix(1.0, 0.55, upright);
         let cell = floor(q);
         let h = hash21(cell + f32(layer) * 17.0);
-        if (h > wet * 0.6) { continue; }
+        if (h > wet * 0.34) { continue; }
         let h2 = hash21(cell * 1.7 + vec2<f32>(3.1, 8.3));
         let run = upright * step(0.72, h2) * fract(t * 0.3 * (0.5 + h) + h * 7.0);
         let c = vec2<f32>(0.25 + 0.5 * h2, mix(0.25 + 0.5 * fract(h * 13.1), 0.12, run));
-        let r = 0.13 + 0.20 * fract(h * 71.0);
+        let r = 0.09 + 0.10 * fract(h * 71.0);
         var d = (fract(q) - c) / r;
-        d.y *= mix(1.0, 0.7, run);
+        d.y *= mix(1.0, 0.38, run);
         let l2 = dot(d, d);
         if (l2 < 1.0) {
-            o = vec3<f32>(o.xy + d / max(sqrt(1.0 - l2), 0.2) * 0.45, 1.0);
+            o = vec3<f32>(o.xy + d / max(sqrt(1.0 - l2), 0.2) * 0.24, 1.0);
         }
     }
     return o;
@@ -612,7 +612,19 @@ fn fs_mesh(in: MOut) -> @location(0) vec4<f32> {
             col = clearcoat(base, smoothstep(0.5, 0.1, up) * 0.4, Nw, V, sun, amb, ao);
         }
         case 9: { col = in.col.rgb * (sun * nl + amb * 1.1) + sun * ggx(N, V, L, 0.6, 0.04) * 0.1; }
-        case 10: { col = clearcoat(in.col.rgb, 0.35, N, V, sun, amb * 0.6, ao); }
+        case 10: {
+            let heat = clamp(in.tint.b, 0.0, 1.0);
+            col = clearcoat(in.col.rgb, 0.35, N, V, sun, amb * 0.6, ao) + vec3<f32>(1.0, 0.11, 0.015) * heat * heat * 0.45;
+        }
+        case 18: {
+            let heat = clamp(in.tint.b, 0.0, 1.0);
+            let steel = in.col.rgb * (sun * nl * 0.5 + amb * 0.65 + env(R) * 0.16) + min(sun * ggx(N, V, L, 0.24, 0.8) * 0.5, vec3<f32>(5.0));
+            col = steel + vec3<f32>(1.0, 0.12, 0.018) * heat * heat * 4.0;
+        }
+        case 19: {
+            // Amber side repeater, lens-lit at night and reflective in daylight.
+            col = vec3<f32>(0.75, 0.20, 0.018) * (sun * nl + amb * 0.65 + 0.12) + vec3<f32>(8.0, 1.8, 0.12) * lamp.z;
+        }
         case 11: {
             // river: dark water, rippling as it flows, mirroring the sky and banks
             let q = in.wpos.xz;
@@ -656,6 +668,20 @@ fn fs_mesh(in: MOut) -> @location(0) vec4<f32> {
             let rate = mix(2.2, 14.0, g.cine.z);
             let blink = pow(max(sin(g.eye.w * rate * 3.14159), 0.0), 6.0);
             col = in.col.rgb * (0.08 + 4.0 * blink * (1.0 + 2.0 * g.cine.z)) + env(R) * 0.05;
+        }
+        case 17: {
+            // Convex side-mirror glass: reflect the scene's sky/garage environment, with a
+            // neutral blue safety-glass tint and a tight sun highlight on the curved face.
+            let rain = clamp(g.wx.x, 0.0, 1.0);
+            let bead = vnoise(in.opos.xy * 180.0 + vec2<f32>(0.0, g.eye.w * 0.025)) - 0.5;
+            let wet_n = normalize(N + vec3<f32>(bead * rain * 0.08, bead * rain * 0.12, 0.0));
+            let wet_v = max(dot(wet_n, V), 0.0);
+            let wet_r = reflect(-V, wet_n);
+            let fres = 0.06 + 0.90 * pow(1.0 - wet_v, 5.0);
+            let reflected = env(wet_r);
+            let glass_tint = in.col.rgb;
+            let highlight = min(sun * ggx(wet_n, V, L, 0.075, 0.92) * 1.2, vec3<f32>(8.0));
+            col = mix(glass_tint * (amb * 0.22 + vec3<f32>(0.025, 0.032, 0.040)), reflected * glass_tint, 0.28 + 0.70 * fres) + highlight;
         }
         case 13: {
             // garage floor and walls: soft shade under the car, and a glossy floor that mirrors

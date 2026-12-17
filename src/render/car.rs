@@ -1518,8 +1518,32 @@ pub fn build_wheel(def: &CarDef) -> MeshBuilder {
             let o = Quat::from_rotation_x((j as f32 + 0.5) / 5.0 * TAU) * (Vec3::Y * rr(0.108) * r);
             k.cyl(x * 0.37 + o, x * 0.395 + o, [0.02 * r, 0.018 * r], 6, 2, false, dark);
         }
+        if low {
+            // Exposed titanium rim fasteners around the inner bead seat.
+            for bolt in 0..10 {
+                let a = bolt as f32 / 10.0 * TAU;
+                let p = vec3(s * w * 0.438, 0.585 * r * a.sin(), 0.585 * r * a.cos());
+                k.cyl(p, p + Vec3::X * s * 0.006, [0.009 * r, 0.008 * r], 6, 3, false, (M_RIM, [0.52, 0.54, 0.56]));
+            }
+        }
         // brake disc
-        k.cyl(x * 0.06, x * 0.065, [rr(0.50) * r, rr(0.495) * r], if low { 40 } else { 24 }, 2, false, (M_RIM, [0.30, 0.29, 0.28]));
+        let rotor = if low { (18.0, [0.20, 0.205, 0.21]) } else { (M_RIM, [0.30, 0.29, 0.28]) };
+        k.cyl(x * 0.06, x * 0.065, [rr(0.50) * r, rr(0.495) * r], if low { 40 } else { 24 }, 2, false, rotor);
+        if low {
+            // Cross-drilled carbon-ceramic rotor: dark bores and floating-hat fasteners on both faces.
+            for face in [-1.0f32, 1.0] {
+                for hole in 0..12 {
+                    let a = hole as f32 / 12.0 * TAU + 0.13;
+                    let p = vec3(face * 0.066, 0.405 * r * a.sin(), 0.405 * r * a.cos());
+                    k.cyl(p, p + Vec3::X * face * 0.002, [0.010 * r, 0.010 * r], 6, 3, false, dark);
+                }
+                for bolt in 0..6 {
+                    let a = bolt as f32 / 6.0 * TAU;
+                    let p = vec3(face * 0.067, 0.285 * r * a.sin(), 0.285 * r * a.cos());
+                    k.cyl(p, p + Vec3::X * face * 0.004, [0.012 * r, 0.011 * r], 8, 3, false, rimc);
+                }
+            }
+        }
         k.cyl(x * 0.06, x * 0.16, [rr(0.26) * r, rr(0.24) * r], 16, 2, false, dark);
     }
     k.cyl(Vec3::X * w * -0.06, Vec3::X * w * 0.06, [rr(0.50) * r, rr(0.50) * r], 24, 0, false, (M_RIM, [0.22, 0.21, 0.20]));
@@ -1531,6 +1555,13 @@ pub fn build_wheel(def: &CarDef) -> MeshBuilder {
     for d in [-26.0, 0.0] {
         let f = |d: f32| [cp(-0.17, 0.30, d), cp(0.17, 0.30, d), cp(0.17, 0.545, d), cp(-0.17, 0.545, d)];
         k.hexa(f(d), f(d + 26.0), (M_CALIPER, if low { [0.85, 0.55, 0.02] } else { [0.75, 0.10, 0.02] }));
+        if low {
+            // Dark vent and logo recesses on the visible outer caliper face.
+            for side in [-1.0f32, 1.0] {
+                let face = |rad: f32, deg: f32| cp(side * 0.176, rad, deg);
+                k.quad([face(0.385, d + 8.0), face(0.385, d + 18.0), face(0.400, d + 18.0), face(0.400, d + 8.0)], Vec3::X * side, (M_CABIN, [0.08, 0.045, 0.012]));
+            }
+        }
     }
     k.finish(&|p| p, 28.0)
 }

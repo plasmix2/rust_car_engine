@@ -256,6 +256,15 @@ pub fn build_body(def: &CarDef) -> MeshBuilder {
         _ => Some(PAINT),
     });
     s.sink(&mut k, (i0, i1), (key(2), key(3)), 0.06, Some(DARK), BLACK);
+    // Three recessed cooling vanes in each rear brake/engine intake.
+    for side in [-1.0f32, 1.0] {
+        for j in 0..3 {
+            let z = 1.75 + j as f32 * 0.105;
+            let y = 0.46 + j as f32 * 0.018;
+            let p = v(side * (sm(z, &HW) - 0.016), y, z);
+            k.bx(p, v(0.009, 0.009, 0.043), Quat::from_rotation_y(side * -0.16), CARBON);
+        }
+    }
     cap(&mut k, &s.p[0], -1.0, PAINT);
     cap(&mut k, &s.p[n - 1], 1.0, PAINT);
 
@@ -279,10 +288,47 @@ pub fn build_body(def: &CarDef) -> MeshBuilder {
         _ => Some(PAINT),
     });
     c.screen.sink(&mut k, (0, 2), (1, 2), 0.008, None, BLACK);
+    // Pair of low-profile wiper arms resting at the foot of the steep screen.
+    for side in [-1.0f32, 1.0] {
+        let screen_pt = |u: f32, row: f32| {
+            let r = row.floor() as usize;
+            let t = row.fract();
+            let centre = c.screen.p[0][r].lerp(c.screen.p[0][r + 1], t);
+            let edge = c.screen.p[1][r].lerp(c.screen.p[1][r + 1], t);
+            let p = centre.lerp(edge, u);
+            v(side * p.x, p.y + 0.006, p.z)
+        };
+        let pivot = screen_pt(0.10, 0.18);
+        let elbow = screen_pt(0.30, 0.34);
+        let tip = screen_pt(0.46, 0.22);
+        k.tube(&[pivot, elbow, tip], 0.006, BLACK);
+        let blade_a = screen_pt(0.30, 0.34);
+        let blade_b = screen_pt(0.47, 0.34);
+        k.tube(&[blade_a, blade_b], 0.0045, DARK);
+    }
     c.back.emit(&mut k, &|col, r| if r == 1 && col < 2 { None } else { Some(PAINT) });
     c.back.sink(&mut k, (0, 2), (1, 2), 0.010, None, BLACK);
     // the canopy's foot along the body, so no daylight shows under it
     k.quad([v(0.86, BELT, cab_front(BELT)), v(0.86, BELT, cab_back(BELT)), v(0.0, BELT - 0.03, cab_back(BELT)), v(0.0, BELT - 0.03, cab_front(BELT))], Vec3::Y, DARK);
+
+    // ---- flush handles and side markers; the paint shader draws panel shut lines in surface space.
+    for side in [-1.0f32, 1.0] {
+        let flank = |z: f32, y: f32| {
+            let c = section(z);
+            let i = (0..RAILS - 1).find(|&i| c[i].y <= y && c[i + 1].y >= y).unwrap_or(RAILS - 2);
+            let t = ((y - c[i].y) / (c[i + 1].y - c[i].y).max(1e-4)).clamp(0.0, 1.0);
+            let p = c[i].lerp(c[i + 1], t);
+            v(side * (p.x + 0.002), y, z)
+        };
+        // A shallow black recess and a narrow painted pull, just above the belt line.
+        let handle = flank(1.02, 0.68);
+        k.bx(handle, v(0.006, 0.018, 0.060), Quat::IDENTITY, (M_CABIN, [0.025, 0.024, 0.023]));
+        k.bx(handle + v(side * 0.008, 0.004, 0.0), v(0.003, 0.004, 0.034), Quat::IDENTITY, PAINT);
+
+        // Small amber side repeater ahead of the front wheel arch.
+        let marker = flank(-0.34, 0.57);
+        k.bx(marker, v(0.004, 0.012, 0.045), Quat::IDENTITY, (19.0, [1.0, 0.32, 0.035]));
+    }
 
     // ---- wheel wells: a black lip round each opening, dark inside
     for z0 in [0.0, WB] {
@@ -336,11 +382,19 @@ pub fn build_body(def: &CarDef) -> MeshBuilder {
         k.quad([mz(mid[i], 0.80), mz(mid[j], 0.80), mz(nose[j], 0.745), mz(nose[i], 0.745)], out - Vec3::Z, PAINT);
         k.tri(v(1.025, 0.875, 0.735), mz(nose[j], 0.745), mz(nose[i], 0.745), PAINT);
     }
-    let glass_ring: Vec<Vec3> = pod(0.86).into_iter().map(|p| mz(p, 0.866)).collect();
-    for i in 0..16 {
-        let j = (i + 1) % 16;
-        k.quad([mz(back[i], 0.862), mz(back[j], 0.862), glass_ring[j] - Vec3::Z * 0.008, glass_ring[i] - Vec3::Z * 0.008], Vec3::Z, BLACK);
-        k.tri(v(1.025, 0.875, 0.858), glass_ring[i] - Vec3::Z * 0.008, glass_ring[j] - Vec3::Z * 0.008, (super::geom::M_RIM, [0.16, 0.17, 0.19]));
+    // A narrow black gasket around convex mirror glass. The face is a shallow dome, so its
+    // changing normals move the environment reflection as the camera moves across it.
+    let mirror_rows = [0.86f32, 0.70, 0.48, 0.24, 0.0];
+    for pair in mirror_rows.windows(2) {
+        let outer: Vec<Vec3> = pod(pair[0]).into_iter().map(|p| mz(p, 0.866 + (1.0 - pair[0]) * 0.006)).collect();
+        let inner: Vec<Vec3> = pod(pair[1]).into_iter().map(|p| mz(p, 0.866 + (1.0 - pair[1]) * 0.006)).collect();
+        for i in 0..16 {
+            let j = (i + 1) % 16;
+            if pair[0] == mirror_rows[0] {
+                k.quad([mz(back[i], 0.862), mz(back[j], 0.862), outer[j] - Vec3::Z * 0.008, outer[i] - Vec3::Z * 0.008], Vec3::Z, BLACK);
+            }
+            k.quad([outer[i], outer[j], inner[j], inner[i]], Vec3::Z, (17.0, [0.78, 0.86, 0.92]));
+        }
     }
 
     // ---- engine deck: louvres behind the glass
@@ -348,6 +402,13 @@ pub fn build_body(def: &CarDef) -> MeshBuilder {
         let z = 3.04 + i as f32 * 0.05;
         let y = sm(z, &TOP) + 0.004;
         k.bx(v(0.0, y, z), v(0.34, 0.006, 0.012), Quat::IDENTITY, BLACK);
+    }
+    // Fine black mesh across the lower nose intake, behind the horizontal grille bars.
+    for side in [-1.0f32, 1.0] {
+        for i in 0..7 {
+            let x = side * (0.07 + i as f32 * 0.075);
+            k.bx(v(x, 0.235, fz + 0.006), v(0.0025, 0.058, 0.002), Quat::IDENTITY, CARBON);
+        }
     }
 
     // ---- rear wing on two swan-neck uprights
@@ -494,6 +555,20 @@ pub fn build_interior(def: &CarDef, lite: bool) -> MeshBuilder {
             [v(x - 0.21, 0.98, 2.16), v(x + 0.21, 0.98, 2.16), v(x + 0.21, 0.98, 2.26), v(x - 0.21, 0.98, 2.26)],
             m,
         );
+        // Fine contrasting piping follows the carbon bucket's shoulder and cushion bolsters.
+        let stitch = (M_CABIN, [0.20, 0.025, 0.018]);
+        for side in [-1.0f32, 1.0] {
+            k.tube(&[
+                v(x + side * 0.19, 0.36, 1.54),
+                v(x + side * 0.19, 0.38, 1.88),
+                v(x + side * 0.16, 0.58, 2.01),
+                v(x + side * 0.15, 0.91, 2.13),
+            ], 0.0035, stitch);
+        }
+        // Two dark harness pass-throughs in each seat back.
+        for side in [-1.0f32, 1.0] {
+            k.bx(v(x + side * 0.105, 0.79, 2.105), v(0.036, 0.010, 0.018), Quat::from_rotation_x(-0.22), (M_CABIN, [0.008, 0.008, 0.009]));
+        }
     };
     seat(&mut k, 0.40, leather);
     if lite {
