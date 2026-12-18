@@ -729,7 +729,7 @@ impl Gfx {
             wet: f.wet,
             ripple: [0.0, 0.0, RIPPLE_CELL, RIPPLE_N as f32],
             ripple_o: [self.ripple_origin[0] as f32, self.ripple_origin[1] as f32, 0.0, 0.0],
-            wind: [0.8, 0.6, 1.0, std::env::var("WATER_DBG").ok().and_then(|v| v.parse().ok()).unwrap_or(0.0)],
+            wind: [0.8, 0.6, 1.0, 0.0],
             qual: [self.quality.ssr_steps(), 1.0 / SHADOW_PX as f32, 1.0, if self.quality == Quality::Low { 0.0 } else { 1.0 }],
             eye_water: ew,
         };
