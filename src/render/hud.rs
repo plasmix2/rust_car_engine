@@ -357,8 +357,9 @@ pub struct StageHud {
     pub time: f32,
     pub best: Option<f32>,
     pub delta: Option<f32>,
+    /// 0 on a point-to-point stage
     pub lap: u32,
-    /// 0..1 around the lap
+    /// 0..1 around the lap (or start to finish)
     pub progress: f32,
     /// next pace note: (-1 left / +1 right / 0 other, severity 1..6, words, metres ahead)
     pub note: Option<(f32, u8, String, f32)>,
@@ -1054,7 +1055,12 @@ impl Hud {
                 } else {
                     para(b, x, y - 12.0 * u, 6.0 * u, 100.0 * u, 0.0, ACC, ACC);
                     scratch.clear();
-                    let _ = write!(scratch, "LAP {}", stage.lap);
+                    // (lap 0: a point-to-point stage, run once)
+                    if stage.lap == 0 {
+                        scratch.push_str("STAGE");
+                    } else {
+                        let _ = write!(scratch, "LAP {}", stage.lap);
+                    }
                     st(b, x + 22.0 * u, y, 20.0 * u, scratch, ACC, Align::Left, false, 0.08, u);
                     it(b, x + 22.0 * u, y + 40.0 * u, 62.0 * u, &fmt_time(stage.time), white, Align::Left, true, u);
                     let sub = match stage.best {
