@@ -463,7 +463,7 @@ fn blob(mb: &mut MeshBuilder, c: Vec3, r: Vec3, sub: usize, col: [f32; 3], seed:
 /// lumpy leaf clumps, so the crown has gaps and depth instead of being one ball.
 fn broadleaf(hi: bool) -> MeshBuilder {
     let mut mb = MeshBuilder::default();
-    let c = [0.105, 0.125, 0.022];
+    let c = [0.082, 0.128, 0.030];
     let bark = [0.46, 0.43, 0.38];
     if !hi {
         trunk(&mut mb, 0.15, 0.06, 5.2, 4, bark, false);
@@ -554,7 +554,7 @@ fn rock() -> MeshBuilder {
 fn grass() -> MeshBuilder {
     let mut mb = MeshBuilder::default();
     let mut rng = Rng(0x51F1_5EED);
-    let (lo, hi) = ([0.035, 0.050, 0.012], [0.125, 0.150, 0.045]);
+    let (lo, hi) = ([0.030, 0.050, 0.014], [0.102, 0.150, 0.044]);
     for _ in 0..11 {
         let a = rng.r(0.0, 6.28);
         let base = Vec3::new(rng.r(-0.22, 0.22), -0.04, rng.r(-0.22, 0.22));
@@ -799,9 +799,11 @@ pub fn stage_instances(w: &World) -> (Vec<Instance>, Vec<Instance>) {
         return (Vec::new(), Vec::new());
     }
     let n = w.centerline.len();
+    // (a point-to-point road's ends do not join: past its end, stay on its last stretch)
     let frame = |i: usize| {
-        let d = (w.centerline[(i + 1) % n] - w.centerline[i % n]).normalize();
-        (w.centerline[i % n], d)
+        let i = if w.closed { i % n } else { i.min(n - 2) };
+        let d = (w.centerline[(i + 1) % n] - w.centerline[i]).normalize();
+        (w.centerline[i], d)
     };
     let mut posts = Vec::new();
     for i in (0..n).step_by(8) {
@@ -820,9 +822,15 @@ pub fn stage_instances(w: &World) -> (Vec<Instance>, Vec<Instance>) {
         }
         posts.push(Instance::new(Mat4::from_rotation_translation(Quat::from_rotation_y(yaw), Vec3::new(q.x, w.height(q.x, q.z) - 0.1, q.z)), white));
     }
-    let (p, d) = frame(crate::world::GATE_INDEX);
-    let gate = Instance::new(Mat4::from_rotation_translation(Quat::from_rotation_y((-d.x).atan2(-d.z)), p), white);
-    (posts, vec![gate])
+    // the start gate, and on a point-to-point stage the finish gate at the far end
+    let gates = std::iter::once(crate::world::GATE_INDEX)
+        .chain((!w.closed).then(|| w.finish_index()))
+        .map(|i| {
+            let (p, d) = frame(i);
+            Instance::new(Mat4::from_rotation_translation(Quat::from_rotation_y((-d.x).atan2(-d.z)), p), white)
+        })
+        .collect();
+    (posts, gates)
 }
 
 /// Tunnel materials (mesh shader): a glowing lamp, and the concrete lining, whose vertex colour

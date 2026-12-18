@@ -9,7 +9,10 @@ A rally driving game for Windows written in Rust with wgpu. The physics, graphic
 - Title screen, main menu, pause and settings menus in a Forza Horizon style, with animated icons,
   gradients and full mouse support
 - Eleven stages to pick from (pine forest, ridge, sunset tarmac, midnight woods, storm, frozen pass,
-  ocean road, island loop, horseshoe canyon, serpent valley, rock garden)
+  ocean road, rock garden, and three point-to-point coast roads: clifftop sprint, sunset bay and
+  headland run), plus the open world
+- **Coast stages**: one road from a start gate to a finish gate along the coast, the sea always on
+  one side, mostly tarmac with gravel stretches, and gravel side roads down to the beaches
 - **Rock Garden**: a suspension test, moguls, whoops, washboard, potholes and loose rocks all the
   way round
 - Garage: five cars to choose from, each with its own paint: the RS Rally hatch, a road coupe, a
@@ -17,8 +20,8 @@ A rally driving game for Windows written in Rust with wgpu. The physics, graphic
 - Stages that look and drive differently: rolling hills, sharp mountain ridges with big drops,
   runs of hairpins, rivers crossed on bridges, and tunnels through the hills on Ridge Sprint,
   Midnight Woods and Frozen Pass
-- Not all one shape: round loops, a horseshoe, an S-shaped snake, a coast road along the sea past
-  beaches, surf and cliffs, and a loop right round an island (drive into the sea and you are fished
+- Not all one shape: round loops, a coast road along the sea past beaches, surf and cliffs, and
+  point-to-point coast stages from one headland to another (drive into the sea and you are fished
   out and put back on the road)
 - Garage: tune the car (suspension, gearing, differentials) with a
   line from each setting to its part on the car

@@ -39,6 +39,22 @@ fn vs_patch(@location(0) pos: vec3<f32>) -> TOut {
     return o;
 }
 
+// How much open sky a point on the ground sees: in six directions, how far up the terrain rises
+// a few metres and a dozen metres away. Gullies, ditches, the inside of cuttings and the foot of
+// slopes go darker in the shade, which gives the land its shape where the sun does not.
+fn sky_vis(p: vec2<f32>, y: f32) -> f32 {
+    var occ = 0.0;
+    for (var k = 0; k < 6; k++) {
+        let a = f32(k) * 1.047198 + 0.39;
+        let d = vec2<f32>(cos(a), sin(a));
+        let t1 = (base_h(p + d * 3.5) - y) / 3.5;
+        let t2 = (base_h(p + d * 12.0) - y) / 12.0;
+        let t = max(max(t1, t2), 0.0);
+        occ += t * inverseSqrt(1.0 + t * t);
+    }
+    return clamp(1.0 - occ / 6.0 * 1.6, 0.25, 1.0);
+}
+
 // nearest cell: distance, random id, and the offset from its centre (which gives a smooth stone normal)
 fn voro(p: vec2<f32>) -> vec4<f32> {
     let i = floor(p);
@@ -132,7 +148,7 @@ fn shade_ground(in: TOut) -> vec4<f32> {
     gravel = mix(gravel, vec3<f32>(0.33, 0.31, 0.285) * (0.55 + 0.8 * fract(v2.y * 5.7)), s2 * stony * 0.8);
     gravel = mix(gravel, vec3<f32>(0.38, 0.36, 0.33) * (0.55 + 0.8 * fract(v1.y * 9.1)), s1 * stony);
     let dirt = vec3<f32>(0.155, 0.112, 0.074) * (0.7 + 0.6 * nm) * (0.85 + 0.3 * nf);
-    var grass = mix(vec3<f32>(0.060, 0.080, 0.020), vec3<f32>(0.150, 0.140, 0.048), smoothstep(0.3, 0.65, nb + (nm - 0.47) * 0.5));
+    var grass = mix(vec3<f32>(0.050, 0.080, 0.022), vec3<f32>(0.128, 0.142, 0.046), smoothstep(0.3, 0.65, nb + (nm - 0.47) * 0.5));
     grass *= (0.70 + 0.35 * ns + 0.30 * nf * clamp(1.0 - dist / 120.0, 0.0, 1.0));
     let litter = vec3<f32>(0.070, 0.048, 0.027) * (0.6 + 0.9 * ns);
     grass = mix(grass, litter, clamp(canopy * 1.1 + (nm - 0.6), 0.0, 0.85));
@@ -234,7 +250,9 @@ fn shade_ground(in: TOut) -> vec4<f32> {
     let q = abs(vec2<f32>(dot(rel, vec2<f32>(-f.y, f.x)), dot(rel, f))) - (g.shadow_c.xy - vec2<f32>(0.5));
     let bd = length(max(q, vec2<f32>(0.0))) + min(max(q.x, q.y), 0.0) - 0.5;
     let under = 1.0 - g.shadow_b.w * (1.0 - smoothstep(-0.55, 0.45, bd)) * step(abs(in.wpos.y - g.shadow_b.z), 2.0);
-    let ao = (1.0 - canopy * 0.45) * under * (1.0 - rutd * 0.35);
+    var skyv = 1.0;
+    if (dist < 450.0) { skyv = mix(sky_vis(p, base_h(p)), 1.0, smoothstep(250.0, 450.0, dist)); }
+    let ao = (1.0 - canopy * 0.45) * under * (1.0 - rutd * 0.35) * skyv;
     var col = alb * (g.sun_color.rgb * nl * sh + ambient(N) * ao + headlight(in.wpos, N));
     // dry ground has a faint sheen at grazing angles towards the sun
     col += g.sun_color.rgb * ggx(N, V, L, mix(mix(mix(0.78, 0.55, asp), 0.30, damp), 0.10, puddle), 0.03 + 0.02 * asp) * mix(0.25 + 0.25 * asp, 0.9, damp) * sh * max(0.35 + 0.65 * road, mudk);
@@ -261,6 +279,7 @@ struct POut {
     @location(2) col: vec3<f32>,
     @location(3) @interpolate(flat) kind: f32,
     @location(4) up: f32,
+    @location(5) @interpolate(flat) base: vec3<f32>,
 };
 
 @vertex
@@ -297,6 +316,7 @@ fn vs_plant(i: PIn) -> POut {
     o.col = i.col.rgb * t;
     o.kind = kind;
     o.up = lp.y;
+    o.base = i.ip.xyz;
     o.clip = g.view_proj * vec4<f32>(o.wpos, 1.0);
     return o;
 }
@@ -317,13 +337,26 @@ fn fs_plant(in: POut) -> @location(0) vec4<f32> {
         // break up the flat facets: clusters of lighter and darker needles / leaves
         let q = in.wpos * vec3<f32>(2.3, 3.1, 2.3);
         alb *= 0.80 + 0.32 * vnoise(q.xz + q.y) + 0.14 * vnoise(q.zx * 3.1 - q.y * 2.0);
-        direct = max((ndl + 0.25) / 1.25, 0.0);
-        ao = 0.55 + 0.45 * smoothstep(0.0, 6.0, in.up);
-        // sun shining through the leaves
-        glow = in.col * vec3<f32>(1.35, 1.25, 0.5) * (max(-ndl, 0.0) * 0.35 + back * 0.55);
+        // a crown is lit as one soft, rounded mass rather than as its flat facets: bend each
+        // facet's normal towards "out from the trunk", and let the faces that look back in
+        // towards the trunk sit in the crown's own shade
+        let rel = in.wpos - in.base;
+        let out_dir = normalize(vec3<f32>(rel.x, 0.0, rel.z) + vec3<f32>(1e-4, 0.0, 0.0));
+        let Ns = normalize(N * 0.55 + normalize(out_dir + vec3<f32>(0.0, 0.55, 0.0)) * 0.45);
+        let sl = dot(Ns, L);
+        direct = max((sl + 0.3) / 1.3, 0.0);
+        let inward = smoothstep(-0.6, 0.4, dot(N, out_dir) + N.y * 0.6);
+        let reach = smoothstep(0.3, 2.2, length(rel.xz));
+        ao = (0.45 + 0.55 * smoothstep(0.0, 6.0, in.up)) * mix(0.62, 1.0, inward) * mix(0.8, 1.0, reach);
+        // sun shining through the leaves: strongest at the thin outer edge of the crown
+        glow = in.col * vec3<f32>(1.25, 1.35, 0.45) * (max(-sl, 0.0) * 0.30 + back * (0.45 + 0.35 * reach));
+        // a soft waxy sheen on the sunny side
+        glow += vec3<f32>(0.6, 0.65, 0.5) * ggx(Ns, V, L, 0.55, 0.04) * 0.08 * max(sl, 0.0);
     } else if (in.kind > 1.5 && in.kind < 2.5) {
-        direct = 0.75;
-        ao = 0.45 + 0.55 * smoothstep(0.0, 0.3, in.up);
+        direct = 0.55 + 0.3 * max(L.y, 0.0);
+        ao = 0.35 + 0.65 * smoothstep(0.0, 0.35, in.up);
+        // tips a touch fresher and paler than the bases, varying tuft to tuft
+        alb *= mix(vec3<f32>(1.0), vec3<f32>(0.92, 1.08, 0.9), smoothstep(0.1, 0.4, in.up) * vnoise(in.base.xz * 0.35));
         glow = in.col * vec3<f32>(1.4, 1.25, 0.5) * back * 0.55;
     }
     if (in.kind < 0.5) {

@@ -31,7 +31,7 @@ struct Globals {
     warp_a: vec4<f32>,  // the warp's middle on screen (uv), the black hole's radius (fraction of screen height), light bent 0..1
     warp_b: vec4<f32>,  // the warp bubble's radius on screen, how hard it bends, twist (radians), smear inwards
     tint: vec4<f32>,    // the picture tinted: colour to multiply by, how much
-    warp_c: vec4<f32>,  // x: the picture drawn into the black hole 0..1
+    warp_c: vec4<f32>,  // x: the picture drawn into the black hole 0..1, y: ambient occlusion strength (0 off)
 };
 @group(0) @binding(0) var<uniform> g: Globals;
 @group(0) @binding(1) var sky_tex: texture_2d<f32>;
@@ -44,8 +44,8 @@ struct Globals {
 @group(0) @binding(8) var decal_tex: texture_2d_array<f32>; // pictures the player stuck on the car
 
 const PI: f32 = 3.14159265;
-const FOG_DENSITY: f32 = 0.0011;
-const EXPOSURE: f32 = 0.62;
+const FOG_DENSITY: f32 = 0.0009;
+const EXPOSURE: f32 = 0.74;
 
 fn hash21(p: vec2<f32>) -> f32 {
     var p3 = fract(vec3<f32>(p.x, p.y, p.x) * 0.1031);
@@ -61,8 +61,60 @@ fn aces(x: vec3<f32>) -> vec3<f32> {
 // Scene shaders now write linear HDR; tone mapping happens once, in the post pass.
 fn finish(c: vec3<f32>, frag: vec2<f32>) -> vec3<f32> { return c; }
 
+// AgX (Troy Sobotka's curve, Benjamin Wrensch's fit): unlike the ACES fit it keeps hues where they
+// are as they get bright, so sunlit grass stays green instead of sliding to yellow, and bright
+// colours roll off to white gently instead of clipping into flat patches.
+fn agx_curve(x: vec3<f32>) -> vec3<f32> {
+    let x2 = x * x;
+    let x4 = x2 * x2;
+    return 15.5 * x4 * x2 - 40.14 * x4 * x + 31.96 * x4 - 6.868 * x2 * x + 0.4298 * x2 + 0.1191 * x - 0.00232;
+}
+
+fn agx(c: vec3<f32>) -> vec3<f32> {
+    let m = mat3x3<f32>(
+        vec3<f32>(0.842479062253094, 0.0423282422610123, 0.0423756549057051),
+        vec3<f32>(0.0784335999999992, 0.878468636469772, 0.0784336),
+        vec3<f32>(0.0792237451477643, 0.0791661274605434, 0.879142973793104));
+    let lo = -12.47393;
+    let hi = 4.026069;
+    var x = m * max(c, vec3<f32>(1e-10));
+    x = clamp(log2(x), vec3<f32>(lo), vec3<f32>(hi));
+    x = (x - lo) / (hi - lo);
+    return agx_curve(x);
+}
+
+// back from AgX's encoding to linear display light
+fn agx_out(x: vec3<f32>) -> vec3<f32> {
+    let m = mat3x3<f32>(
+        vec3<f32>(1.19687900512017, -0.0528968517574562, -0.0529716355144438),
+        vec3<f32>(-0.0980208811401368, 1.15190312990417, -0.0980434501171241),
+        vec3<f32>(-0.0990297440797205, -0.0989611768448433, 1.15107367264116));
+    return pow(max(m * x, vec3<f32>(0.0)), vec3<f32>(2.2));
+}
+
+// The grade: a little more contrast and colour than the neutral curve, cool shadows and warm
+// highlights, the way an outdoor photo is usually finished. Works on AgX's log-like encoding.
+fn grade(x: vec3<f32>) -> vec3<f32> {
+    let lw = vec3<f32>(0.2126, 0.7152, 0.0722);
+    // slope / power: a gentle S on top of AgX's base contrast
+    var o = pow(max(x, vec3<f32>(0.0)), vec3<f32>(GRADE_POWER));
+    let l = dot(o, lw);
+    // vibrance: lift the saturation of dull colours more than the already strong ones
+    let sat = max(o.r, max(o.g, o.b)) - min(o.r, min(o.g, o.b));
+    o = l + (o - l) * (GRADE_SAT + 0.25 * (1.0 - smoothstep(0.0, 0.35, sat)));
+    // split toning
+    let hl = smoothstep(0.35, 0.95, l);
+    // with the sun low the highlights go properly golden, as a low sun really looks
+    let low_sun = (1.0 - smoothstep(0.08, 0.45, g.sun_dir.y)) * (1.0 - g.wx.z);
+    o *= mix(vec3<f32>(0.975, 0.995, 1.035), mix(vec3<f32>(1.045, 1.0, 0.94), vec3<f32>(1.10, 1.0, 0.80), low_sun), hl);
+    return max(o, vec3<f32>(0.0));
+}
+
+const GRADE_POWER: f32 = 1.30;
+const GRADE_SAT: f32 = 1.36;
+
 fn tonemap(c: vec3<f32>, frag: vec2<f32>) -> vec3<f32> {
-    var o = aces(c * EXPOSURE);
+    var o = agx_out(grade(agx(c * EXPOSURE)));
     // dither in display space to hide 8-bit banding on smooth gradients
     let d = (hash21(frag + vec2<f32>(g.eye.w * 37.0, 0.0)) - 0.5) * (1.5 / 255.0);
     if (g.screen.z < 0.5) {
@@ -198,8 +250,18 @@ fn apply_fog(col: vec3<f32>, wp: vec3<f32>) -> vec3<f32> {
     let v = wp - g.eye.xyz;
     let dist = length(v);
     let clear = 1.0 - g.blast_l.w;
-    let f = 1.0 - exp((-dist * FOG_DENSITY * (1.0 + 2.2 * g.wx.x) - pow(dist * 0.0006, 2.0)) * clear);
-    return mix(col, horizon(v) * 0.85, f);
+    // aerial perspective: two parts. Out-scattering dims and blues what is far away (the
+    // extinction is stronger for blue, so distant land goes cool and darker, not milky white);
+    // in-scattering adds the sky's own light along the way. Haze also hangs thicker in the low
+    // ground than over the ridges.
+    let rain = g.wx.x;
+    let hk = exp(-max(wp.y - g.eye.y + 30.0, 0.0) * 0.004) * 0.4 + 0.6;
+    let od = (dist * FOG_DENSITY * hk * (1.0 + 2.2 * rain) + pow(dist * 0.00045, 2.0)) * clear;
+    let f = 1.0 - exp(-od);
+    let ext = exp(-od * vec3<f32>(0.80, 0.92, 1.12) * 0.3 * (1.0 - rain));
+    let sky = horizon(v) * 0.85;
+    let haze = mix(sky * vec3<f32>(0.90, 0.96, 1.06), sky, rain);
+    return mix(col * ext, haze, f);
 }
 
 fn ambient(n: vec3<f32>) -> vec3<f32> {

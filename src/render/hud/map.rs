@@ -236,7 +236,8 @@ pub fn draw(b: &mut HudBuilder, hits: &mut Vec<([f32; 4], Hit)>, hover: Option<H
     let road_w = (2.0 * d.road_half * z).max(4.5 * u);
     let on_screen: Vec<bool> = (0..n).map(|i| visible(sp(d.road[i]), road_w + 20.0)).collect();
     let pass = |b: &mut HudBuilder, width: f32, col: &dyn Fn(usize) -> Col| {
-        for i in 0..n {
+        // (a point-to-point road does not join its end back to its start)
+        for i in 0..if d.closed { n } else { n.saturating_sub(1) } {
             let k = (i + 1) % n;
             if on_screen[i] || on_screen[k] {
                 seg(b, sp(d.road[i]), sp(d.road[k]), width, col(i));
@@ -262,6 +263,9 @@ pub fn draw(b: &mut HudBuilder, hits: &mut Vec<([f32; 4], Hit)>, hover: Option<H
     if let Some(hv) = f.hover {
         for k in 0..10usize {
             let i = (hv + n - 5 + k) % n;
+            if !d.closed && (i + 1 >= n || i.abs_diff(hv) > 5) {
+                continue;
+            }
             seg(b, sp(d.road[i]), sp(d.road[(i + 1) % n]), road_w + 6.0 * u, fa([1.0, 1.0, 1.0, 0.35]));
         }
     }
@@ -297,8 +301,10 @@ pub fn draw(b: &mut HudBuilder, hits: &mut Vec<([f32; 4], Hit)>, hover: Option<H
     }
 
     // ---------------- start / finish ----------------
-    if n > 3 {
-        let i = d.start % n;
+    // one line on a loop; on a point-to-point stage a start line and a finish line
+    let lines: &[(usize, &str)] = if d.closed { &[(d.start, "START / FINISH")] } else { &[(d.start, "START"), (d.finish, "FINISH")] };
+    for &(at, label) in lines.iter().filter(|_| n > 3) {
+        let i = at % n;
         let (a, c) = (sp(d.road[i]), sp(d.road[(i + 1) % n]));
         let fw = (c - a).normalize_or_zero();
         let sd = fw.perp();
@@ -314,11 +320,11 @@ pub fn draw(b: &mut HudBuilder, hits: &mut Vec<([f32; 4], Hit)>, hover: Option<H
         // only while the car is not sitting on it
         let mid = sp([(d.lo[0] + d.hi[0]) * 0.5, (d.lo[1] + d.hi[1]) * 0.5]);
         let side = if (a - mid).dot(sd) >= 0.0 { sd } else { -sd };
-        let tw = b.text_width_b("START / FINISH", 14.0 * u, false, 0.08) + 20.0 * u;
+        let tw = b.text_width_b(label, 14.0 * u, false, 0.08) + 20.0 * u;
         let lc = a + side * (road_w * 0.5 + 16.0 * u + tw * 0.5 * side.x.abs());
         if visible(a, 0.0) && lc.distance(sp(f.car)) > tw * 0.5 + 30.0 * u {
             b.rrect(lc.x - tw * 0.5, lc.y - 13.0 * u, tw, 26.0 * u, 4.0 * u, fa([0.01, 0.012, 0.03, 0.80]));
-            b.text(lc.x, lc.y, 14.0 * u, "START / FINISH", fa(TEXT), Align::Center, false, 0.08);
+            b.text(lc.x, lc.y, 14.0 * u, label, fa(TEXT), Align::Center, false, 0.08);
         }
     }
 
@@ -430,8 +436,9 @@ pub fn draw(b: &mut HudBuilder, hits: &mut Vec<([f32; 4], Hit)>, hover: Option<H
         ("YOU ARE AT".into(), format!("KM {:.2}", d.km_at(f.car_idx) / 1000.0)),
     ];
     if !f.free {
-        facts.push((format!("LAP {}  \u{00b7}  {:.0}%", f.lap, f.progress.clamp(0.0, 1.0) * 100.0), fmt_time(f.time)));
-        facts.push(("BEST LAP".into(), f.best.map(fmt_time).unwrap_or_else(|| "None yet".into())));
+        let run = if f.lap == 0 { "STAGE".to_string() } else { format!("LAP {}", f.lap) };
+        facts.push((format!("{run}  \u{00b7}  {:.0}%", f.progress.clamp(0.0, 1.0) * 100.0), fmt_time(f.time)));
+        facts.push((if f.lap == 0 { "BEST TIME" } else { "BEST LAP" }.into(), f.best.map(fmt_time).unwrap_or_else(|| "None yet".into())));
     }
     let fy0 = 196.0 * u;
     let fw = 210.0 * u;

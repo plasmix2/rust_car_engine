@@ -121,7 +121,7 @@ impl Plan {
     }
 
     pub fn coast(&self) -> Coast {
-        Coast { shore: self.shore.clone(), open: vec![1.0; SHORE_BINS], seed: self.seed, rimmed: false }
+        Coast { shore: self.shore.clone(), open: vec![1.0; SHORE_BINS], seed: self.seed, rimmed: false, line: None }
     }
 
     /// The natural land, before towns are levelled and roads cut in (the sea shapes it after).
@@ -181,7 +181,7 @@ fn spline(ctrl: &[Vec2], closed: bool) -> Vec<Vec2> {
 }
 
 /// Points evenly `step` apart along a dense line.
-fn resample(dense: &[Vec2], closed: bool, step: f32) -> Vec<Vec2> {
+pub(crate) fn resample(dense: &[Vec2], closed: bool, step: f32) -> Vec<Vec2> {
     let m = dense.len();
     let segs = if closed { m } else { m - 1 };
     let mut cum = vec![0.0f32; segs + 1];
@@ -205,7 +205,7 @@ fn resample(dense: &[Vec2], closed: bool, step: f32) -> Vec<Vec2> {
 }
 
 /// Smooth heights along a road until no stretch is steeper than `limit`.
-fn grade(ys: &mut [f32], closed: bool, limit: f32, spacing: f32) {
+pub(crate) fn grade(ys: &mut [f32], closed: bool, limit: f32, spacing: f32) {
     let n = ys.len() as i32;
     let at = |v: &[f32], i: i32| if closed { v[i.rem_euclid(n) as usize] } else { v[i.clamp(0, n - 1) as usize] };
     let steepest = |v: &[f32]| (0..n - 1).map(|i| (v[i as usize + 1] - v[i as usize]).abs() / spacing).fold(0.0f32, f32::max);
@@ -628,6 +628,7 @@ impl World {
             road_dist,
             road_phase,
             centerline,
+            closed: true,
             trees: Vec::new(),
             rocks: Vec::new(),
             solid: Default::default(),
@@ -866,7 +867,7 @@ impl World {
     /// Every road as (points, closed, half width): the main loop first.
     pub fn all_roads(&self) -> impl Iterator<Item = (&[Vec3], bool, f32)> {
         let main_half = if self.open() { HW_HIGHWAY } else { ROAD_HALF_WIDTH };
-        std::iter::once((self.centerline.as_slice(), true, main_half)).chain(self.roads.iter().map(|r| (r.pts.as_slice(), r.closed, r.half)))
+        std::iter::once((self.centerline.as_slice(), self.closed, main_half)).chain(self.roads.iter().map(|r| (r.pts.as_slice(), r.closed, r.half)))
     }
 
     /// Where to put a car back on the nearest road to `p`: on the ground, facing along it (the

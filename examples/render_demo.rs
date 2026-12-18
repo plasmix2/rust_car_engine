@@ -71,7 +71,8 @@ fn fake_state(def: &car_def::CarDef, world: &world::World, t: f32) -> VehicleSta
     let n = line.len();
     let length = if road == 0 { world.length } else { n as f32 * 2.0 };
     let u = t * speed / length * n as f32;
-    let u = if road == 0 { u } else { u.min(n as f32 - 4.0) };
+    // (a point-to-point road ends: stop short of its end)
+    let u = if road == 0 && world.closed { u } else { u.min(n as f32 - 4.0) };
     let at = |u: f32| line[u as usize % n].lerp(line[(u as usize + 1) % n], u.fract());
     let (a, b) = (at(u), at(u + 2.0));
     let vel_dir = (b - a).normalize();
