@@ -10,6 +10,7 @@ use winit::window::Window;
 
 use crate::car_def::CarDef;
 use crate::geom::{Instance, MeshBuilder, Vertex};
+use crate::ocean::{self, Ocean};
 use crate::terrain::{self, Terrain};
 
 const HDR: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
@@ -183,6 +184,24 @@ pub fn tods() -> [Tod; 4] {
     ]
 }
 
+/// How bright the computed sky should be for each time of day: matched to the horizon colour the
+/// rest of the scene is lit for.
+fn sky_scales() -> [Vec3; 4] {
+    let lum = |c: Vec3| c.dot(Vec3::new(0.2126, 0.7152, 0.0722));
+    tods().map(|t| {
+        // a point on the horizon off to the side of the sun, and the zenith
+        let side = Vec3::new(-t.sun.z, 0.0, t.sun.x).normalize_or(Vec3::X);
+        let h = ocean::atmosphere((side + Vec3::Y * 0.08).normalize(), t.sun);
+        let z = ocean::atmosphere(Vec3::Y, t.sun);
+        let want = lum(t.hor) * 0.6 + lum(t.zen) * 0.4;
+        let have = lum(h) * 0.6 + lum(z) * 0.4;
+        if std::env::var("SKY_DEBUG").is_ok() { let k = want / have.max(1e-9); eprintln!("{}: hor {:?} zen {:?} (old {:?} {:?})", t.name, h * k, z * k, t.hor, t.zen); }
+        // the sunset glow is very bright: hold it back so the sea is not washed out
+        let dim = if t.sun.y < 0.15 { 0.6 } else { 1.0 };
+        Vec3::splat(want / have.max(1e-9) * dim)
+    })
+}
+
 struct Mesh {
     vb: wgpu::Buffer,
     ib: wgpu::Buffer,
@@ -230,7 +249,10 @@ pub struct Gfx {
     pub tod: usize,
     tods: [Tod; 4],
     globals: wgpu::Buffer,
-    bg0: [wgpu::BindGroup; 2],
+    /// by ripple parity * 2 + ocean parity
+    bg0: [wgpu::BindGroup; 4],
+    ocean: Ocean,
+    sky_scale: [Vec3; 4],
     bgl_water: wgpu::BindGroupLayout,
     bgl_post: wgpu::BindGroupLayout,
     post_bufs: [wgpu::Buffer; 4],
@@ -350,10 +372,18 @@ impl Gfx {
                 ent(6, vf, wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison)),
                 ent(7, vf, tex_f(false)),
                 ent(8, vf, tex_f(true)),
+                ent(9, vf, wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D2Array, multisampled: false }),
+                ent(10, vf, wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D2Array, multisampled: false }),
+                ent(11, vf, tex_f(true)),
+                ent(12, vf, wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering)),
             ],
         });
         let globals = device.create_buffer(&wgpu::BufferDescriptor { label: Some("globals"), size: std::mem::size_of::<Globals>() as u64, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
-        let bg0 = [0, 1].map(|k| {
+        let ocean = Ocean::new(&device, &queue);
+        let aniso = device.create_sampler(&wgpu::SamplerDescriptor { address_mode_u: wgpu::AddressMode::Repeat, address_mode_v: wgpu::AddressMode::Repeat, mag_filter: wgpu::FilterMode::Linear, min_filter: wgpu::FilterMode::Linear, mipmap_filter: wgpu::FilterMode::Linear, anisotropy_clamp: 16, ..Default::default() });
+        let bg0 = [0usize, 1, 2, 3].map(|i| {
+            let k = i / 2;
+            let o = i % 2;
             device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("globals"),
                 layout: &bgl0,
@@ -367,6 +397,10 @@ impl Gfx {
                     wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::Sampler(&cmp_samp) },
                     wgpu::BindGroupEntry { binding: 7, resource: wgpu::BindingResource::TextureView(&ripple_v[k]) },
                     wgpu::BindGroupEntry { binding: 8, resource: wgpu::BindingResource::TextureView(&det_v) },
+                    wgpu::BindGroupEntry { binding: 9, resource: wgpu::BindingResource::TextureView(&ocean.disp_v[o]) },
+                    wgpu::BindGroupEntry { binding: 10, resource: wgpu::BindingResource::TextureView(&ocean.deriv_v) },
+                    wgpu::BindGroupEntry { binding: 11, resource: wgpu::BindingResource::TextureView(&ocean.sky_v) },
+                    wgpu::BindGroupEntry { binding: 12, resource: wgpu::BindingResource::Sampler(&aniso) },
                 ],
             })
         });
@@ -507,6 +541,8 @@ impl Gfx {
             tods: tods(),
             globals,
             bg0,
+            ocean,
+            sky_scale: sky_scales(),
             bgl_water,
             bgl_post,
             post_bufs,
@@ -621,6 +657,8 @@ impl Gfx {
             self.queue.submit([std::mem::replace(&mut enc, self.device.create_command_encoder(&Default::default())).finish()]);
             self.ripple_cur = 1 - self.ripple_cur;
         }
+        // ---- the sea
+        self.ocean.step(&mut enc, &self.queue, time, dt);
         // ---- particles
         let mut u = PartU { dt: dt.min(0.05), time, head: self.part_head, nspawn: 0, wind: [wind.x, wind.y, wind.z, 0.0], nemit: 0, maxp: self.maxp, pad: [0; 2], emit: [Emitter::default(); MAX_EMIT] };
         let mut total = 0u32;
@@ -720,8 +758,12 @@ impl Gfx {
         for k in 0..4 {
             self.queue.write_buffer(&self.post_bufs[k], 0, bytemuck::bytes_of(&post[k]));
         }
-        let bg0 = &self.bg0[self.ripple_cur];
         let mut enc = self.device.create_command_encoder(&Default::default());
+        {
+            let td = &self.tods[self.tod];
+            self.ocean.sky(&mut enc, &self.queue, self.tod, td.sun, self.sky_scale[self.tod], td.night);
+        }
+        let bg0 = &self.bg0[self.ripple_cur * 2 + self.ocean.cur];
         let draw_mesh = |pass: &mut wgpu::RenderPass<'_>, m: &Mesh| {
             pass.set_vertex_buffer(0, m.vb.slice(..));
             pass.set_index_buffer(m.ib.slice(..), wgpu::IndexFormat::Uint32);

@@ -573,6 +573,20 @@ impl Vehicle {
         }
     }
 
+    /// A push from outside at a point on the car (world space, N s): water lifting it, a wave.
+    pub fn push_at(&mut self, impulse: Vec3, at: Vec3) {
+        let arm = at - self.pos;
+        self.vel += impulse / self.c.mass;
+        self.ang += self.c.inv_inertia * (self.quat.inverse() * arm.cross(impulse));
+    }
+
+    /// Velocity of a point on the car (world space).
+    pub fn point_vel(&self, at: Vec3) -> Vec3 {
+        self.vel + (self.quat * self.ang).cross(at - self.pos)
+    }
+
+    pub fn mass(&self) -> f32 { self.c.mass }
+
     /// Reset and place the car at `pos` with orientation `rot` (e.g. on a stage start line).
     pub fn place(&mut self, pos: Vec3, rot: Quat) {
         self.reset(pos);

@@ -31,6 +31,10 @@ struct G {
 @group(0) @binding(6) var shadow_samp: sampler_comparison;
 @group(0) @binding(7) var ripple_tex: texture_2d<f32>;   // height, previous height, foam
 @group(0) @binding(8) var detail_tex: texture_2d<f32>;   // tiling wave detail: slope x, slope z, height, foam lace
+@group(0) @binding(9) var ocean_disp: texture_2d_array<f32>;   // per FFT cascade: dx, height, dz, foam
+@group(0) @binding(10) var ocean_deriv: texture_2d_array<f32>; // per FFT cascade: dh/dx, dh/dz, dDx/dx, dDz/dz
+@group(0) @binding(11) var sky_pano: texture_2d<f32>;          // the atmosphere, equirectangular
+@group(0) @binding(12) var aniso_samp: sampler;                 // repeat, trilinear, anisotropic
 
 const PI: f32 = 3.14159265;
 const HALF: f32 = 512.0;
@@ -111,29 +115,66 @@ fn water_at(p: vec2<f32>) -> vec4<f32> {
 }
 
 // ------------------------------------------------------------------ sky
-fn sky(d: vec3<f32>) -> vec3<f32> {
+// the clear sky from the scattering panorama
+fn sky_base(d: vec3<f32>) -> vec3<f32> {
+    let el = asin(clamp(d.y, -1.0, 1.0));
+    let az = atan2(d.z, d.x);
+    let uv = vec2<f32>(fract(az / (2.0 * PI)), 0.5 - el / PI);
+    return textureSampleLevel(sky_pano, lin_samp, uv, 0.0).rgb;
+}
+
+fn fbm6(p: vec2<f32>) -> f32 {
+    var s = 0.0;
+    var a = 0.5;
+    var q = p;
+    for (var i = 0; i < 6; i++) {
+        s += a * vnoise(q);
+        q = mat2x2<f32>(1.6, 1.2, -1.2, 1.6) * q + vec2<f32>(3.1, 1.7);
+        a *= 0.5;
+    }
+    return s;
+}
+
+// A cloud deck about 1.5 km up: domain-warped noise for the shapes, density sampled again a step
+// towards the sun for self-shadowing, and forward scattering for the bright rims. rgb, cover.
+fn clouds(d: vec3<f32>) -> vec4<f32> {
+    if (d.y < 0.012) { return vec4<f32>(0.0); }
     let L = g.sun_dir.xyz;
+    let t = g.eye.w;
+    let uv = d.xz / (d.y + 0.045) * 0.55 + vec2<f32>(t * 0.0035, t * 0.0012);
+    let warp = vec2<f32>(fbm(uv * 0.7 + vec2<f32>(1.3, 7.1)), fbm(uv * 0.7 + vec2<f32>(5.2, 1.9))) - 0.5;
+    let q = uv * 1.3 + warp * 1.6;
+    let th = 0.60 - g.amb.w * 0.28;
+    let n = fbm6(q);
+    let dens = smoothstep(th, th + 0.28, n);
+    if (dens <= 0.0) { return vec4<f32>(0.0); }
+    let toward = normalize(L.xz + vec2<f32>(1e-4)) * 0.18;
+    let ns = fbm6(q + toward);
+    let shade = exp(-max(ns - th, 0.0) * 9.0);
     let mu = dot(d, L);
-    let up = max(d.y, 0.0);
-    var c = mix(g.sky_hor.rgb, g.sky_zen.rgb, pow(up, 0.45));
-    // glow round the sun, warmer near the horizon
-    c += g.sun_col.rgb * (0.035 * pow(max(mu, 0.0), 6.0) + 0.25 * pow(max(mu, 0.0), 64.0)) * (1.0 - 0.5 * up);
-    // below the horizon: the haze over the far sea and land
+    let hg = (1.0 - 0.49) / pow(1.0 + 0.49 - 1.4 * mu, 1.5) * 0.25;
+    let sun = g.sun_col.rgb * max(L.y + 0.05, 0.0) / (max(L.y, 0.0) + 0.05);
+    let sky_amb = sky_base(vec3<f32>(0.0, 1.0, 0.0)) * 1.1 + sky_base(normalize(vec3<f32>(d.x, 0.05, d.z))) * 0.4;
+    // thin edges let the sun through (silver lining), thick cores go grey underneath
+    let edge = 1.0 - smoothstep(0.0, 0.55, dens);
+    let lit = sun * (0.11 * shade + hg * (0.08 + 0.5 * edge) * shade) + sky_amb * mix(0.55, 0.85, shade);
+    // far clouds melt into the haze on the horizon
+    let fade = smoothstep(0.012, 0.16, d.y);
+    return vec4<f32>(lit, dens * fade * 0.96);
+}
+
+fn sky(d: vec3<f32>) -> vec3<f32> {
+    var c = sky_base(d);
     if (d.y < 0.0) {
-        c = mix(g.sky_hor.rgb * 0.9, g.sky_hor.rgb * 0.45 + g.amb.rgb * 0.2, smoothstep(0.0, -0.3, d.y));
+        // below the horizon: the haze over the far sea and land
+        c = mix(c * 0.9, c * 0.45 + g.amb.rgb * 0.2, smoothstep(0.0, -0.3, d.y));
     }
-    // clouds on a high layer, lit from the sun's side
-    if (d.y > 0.01) {
-        let uv = d.xz / (d.y + 0.08) * 0.9 + vec2<f32>(g.eye.w * 0.004, g.eye.w * 0.0015);
-        let n = fbm(uv * 1.4) * 0.7 + fbm(uv * 4.0 + 3.0) * 0.3;
-        let cov = smoothstep(0.62 - g.amb.w * 0.25, 0.9 - g.amb.w * 0.2, n);
-        let lit = g.sun_col.rgb * (0.10 + 0.25 * pow(max(mu, 0.0), 4.0)) + g.sky_zen.rgb * 0.6 + vec3<f32>(0.05);
-        c = mix(c, lit * mix(1.0, 0.7, cov), cov * smoothstep(0.01, 0.15, d.y));
-    }
+    let cl = clouds(d);
+    c = mix(c, cl.rgb, cl.a);
     // stars at night
     if (g.sky_zen.w > 0.5 && d.y > 0.0) {
         let s = hash21(floor(d.xz / (d.y + 0.3) * 260.0));
-        c += vec3<f32>(smoothstep(0.996, 1.0, s)) * 0.8 * g.sky_zen.w;
+        c += vec3<f32>(smoothstep(0.996, 1.0, s)) * 0.8 * g.sky_zen.w * (1.0 - cl.a);
     }
     return c;
 }
@@ -148,7 +189,8 @@ fn env(r: vec3<f32>) -> vec3<f32> {
     var d = r;
     if (d.y < 0.0) {
         // the far land and sea below the horizon: dim, hazy
-        return mix(g.sky_hor.rgb * 0.55, g.amb.rgb * 0.5, smoothstep(0.0, -0.4, d.y));
+        let hz = sky_base(normalize(vec3<f32>(d.x, 0.0, d.z) + vec3<f32>(0.0, 0.01, 0.0)));
+        return mix(hz * 0.6, g.amb.rgb * 0.5, smoothstep(0.0, -0.4, d.y));
     }
     return sky(d);
 }
@@ -161,23 +203,69 @@ fn fog(c: vec3<f32>, wp: vec3<f32>) -> vec3<f32> {
     let hf = exp(-max(min(wp.y, g.eye.y), 0.0) * 0.004);
     let f = 1.0 - exp(-dist * dens * hf);
     let d = v / max(dist, 1e-3);
-    let haze = mix(g.sky_hor.rgb, sky(normalize(vec3<f32>(d.x, max(d.y, 0.02), d.z))), 0.4);
+    let haze = sky_base(normalize(vec3<f32>(d.x, max(d.y, 0.015), d.z)));
     return mix(c, haze, clamp(f, 0.0, 1.0));
 }
 
-// light lost going through water from the camera to a point, when the camera itself is in the water
-fn underwater_view(c: vec3<f32>, wp: vec3<f32>) -> vec3<f32> {
+// The water's real surface (mean level + waves + the car's ripples) at a point, DRY if none.
+fn surface_y(p: vec2<f32>) -> f32 {
+    let w = water_at(p);
+    if (w.x <= DRY + 1.0) { return DRY; }
+    let depth = max(w.x - ground_h(p), 0.0);
+    return w.x + ocean_disp_at(p, ocean_amp(max(w.w, 0.0), depth), 0.3).y + ripple_at(p).x;
+}
+
+// Is the camera's lens under water for a pixel looking towards `wp`? Decided per pixel at the
+// near plane, so a camera half in the water shows a clean waterline across the picture.
+fn lens_under(wp: vec3<f32>) -> bool {
     let lv = g.eye_water.x;
-    if (lv <= DRY + 1.0 || g.eye.y > lv) { return c; }
+    if (lv <= DRY + 1.0 || g.eye.y > lv + 3.0) { return false; }
+    let d = normalize(wp - g.eye.xyz);
+    let q = g.eye.xyz + d * 0.12;
+    return q.y < surface_y(q.xz);
+}
+
+// What the water between the camera and a point does to it, when the camera is under water:
+// absorption (red goes within metres), scattering towards a murky blue-green, and shafts of
+// sunlight that the waves focus into the water and that sway with them.
+fn underwater_view(c: vec3<f32>, wp: vec3<f32>) -> vec3<f32> {
+    if (!lens_under(wp)) { return c; }
+    let lv = g.eye_water.x;
     let v = wp - g.eye.xyz;
-    var len = length(v);
-    // only the part of the path under the surface
-    if (wp.y > lv) { len *= (lv - g.eye.y) / max(wp.y - g.eye.y, 1e-3); }
+    let dist = length(v);
+    let d = v / max(dist, 1e-4);
+    var len = dist;
+    // only the part of the path under the surface (things above it are seen through it)
+    if (wp.y > lv && d.y > 0.0) { len = min(len, (lv - g.eye.y) / d.y); }
+    len = max(len, 0.0);
     let open = g.eye_water.w;
-    let sigma = mix(vec3<f32>(0.32, 0.10, 0.085), vec3<f32>(0.30, 0.06, 0.045), open);
+    let sigma = mix(vec3<f32>(0.42, 0.12, 0.10), vec3<f32>(0.36, 0.075, 0.055), open);
     let tr = exp(-sigma * len);
-    let deep = water_inscatter(open, g.eye.y - lv);
-    return c * tr + deep * (1.0 - tr);
+    // the water's own glow: brighter looking up towards the light, dark looking down
+    let up = d.y * 0.5 + 0.5;
+    let deep = water_inscatter(open, g.eye.y - lv) * mix(0.35, 1.6, up * up);
+    var col = c * tr + deep * (1.0 - tr);
+    // light shafts: march a few steps, and at each one ask how much of the focused light from
+    // the surface passes through it
+    let L = g.sun_dir.xyz;
+    if (L.y > 0.05 && g.qual.z > 0.5) {
+        let steps = 8;
+        let reach = min(len, 18.0);
+        var shaft = 0.0;
+        for (var i = 0; i < steps; i++) {
+            let s = (f32(i) + 0.5) / f32(steps) * reach;
+            let q = g.eye.xyz + d * s;
+            let below = max(lv - q.y, 0.0);
+            // back along the sunlight to the surface, where the waves focus it
+            let at = q.xz + L.xz / L.y * below;
+            let k = caustics(at * 0.35, g.eye.w * 0.9);
+            shaft += k * exp(-below * 0.12 - s * 0.09);
+        }
+        let mu = dot(d, L);
+        let phase = 0.4 + 1.2 * pow(max(mu, 0.0), 3.0);
+        col += vec3<f32>(0.25, 0.75, 0.70) * g.sun_col.rgb * L.y * shaft / f32(steps) * reach * 0.045 * phase;
+    }
+    return col;
 }
 
 // the colour light picks up from the water itself (scattering), lit from above
@@ -279,7 +367,7 @@ fn vs_sky(@builtin(vertex_index) vi: u32) -> SkyOut {
 fn fs_sky(in: SkyOut) -> @location(0) vec4<f32> {
     let p = g.inv_view_proj * vec4<f32>(in.ndc, 0.5, 1.0);
     let d = normalize(p.xyz / p.w - g.eye.xyz);
-    var c = sky(d) + sun_disk(d);
+    var c = sky(d) + sun_disk(d) * (1.0 - clouds(d).a);
     c = underwater_view(c, g.eye.xyz + d * 400.0);
     return vec4<f32>(c, 1.0);
 }
@@ -326,7 +414,7 @@ fn fs_terrain(in: TOut) -> @location(0) vec4<f32> {
     let snow = smoothstep(190.0, 215.0, in.wpos.y + n1 * 30.0) * smoothstep(0.55, 0.3, slope);
     alb = mix(alb, vec3<f32>(0.85, 0.87, 0.9), snow);
     // sand and shingle
-    let sand_c = mix(vec3<f32>(0.46, 0.41, 0.31), vec3<f32>(0.38, 0.34, 0.27), n2) * (0.9 + 0.2 * n3);
+    let sand_c = mix(vec3<f32>(0.37, 0.33, 0.25), vec3<f32>(0.30, 0.27, 0.21), n2) * (0.9 + 0.2 * n3);
     alb = mix(alb, sand_c, sand * (1.0 - rock * 0.7));
     // the road: gravel or tarmac with worn edges
     let grav = mix(vec3<f32>(0.34, 0.30, 0.25), vec3<f32>(0.42, 0.37, 0.30), n3) * (0.85 + 0.3 * n2);

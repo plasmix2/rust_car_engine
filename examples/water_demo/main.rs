@@ -27,6 +27,8 @@ mod truck;
 #[path = "../../src/render/supercar.rs"]
 mod supercar;
 mod gfx;
+mod ocean;
+mod float;
 mod terrain;
 #[cfg(target_arch = "wasm32")]
 mod web;
@@ -175,7 +177,11 @@ fn load_car(path: &str) -> car_def::CarDef {
     toml::from_str(include_str!("../../assets/cars/rally.toml")).expect("built-in car")
 }
 
-const VIEWS: [&str; 6] = ["chase", "front", "side", "wheel", "low", "aerial"];
+/// where K and J (and --spot sea / deep) drop the car into deep water
+const SEA_DROP: Vec2 = Vec2::new(20.0, 285.0);
+const LAKE_DROP: Vec2 = Vec2::new(-160.0, -330.0);
+
+const VIEWS: [&str; 7] = ["chase", "front", "side", "wheel", "low", "aerial", "under"];
 
 /// The car, its driver, and what the water has done to it.
 struct Drive {
@@ -192,6 +198,8 @@ struct Drive {
     spray_wet: f32,
     was_body_in: bool,
     prev_level_gap: f32,
+    /// buoyancy: floating, flooding, sinking
+    float: float::Float,
 }
 
 impl Drive {
@@ -203,9 +211,23 @@ impl Drive {
         self.veh.reset(pos);
         self.veh.place(pos, Quat::from_rotation_y(yaw));
         self.road_i = i % n;
+        self.float.reset();
     }
 
     /// Follow the road: look a little ahead, steer for it, hold a speed that suits the bends.
+    /// Drop the car into deep water at `at` (x, z), rolling forward off a ramp that is not there.
+    fn plunge(&mut self, terr: &Terrain, at: Vec2, yaw: f32) {
+        let w = terr.water_at(at.x, at.y)[0];
+        let pos = Vec3::new(at.x, w.max(terr.height(at.x, at.y)) + 1.6, at.y);
+        eprintln!("[water_demo] into the water at {at}: {:.1} m deep", w - terr.height(at.x, at.y));
+        let rot = Quat::from_rotation_y(yaw);
+        self.veh.place(pos, rot);
+        self.veh.launch(rot * Vec3::new(0.0, -1.0, -7.0));
+        self.float.reset();
+        self.auto = false;
+        self.input = Input::default();
+    }
+
     fn autopilot(&mut self, terr: &Terrain, s: &VehicleState) {
         let n = terr.road.len();
         // nearest road sample, searched near the last one
@@ -313,8 +335,13 @@ impl Fx {
             let dep = (depth / 0.3).min(1.6);
             let churn = v + w.slip_speed * 1.5;
             let surf = Vec3::new(cp.x, wt[0] + 0.02, cp.z);
-            // ripples: the tyre shoves the water aside
-            self.stamps.push(Stamp { a: [cp.x, cp.z, 0.55 + 0.15 * dep, (0.5 + v * 0.22) * dep.min(1.0)], b: [0.4 + v * 0.06, 0.0, 0.0, 0.0] });
+            // ripples: the tyre shoves the water aside, but only while it breaks the surface; a
+            // wheel deep under stirs nothing up top
+            let top_under = wt[0] - (w.pos.y + r);
+            let near = 1.0 - smoothstep(0.0, 0.45, top_under);
+            if near > 0.0 {
+                self.stamps.push(Stamp { a: [cp.x, cp.z, 0.55 + 0.15 * dep, (0.5 + v * 0.22) * dep.min(1.0) * near], b: [(0.4 + v * 0.06) * near, 0.0, 0.0, 0.0] });
+            }
             if depth > r * 1.6 {
                 continue; // the wheel is right under: no spray off it
             }
@@ -340,9 +367,17 @@ impl Fx {
             if gap > 0.0 {
                 body_in = true;
                 let l = d.def.body.size[2] * 0.5;
+                // the hull pushes a bow wave only while it is at the surface: the roof well under
+                // and the water above lies still
+                let roof = s.pos + s.rot * Vec3::new(0.0, d.def.body.size[1] - d.def.body.cg_height, 0.0);
+                let near = 1.0 - smoothstep(0.0, 0.6, wt[0] - roof.y);
+                // speed through the water, not along the ground (a floating car bobbing makes rings)
+                let heave = s.vel.y.abs();
                 for z in [-0.8f32, 0.0, 0.8] {
                     let p = s.pos + fwd * (z * l);
-                    self.stamps.push(Stamp { a: [p.x, p.z, 1.1, (0.4 + v * 0.35) * gap.min(0.6)], b: [0.3 + v * 0.05, 0.0, 0.0, 0.0] });
+                    if near > 0.0 {
+                        self.stamps.push(Stamp { a: [p.x, p.z, 1.1, ((0.4 + v * 0.35) * gap.min(0.6) + heave * 0.25) * near], b: [(0.3 + v * 0.05) * near, 0.0, 0.0, 0.0] });
+                    }
                 }
                 // air escaping from the exhaust and wheel wells
                 let tail = s.pos + s.rot * Vec3::new(0.35, -d.def.body.cg_height + 0.2, d.def.body.size[2] * 0.45);
@@ -512,10 +547,19 @@ impl App {
             let ground = DemoGround(&terr);
             // slow frames (phones) run the car in steps of at most 1/60 s so it stays stable
             let n = (dt * 60.0).ceil().max(1.0);
-            for _ in 0..n as u32 {
-                self.drive.veh.step(dt / n, &self.drive.input, &ground);
+            let size = self.drive.def.body.size;
+            let low = self.drive.def.body.cg_height - 0.2;
+            for i in 0..n as u32 {
+                let h = dt / n;
+                self.drive.float.step(&mut self.drive.veh, &terr, self.time + h * i as f32, h, size, low);
+                self.drive.veh.step(h, &self.drive.input, &ground);
             }
             s = self.drive.veh.state();
+            if std::env::var("FLOAT_DEBUG").is_ok() && (self.time + dt).floor() > self.time.floor() {
+                let f = &self.drive.float;
+                let surf = f.surface(&terr, Vec2::new(s.pos.x, s.pos.z), self.time);
+                eprintln!("t {:5.1}  car y {:6.2}  surface {:6.2}  speed {:4.1}  under {:3.0}%  flooded {:3.0}%  afloat {}", self.time, s.pos.y, surf, s.vel.length(), f.submerged * 100.0, f.flood * 100.0, f.afloat);
+            }
         }
         self.time += dt;
         let q = self.gfx.as_ref().map(|g| g.quality).unwrap_or(Quality::High);
@@ -746,6 +790,14 @@ impl App {
                         let terr = self.terr.clone();
                         self.drive.place_at(&terr, i + terr.road.len() - 150);
                     }
+                    KeyCode::KeyK => {
+                        let terr = self.terr.clone();
+                        self.drive.plunge(&terr, SEA_DROP, 0.4);
+                    }
+                    KeyCode::KeyJ => {
+                        let terr = self.terr.clone();
+                        self.drive.plunge(&terr, LAKE_DROP, 2.2);
+                    }
                     KeyCode::KeyL => {
                         let i = Self::spot_index(&self.terr, "lake");
                         let terr = self.terr.clone();
@@ -833,15 +885,21 @@ fn main() {
     let terr = Arc::new(Terrain::generate());
     let def = load_car(&args.car);
     let veh = sim::Vehicle::new(&def, Vec3::new(0.0, 50.0, 0.0));
-    let mut drive = Drive { veh, def, input: Input::default(), keys: [false; 6], auto: true, road_i: 0, speed_kmh: args.speed, waterline: -9.0, since_water: 99.0, spray_wet: 0.0, was_body_in: false, prev_level_gap: 0.0 };
+    let mut drive = Drive { veh, def, input: Input::default(), keys: [false; 6], auto: true, road_i: 0, speed_kmh: args.speed, waterline: -9.0, since_water: 99.0, spray_wet: 0.0, was_body_in: false, prev_level_gap: 0.0, float: float::Float::new() };
     let spot = App::spot_index(&terr, &args.spot);
     let n = terr.road.len();
     // start far enough back that the car reaches the spot after --t seconds at speed
-    let lead = if args.spot == "start" || args.still { 0 } else { 160 };
+    let deep = matches!(args.spot.as_str(), "sea" | "deep");
+    let lead = if args.spot == "start" || args.still || deep { 0 } else { 160 };
     let drive_to = (lead > 0 && args.shot.is_some()).then_some(spot);
     drive.place_at(&terr, (spot + n - lead.min(n - 1)) % n);
     if args.still {
         drive.place_at(&terr, spot);
+    }
+    match args.spot.as_str() {
+        "sea" => drive.plunge(&terr, SEA_DROP, 0.4),
+        "deep" => drive.plunge(&terr, LAKE_DROP, 2.2),
+        _ => {}
     }
     let mut app = App { args, terr, gfx: None, drive, fx: Fx { stamps: Vec::new(), emit: Vec::new(), acc: [0.0; 16], rng: 0x9e37_79b9 }, view: 0, orbit: Vec2::ZERO, dragging: false, last_mouse: None, cam_pos: Vec3::ZERO, cam_look: Vec3::ZERO, time: 0.0, last: Instant::now(), fps: 60.0, title_t: 0.0, shots: 0, spot: drive_to };
     app.view = VIEWS.iter().position(|v| *v == app.args.view).unwrap_or(0);
