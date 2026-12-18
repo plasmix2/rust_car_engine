@@ -799,9 +799,11 @@ pub fn stage_instances(w: &World) -> (Vec<Instance>, Vec<Instance>) {
         return (Vec::new(), Vec::new());
     }
     let n = w.centerline.len();
+    // (a point-to-point road's ends do not join: past its end, stay on its last stretch)
     let frame = |i: usize| {
-        let d = (w.centerline[(i + 1) % n] - w.centerline[i % n]).normalize();
-        (w.centerline[i % n], d)
+        let i = if w.closed { i % n } else { i.min(n - 2) };
+        let d = (w.centerline[(i + 1) % n] - w.centerline[i]).normalize();
+        (w.centerline[i], d)
     };
     let mut posts = Vec::new();
     for i in (0..n).step_by(8) {
@@ -820,9 +822,15 @@ pub fn stage_instances(w: &World) -> (Vec<Instance>, Vec<Instance>) {
         }
         posts.push(Instance::new(Mat4::from_rotation_translation(Quat::from_rotation_y(yaw), Vec3::new(q.x, w.height(q.x, q.z) - 0.1, q.z)), white));
     }
-    let (p, d) = frame(crate::world::GATE_INDEX);
-    let gate = Instance::new(Mat4::from_rotation_translation(Quat::from_rotation_y((-d.x).atan2(-d.z)), p), white);
-    (posts, vec![gate])
+    // the start gate, and on a point-to-point stage the finish gate at the far end
+    let gates = std::iter::once(crate::world::GATE_INDEX)
+        .chain((!w.closed).then(|| w.finish_index()))
+        .map(|i| {
+            let (p, d) = frame(i);
+            Instance::new(Mat4::from_rotation_translation(Quat::from_rotation_y((-d.x).atan2(-d.z)), p), white)
+        })
+        .collect();
+    (posts, gates)
 }
 
 /// Tunnel materials (mesh shader): a glowing lamp, and the concrete lining, whose vertex colour

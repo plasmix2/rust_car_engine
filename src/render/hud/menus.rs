@@ -75,6 +75,8 @@ pub struct StageCard {
     pub sea: bool,
     /// the open world rather than a loop of road
     pub open: bool,
+    /// one road from a start to a finish rather than a loop
+    pub point: bool,
     /// best lap, if any
     pub best: Option<String>,
     /// road from above, fitted into 0..1, with how much tarmac and mud each point has
@@ -685,7 +687,8 @@ pub(super) fn stages(ui: &mut Ui, cards: &[StageCard], sel: usize, current: usiz
         let p = |q: [f32; 2]| [ox + q[0] * sc, oy + q[1] * sc];
         let k = c.outline.len();
         let lw = (3.2 * u).max(bs * 0.022);
-        for j in 0..k {
+        // (a point-to-point road does not join its finish back to its start)
+        for j in 0..k - c.point as usize {
             let (a, ta, ma) = c.outline[j];
             let bb = c.outline[(j + 1) % k].0;
             let base = if c.snow { SNOW_COL } else { GRAVEL_COL };
@@ -696,8 +699,15 @@ pub(super) fn stages(ui: &mut Ui, cards: &[StageCard], sel: usize, current: usiz
             // start line, then a dot running the lap
             let s0 = p(c.outline[0].0);
             b.rect(s0[0] - 4.0 * u, s0[1] - 4.0 * u, 8.0 * u, 8.0 * u, WHITE);
+            if c.point {
+                // and a chequered finish at the far end
+                let f0 = p(c.outline[k - 1].0);
+                b.rect(f0[0] - 4.0 * u, f0[1] - 4.0 * u, 8.0 * u, 8.0 * u, WHITE);
+                b.rect(f0[0] - 4.0 * u, f0[1] - 4.0 * u, 4.0 * u, 4.0 * u, DARK);
+                b.rect(f0[0], f0[1], 4.0 * u, 4.0 * u, DARK);
+            }
             if on > 0.05 {
-                let f = (t * 0.09).fract() * k as f32;
+                let f = (t * 0.09).fract() * (k - c.point as usize) as f32;
                 let j = f as usize % k;
                 let q = c.outline[j].0;
                 let r = c.outline[(j + 1) % k].0;
@@ -840,11 +850,13 @@ fn painted_map(b: &mut HudBuilder, md: &crate::map::MapData, x: f32, y: f32, w: 
     }
     let n = md.road.len();
     let lw = (2.6 * u).max(9.0 * z * md.road_half / crate::world::ROAD_HALF_WIDTH);
-    for k in 0..n {
+    // (a point-to-point road does not join its end back to its start)
+    let segs = if md.closed { n } else { n.saturating_sub(1) };
+    for k in 0..segs {
         let (a, bb) = (sp(md.road[k]), sp(md.road[(k + 1) % n]));
         b.stroke(a, bb, lw + 3.0 * u, lw + 3.0 * u, [0.0, 0.0, 0.0, 0.55]);
     }
-    for k in 0..n {
+    for k in 0..segs {
         let (a, bb) = (sp(md.road[k]), sp(md.road[(k + 1) % n]));
         let col = match md.surf.get(k).copied().unwrap_or(0) {
             crate::map::MS_TARMAC => TARMAC_COL,
@@ -865,7 +877,13 @@ fn painted_map(b: &mut HudBuilder, md: &crate::map::MapData, x: f32, y: f32, w: 
         b.rect(s0[0] - 6.0 * u, s0[1] - 6.0 * u, 12.0 * u, 12.0 * u, WHITE);
         b.rect(s0[0] - 6.0 * u, s0[1] - 6.0 * u, 6.0 * u, 6.0 * u, DARK);
         b.rect(s0[0], s0[1], 6.0 * u, 6.0 * u, DARK);
-        let f = (t * 0.04).fract() * n as f32;
+        if !md.closed {
+            let f0 = sp(md.road[md.finish.min(n - 1)]);
+            b.rect(f0[0] - 6.0 * u, f0[1] - 6.0 * u, 12.0 * u, 12.0 * u, WHITE);
+            b.rect(f0[0] - 6.0 * u, f0[1] - 6.0 * u, 6.0 * u, 6.0 * u, DARK);
+            b.rect(f0[0], f0[1], 6.0 * u, 6.0 * u, DARK);
+        }
+        let f = (t * 0.04).fract() * if md.closed { n } else { md.finish.saturating_sub(md.start) } as f32;
         let k = (md.start + f as usize) % n;
         let (q, r) = (md.road[k], md.road[(k + 1) % n]);
         let d = sp([q[0] + (r[0] - q[0]) * f.fract(), q[1] + (r[1] - q[1]) * f.fract()]);
@@ -967,7 +985,7 @@ fn stage_detail(ui: &mut Ui, cards: &[StageCard], sel: usize, current: usize, pi
             let sc = mw.min(mh) * 0.8;
             let (ox, oy) = (rx + (mw - sc) * 0.5, y + (mh - sc) * 0.5);
             let k = c.outline.len();
-            for j in 0..k {
+            for j in 0..k - c.point as usize {
                 let (a, bb) = (c.outline[j].0, c.outline[(j + 1) % k].0);
                 b.stroke([ox + a[0] * sc, oy + a[1] * sc], [ox + bb[0] * sc, oy + bb[1] * sc], 4.0 * u, 4.0 * u, [1.0, 1.0, 1.0, 0.35]);
             }

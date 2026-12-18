@@ -9,9 +9,9 @@ import midnightPic from "../../assets/stages/midnight_1.jpg";
 import stormPic from "../../assets/stages/storm_1.jpg";
 import frozenPic from "../../assets/stages/frozen_1.jpg";
 import coastPic from "../../assets/stages/coast_1.jpg";
-import islandPic from "../../assets/stages/island_1.jpg";
-import horseshoePic from "../../assets/stages/horseshoe_1.jpg";
-import serpentPic from "../../assets/stages/serpent_1.jpg";
+import cliffsPic from "../../assets/stages/cliffs_1.jpg";
+import bayPic from "../../assets/stages/bay_1.jpg";
+import headlandPic from "../../assets/stages/headland_1.jpg";
 import rocksPic from "../../assets/stages/rocks_1.jpg";
 import openworldPic from "../../assets/stages/openworld_1.jpg";
 
@@ -23,9 +23,9 @@ export const STAGES: { id: string; name: string }[] = [
   { id: "storm", name: "STORM RUN" },
   { id: "frozen", name: "FROZEN PASS" },
   { id: "coast", name: "OCEAN ROAD" },
-  { id: "island", name: "ISLAND LOOP" },
-  { id: "horseshoe", name: "HORSESHOE CANYON" },
-  { id: "serpent", name: "SERPENT VALLEY" },
+  { id: "cliffs", name: "CLIFFTOP SPRINT" },
+  { id: "bay", name: "SUNSET BAY" },
+  { id: "headland", name: "HEADLAND RUN" },
   { id: "rocks", name: "ROCK GARDEN" },
   { id: "openworld", name: "APEX ISLAND" },
 ];
@@ -38,9 +38,9 @@ export const PICTURES: Record<string, ArrayBuffer> = {
   storm: stormPic,
   frozen: frozenPic,
   coast: coastPic,
-  island: islandPic,
-  horseshoe: horseshoePic,
-  serpent: serpentPic,
+  cliffs: cliffsPic,
+  bay: bayPic,
+  headland: headlandPic,
   rocks: rocksPic,
   openworld: openworldPic,
 };
