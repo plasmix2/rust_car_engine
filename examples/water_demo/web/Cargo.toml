@@ -1,0 +1,33 @@
+# The water demo built for the browser (WebGPU). Its own package so the game's desktop-only
+# dependencies (audio, gamepads, TLS...) stay out of the WebAssembly build. See README.md.
+[package]
+name = "water_demo_web"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[lib]
+path = "../main.rs"
+crate-type = ["cdylib"]
+
+[dependencies]
+bytemuck = { version = "1.25.2", features = ["derive"] }
+glam = "0.34.3"
+serde = { version = "1.0.230", features = ["derive"] }
+toml = "1.2.3"
+wgpu = { version = "24", default-features = false, features = ["webgpu", "wgsl"] }
+winit = "0.30"
+png = "0.18"
+pollster = "1.0.3"
+wasm-bindgen = "=0.2.100"
+wasm-bindgen-futures = "0.4"
+web-sys = { version = "0.3", features = ["Document", "Element", "HtmlCanvasElement", "Window", "console"] }
+web-time = "1"
+js-sys = "0.3"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1

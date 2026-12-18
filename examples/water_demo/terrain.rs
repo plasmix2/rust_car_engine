@@ -134,7 +134,7 @@ pub struct Terrain {
 
 impl Terrain {
     pub fn generate() -> Terrain {
-        let t0 = std::time::Instant::now();
+        let t0 = crate::Instant::now();
         // ---- the watercourse: lake middle, outlet, rapids, ford, estuary, out to sea
         // (point, level, half width, depth)
         let key: [(Vec2, f32, f32, f32); 12] = [
@@ -197,9 +197,12 @@ impl Terrain {
             let course = &t.course;
             let hs: Vec<&mut [f32]> = t.h.chunks_mut(rows_per * N).collect();
             let ws: Vec<&mut [[f32; 4]]> = t.water.chunks_mut(rows_per * N).collect();
-            std::thread::scope(|sc| {
-                for (k, (hrow, wrow)) in hs.into_iter().zip(ws).enumerate() {
-                    sc.spawn(move || {
+            par_map(
+                hs.into_iter()
+                    .zip(ws)
+                    .enumerate()
+                    .map(|(k, (hrow, wrow))| {
+                        move || {
                         for (r, (hh, ww)) in hrow.chunks_mut(N).zip(wrow.chunks_mut(N)).enumerate() {
                             let j = k * rows_per + r;
                             let z = j as f32 - HALF;
@@ -210,9 +213,10 @@ impl Terrain {
                                 ww[i] = w;
                             }
                         }
-                    });
-                }
-            });
+                        }
+                    })
+                    .collect(),
+            );
         }
 
         // ---- the road loop: along the coast, onto the beach and through the shallows, across the
@@ -447,4 +451,15 @@ fn natural(course: &[Course], x: f32, z: f32) -> (f32, [f32; 4]) {
         w = [SEA, c.dir.x * c.speed * fade, c.dir.y * c.speed * fade, open];
     }
     (h, w)
+}
+
+/// Run the jobs on threads (one each), or one after another in the browser, which has none.
+pub fn par_map<R: Send, F: FnOnce() -> R + Send>(jobs: Vec<F>) -> Vec<R> {
+    #[cfg(target_arch = "wasm32")]
+    return jobs.into_iter().map(|f| f()).collect();
+    #[cfg(not(target_arch = "wasm32"))]
+    std::thread::scope(|sc| {
+        let hs: Vec<_> = jobs.into_iter().map(|f| sc.spawn(f)).collect();
+        hs.into_iter().map(|h| h.join().unwrap()).collect()
+    })
 }

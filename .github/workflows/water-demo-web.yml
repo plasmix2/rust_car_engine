@@ -1,0 +1,34 @@
+# Builds the browser version of the water demo and puts it on GitHub Pages.
+# One-time setup: Settings > Pages > Source: "GitHub Actions". Doesn't touch the game's releases.
+name: Water demo (web)
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, claude/water-demo-web]
+    paths: ["examples/water_demo/**", "src/sim/**", "src/render/car.rs", "src/render/supercar.rs", "src/render/truck.rs", "src/render/geom.rs"]
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+concurrency:
+  group: pages
+  cancel-in-progress: true
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - run: cargo install wasm-bindgen-cli --version 0.2.100 --locked
+      - run: examples/water_demo/web/build.sh
+      - uses: actions/configure-pages@v5
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: examples/water_demo/web/dist
+      - id: deployment
+        uses: actions/deploy-pages@v4
