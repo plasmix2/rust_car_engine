@@ -7,6 +7,8 @@
 //!   cargo run --release --example water_demo
 //!   cargo run --release --example water_demo -- --shot out.png --spot ford --view front --t 6
 //!
+//! It also builds for the browser (WebGPU, e.g. Safari on an iPhone): see `web/README.md`.
+//!
 //! Keys: WASD / arrows drive, Space handbrake, P autopilot on/off, C camera, 1-4 time of day,
 //! Q quality, R back to the road, mouse drag (right button or left) to look round, F12 screenshot.
 #![allow(dead_code)]
@@ -26,6 +28,8 @@ mod truck;
 mod supercar;
 mod gfx;
 mod terrain;
+#[cfg(target_arch = "wasm32")]
+mod web;
 
 /// What the sim needs from the game's world module.
 mod world {
@@ -37,7 +41,10 @@ mod world {
 }
 
 use std::sync::Arc;
+#[cfg(not(target_arch = "wasm32"))]
 use std::time::Instant;
+#[cfg(target_arch = "wasm32")]
+use web_time::Instant;
 
 use glam::{Mat4, Quat, Vec2, Vec3};
 use winit::application::ApplicationHandler;
@@ -503,7 +510,11 @@ impl App {
                 self.drive.keys_to_input();
             }
             let ground = DemoGround(&terr);
-            self.drive.veh.step(dt, &self.drive.input, &ground);
+            // slow frames (phones) run the car in steps of at most 1/60 s so it stays stable
+            let n = (dt * 60.0).ceil().max(1.0);
+            for _ in 0..n as u32 {
+                self.drive.veh.step(dt / n, &self.drive.input, &ground);
+            }
             s = self.drive.veh.state();
         }
         self.time += dt;
@@ -551,6 +562,109 @@ impl ApplicationHandler for App {
             return;
         }
         let attrs = Window::default_attributes().with_title("Apex Rally - water demo").with_inner_size(winit::dpi::PhysicalSize::new(self.args.size.0, self.args.size.1));
+        #[cfg(target_arch = "wasm32")]
+        {
+            // the browser: a full-page canvas, and the GPU set up asynchronously
+            use winit::platform::web::WindowAttributesExtWebSys;
+            let window = Arc::new(el.create_window(attrs.with_append(true)).unwrap());
+            web::start_gfx(window, self.terr.clone(), self.drive.def.clone(), self.args.quality, self.args.tod);
+            self.last = Instant::now();
+            return;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        self.open_native(el, attrs);
+    }
+
+    fn window_event(&mut self, el: &ActiveEventLoop, _: WindowId, event: WindowEvent) {
+        match event {
+            WindowEvent::CloseRequested => el.exit(),
+            WindowEvent::Resized(sz) => {
+                if let Some(g) = self.gfx.as_mut() {
+                    #[cfg(target_arch = "wasm32")]
+                    let sz = web::backbuffer(&g.window, sz);
+                    g.resize(sz.width, sz.height);
+                }
+            }
+            WindowEvent::Touch(t) => {
+                // one finger dragged on the picture looks round, like the mouse
+                use winit::event::TouchPhase;
+                match t.phase {
+                    TouchPhase::Started => {
+                        self.dragging = true;
+                        self.last_mouse = None;
+                    }
+                    TouchPhase::Moved => self.look(Vec2::new(t.location.x as f32, t.location.y as f32) * 0.5),
+                    TouchPhase::Ended | TouchPhase::Cancelled => self.dragging = false,
+                }
+            }
+            WindowEvent::MouseInput { state, button, .. } => {
+                if button == MouseButton::Left || button == MouseButton::Right {
+                    self.dragging = state == ElementState::Pressed;
+                    self.last_mouse = None;
+                }
+            }
+            WindowEvent::CursorMoved { position, .. } => {
+                self.look(Vec2::new(position.x as f32, position.y as f32));
+            }
+            WindowEvent::KeyboardInput { event, .. } => {
+                let down = event.state == ElementState::Pressed;
+                let PhysicalKey::Code(code) = event.physical_key else { return };
+                match code {
+                    KeyCode::KeyW | KeyCode::ArrowUp => self.drive.keys[0] = down,
+                    KeyCode::KeyS | KeyCode::ArrowDown => self.drive.keys[1] = down,
+                    KeyCode::KeyA | KeyCode::ArrowLeft => self.drive.keys[2] = down,
+                    KeyCode::KeyD | KeyCode::ArrowRight => self.drive.keys[3] = down,
+                    KeyCode::Space => self.drive.keys[4] = down,
+                    _ => {}
+                }
+                if matches!(code, KeyCode::KeyW | KeyCode::KeyS | KeyCode::KeyA | KeyCode::KeyD | KeyCode::ArrowUp | KeyCode::ArrowDown | KeyCode::ArrowLeft | KeyCode::ArrowRight) && down {
+                    self.drive.auto = false;
+                }
+                if !down || event.repeat {
+                    return;
+                }
+                if code == KeyCode::Escape {
+                    el.exit();
+                }
+                self.press(code);
+            }
+            WindowEvent::RedrawRequested => {
+                #[cfg(target_arch = "wasm32")]
+                {
+                    if self.gfx.is_none() {
+                        self.gfx = web::take_gfx();
+                        self.last = Instant::now();
+                        if let Some(g) = self.gfx.as_mut() {
+                            let sz = web::backbuffer(&g.window, g.window.inner_size());
+                            g.resize(sz.width, sz.height);
+                        }
+                    }
+                    let (keys, presses) = web::take_input();
+                    if let Some(keys) = keys {
+                        self.drive.keys[..5].copy_from_slice(&keys);
+                        if keys[..4].iter().any(|k| *k) {
+                            self.drive.auto = false;
+                        }
+                    }
+                    for p in presses {
+                        if let Some(code) = web::key_code(&p) {
+                            self.press(code);
+                        }
+                    }
+                    if self.gfx.is_none() {
+                        return;
+                    }
+                }
+                self.redraw();
+            }
+            _ => {}
+        }
+    }
+}
+
+impl App {
+    #[cfg(not(target_arch = "wasm32"))]
+    fn open_native(&mut self, el: &ActiveEventLoop, attrs: winit::window::WindowAttributes) {
         let window = Arc::new(el.create_window(attrs).unwrap());
         let mut g = Gfx::new(window.clone(), &self.terr, &self.drive.def, self.args.quality);
         g.tod = self.args.tod;
@@ -589,50 +703,22 @@ impl ApplicationHandler for App {
         window.request_redraw();
     }
 
-    fn window_event(&mut self, el: &ActiveEventLoop, _: WindowId, event: WindowEvent) {
-        match event {
-            WindowEvent::CloseRequested => el.exit(),
-            WindowEvent::Resized(sz) => {
-                if let Some(g) = self.gfx.as_mut() {
-                    g.resize(sz.width, sz.height);
-                }
+    fn look(&mut self, p: Vec2) {
+        if self.dragging {
+            if let Some(l) = self.last_mouse {
+                let d = p - l;
+                self.orbit.x -= d.x * 0.006;
+                self.orbit.y = (self.orbit.y - d.y * 0.01).clamp(-1.5, 12.0);
             }
-            WindowEvent::MouseInput { state, button, .. } => {
-                if button == MouseButton::Left || button == MouseButton::Right {
-                    self.dragging = state == ElementState::Pressed;
-                    self.last_mouse = None;
-                }
-            }
-            WindowEvent::CursorMoved { position, .. } => {
-                let p = Vec2::new(position.x as f32, position.y as f32);
-                if self.dragging {
-                    if let Some(l) = self.last_mouse {
-                        let d = p - l;
-                        self.orbit.x -= d.x * 0.006;
-                        self.orbit.y = (self.orbit.y - d.y * 0.01).clamp(-1.5, 12.0);
-                    }
-                    self.last_mouse = Some(p);
-                }
-            }
-            WindowEvent::KeyboardInput { event, .. } => {
-                let down = event.state == ElementState::Pressed;
-                let PhysicalKey::Code(code) = event.physical_key else { return };
+            self.last_mouse = Some(p);
+        }
+    }
+
+    /// A one-shot key (or the matching button on the phone).
+    fn press(&mut self, code: KeyCode) {
+        {
+            {
                 match code {
-                    KeyCode::KeyW | KeyCode::ArrowUp => self.drive.keys[0] = down,
-                    KeyCode::KeyS | KeyCode::ArrowDown => self.drive.keys[1] = down,
-                    KeyCode::KeyA | KeyCode::ArrowLeft => self.drive.keys[2] = down,
-                    KeyCode::KeyD | KeyCode::ArrowRight => self.drive.keys[3] = down,
-                    KeyCode::Space => self.drive.keys[4] = down,
-                    _ => {}
-                }
-                if matches!(code, KeyCode::KeyW | KeyCode::KeyS | KeyCode::KeyA | KeyCode::KeyD | KeyCode::ArrowUp | KeyCode::ArrowDown | KeyCode::ArrowLeft | KeyCode::ArrowRight) && down {
-                    self.drive.auto = false;
-                }
-                if !down || event.repeat {
-                    return;
-                }
-                match code {
-                    KeyCode::Escape => el.exit(),
                     KeyCode::KeyP => self.drive.auto = !self.drive.auto,
                     KeyCode::KeyC => {
                         self.view = (self.view + 1) % VIEWS.len();
@@ -694,7 +780,12 @@ impl ApplicationHandler for App {
                     _ => {}
                 }
             }
-            WindowEvent::RedrawRequested => {
+        }
+    }
+
+    fn redraw(&mut self) {
+        {
+            {
                 let now = Instant::now();
                 let dt = (now - self.last).as_secs_f32().clamp(1e-4, 0.05);
                 self.last = now;
@@ -707,6 +798,7 @@ impl ApplicationHandler for App {
                     self.title_t += dt;
                     if self.title_t > 0.4 {
                         self.title_t = 0.0;
+                        #[cfg(not(target_arch = "wasm32"))]
                         let title = format!(
                             "Apex Rally water demo  |  {:.0} fps  |  {} km/h  |  {}  |  {}  |  camera: {}  |  autopilot {}  |  WASD drive, P autopilot, C camera, 1-4 time, Q quality, B/F/L beach/ford/lake, R reset, F12 shot",
                             self.fps,
@@ -716,18 +808,28 @@ impl ApplicationHandler for App {
                             VIEWS[self.view],
                             if self.drive.auto { "ON" } else { "OFF" }
                         );
+                            #[cfg(not(target_arch = "wasm32"))]
                         g.window.set_title(&title);
+                        #[cfg(target_arch = "wasm32")]
+                        web::hud(&format!("{:.0} fps · {} km/h · {} · {} · {} · autopilot {}", self.fps, s.speed_kmh.round(), g.quality.name(), g.tod_name(), VIEWS[self.view], if self.drive.auto { "on" } else { "off" }));
                     }
                     g.window.request_redraw();
                 }
             }
-            _ => {}
         }
     }
 }
 
 fn main() {
-    let args = parse_args();
+    #[allow(unused_mut)]
+    let mut args = parse_args();
+    #[cfg(target_arch = "wasm32")]
+    {
+        // phones: start on LOW (the Q button still switches)
+        args.quality = Quality::Low;
+        args.size = (1280, 720);
+        args.spot = "beach".into();
+    }
     let terr = Arc::new(Terrain::generate());
     let def = load_car(&args.car);
     let veh = sim::Vehicle::new(&def, Vec3::new(0.0, 50.0, 0.0));
@@ -745,8 +847,22 @@ fn main() {
     app.view = VIEWS.iter().position(|v| *v == app.args.view).unwrap_or(0);
     let el = EventLoop::new().unwrap();
     el.set_control_flow(ControlFlow::Poll);
+    #[cfg(not(target_arch = "wasm32"))]
     el.run_app(&mut app).unwrap();
+    #[cfg(target_arch = "wasm32")]
+    {
+        use winit::platform::web::EventLoopExtWebSys;
+        el.spawn_app(app);
+    }
 }
 
 #[allow(dead_code)]
 fn unused(_: Mat4) {}
+
+/// A line for the log: stderr, or the browser's console.
+pub fn elog(msg: &str) {
+    #[cfg(not(target_arch = "wasm32"))]
+    eprintln!("{msg}");
+    #[cfg(target_arch = "wasm32")]
+    web_sys::console::warn_1(&msg.into());
+}

@@ -277,15 +277,21 @@ pub struct Gfx {
 }
 
 impl Gfx {
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn new(window: Arc<Window>, terr: &Terrain, def: &CarDef, quality: Quality) -> Gfx {
+        pollster::block_on(Self::new_async(window, terr, def, quality))
+    }
+
+    /// The browser can't block on the GPU, so the web build awaits this instead.
+    pub async fn new_async(window: Arc<Window>, terr: &Terrain, def: &CarDef, quality: Quality) -> Gfx {
         let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::from_env_or_default());
         let surface = instance.create_surface(window.clone()).expect("create surface");
-        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions { power_preference: wgpu::PowerPreference::HighPerformance, compatible_surface: Some(&surface), force_fallback_adapter: false })).expect("no GPU adapter");
+        let adapter = (instance.request_adapter(&wgpu::RequestAdapterOptions { power_preference: wgpu::PowerPreference::HighPerformance, compatible_surface: Some(&surface), force_fallback_adapter: false }).await).expect("no GPU adapter");
         let info = adapter.get_info();
-        eprintln!("[water_demo] GPU: {} ({:?})", info.name, info.backend);
+        crate::elog(&format!("[water_demo] GPU: {} ({:?})", info.name, info.backend));
         let limits = wgpu::Limits::default().using_resolution(adapter.limits());
-        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor { label: Some("water demo"), required_features: wgpu::Features::empty(), required_limits: limits, memory_hints: wgpu::MemoryHints::Performance }, None)).expect("request device");
-        device.on_uncaptured_error(Box::new(|e| eprintln!("[wgpu error] {e}")));
+        let (device, queue) = (adapter.request_device(&wgpu::DeviceDescriptor { label: Some("water demo"), required_features: wgpu::Features::empty(), required_limits: limits, memory_hints: wgpu::MemoryHints::Performance }, None).await).expect("request device");
+        device.on_uncaptured_error(Box::new(|e| crate::elog(&format!("[wgpu error] {e}"))));
         let caps = surface.get_capabilities(&adapter);
         let format = caps.formats.iter().copied().find(|f| f.is_srgb()).unwrap_or(caps.formats[0]);
         let size = window.inner_size();
@@ -969,10 +975,10 @@ fn terrain_meshes(t: &Terrain) -> ((Vec<TVert>, Vec<u32>), (Vec<TVert>, Vec<u32>
     let ext = 7168.0;
     let fm = (2.0 * ext / fs) as u32 + 1;
     let threads = 8;
-    let rows: Vec<Vec<TVert>> = std::thread::scope(|sc| {
+    let rows: Vec<Vec<TVert>> = {
         let hs: Vec<_> = (0..threads)
             .map(|k| {
-                sc.spawn(move || {
+                move || {
                     let mut out = Vec::new();
                     for j in (k..fm as usize).step_by(threads) {
                         let mut row = Vec::with_capacity(fm as usize);
@@ -984,13 +990,13 @@ fn terrain_meshes(t: &Terrain) -> ((Vec<TVert>, Vec<u32>), (Vec<TVert>, Vec<u32>
                         out.push(row);
                     }
                     out
-                })
+                }
             })
             .collect();
-        let mut all: Vec<Vec<(usize, TVert)>> = hs.into_iter().flat_map(|h| h.join().unwrap()).collect();
+        let mut all: Vec<Vec<(usize, TVert)>> = terrain::par_map(hs).into_iter().flatten().collect();
         all.sort_by_key(|r| r[0].0);
         all.into_iter().map(|r| r.into_iter().map(|(_, v)| v).collect()).collect()
-    });
+    };
     let mut fv: Vec<TVert> = rows.into_iter().flatten().collect();
     // normals from the neighbours
     for j in 0..fm as usize {
