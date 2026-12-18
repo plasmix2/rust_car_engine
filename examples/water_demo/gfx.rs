@@ -179,7 +179,7 @@ pub fn tods() -> [Tod; 4] {
     [
         Tod { name: "Morning", sun: Vec3::new(0.55, 0.22, 0.65).normalize(), sun_col: Vec3::new(2.6, 2.1, 1.6), zen: Vec3::new(0.16, 0.30, 0.55), hor: Vec3::new(0.62, 0.62, 0.62), amb: Vec3::new(0.10, 0.09, 0.07), fog: 0.0011, exposure: 1.0, night: 0.0, clouds: 0.2 },
         Tod { name: "Midday", sun: Vec3::new(-0.25, 0.80, 0.45).normalize(), sun_col: Vec3::new(2.9, 2.75, 2.5), zen: Vec3::new(0.10, 0.26, 0.62), hor: Vec3::new(0.55, 0.66, 0.80), amb: Vec3::new(0.12, 0.12, 0.10), fog: 0.0007, exposure: 0.85, night: 0.0, clouds: 0.1 },
-        Tod { name: "Sunset", sun: Vec3::new(-0.2, 0.08, 0.98).normalize(), sun_col: Vec3::new(3.2, 1.6, 0.6), zen: Vec3::new(0.10, 0.14, 0.32), hor: Vec3::new(0.95, 0.55, 0.32), amb: Vec3::new(0.08, 0.05, 0.04), fog: 0.0012, exposure: 1.2, night: 0.0, clouds: 0.35 },
+        Tod { name: "Sunset", sun: Vec3::new(-0.2, 0.08, 0.98).normalize(), sun_col: Vec3::new(3.2, 1.6, 0.6), zen: Vec3::new(0.10, 0.14, 0.32), hor: Vec3::new(0.95, 0.55, 0.32), amb: Vec3::new(0.08, 0.05, 0.04), fog: 0.0012, exposure: 0.8, night: 0.0, clouds: 0.35 },
         Tod { name: "Night", sun: Vec3::new(0.3, 0.45, -0.85).normalize(), sun_col: Vec3::new(0.16, 0.20, 0.30), zen: Vec3::new(0.004, 0.008, 0.02), hor: Vec3::new(0.02, 0.03, 0.05), amb: Vec3::new(0.01, 0.012, 0.018), fog: 0.0009, exposure: 3.0, night: 1.0, clouds: 0.3 },
     ]
 }
@@ -729,7 +729,7 @@ impl Gfx {
             wet: f.wet,
             ripple: [0.0, 0.0, RIPPLE_CELL, RIPPLE_N as f32],
             ripple_o: [self.ripple_origin[0] as f32, self.ripple_origin[1] as f32, 0.0, 0.0],
-            wind: [0.8, 0.6, 1.0, 0.0],
+            wind: [0.8, 0.6, 1.0, std::env::var("WATER_DBG").ok().and_then(|v| v.parse().ok()).unwrap_or(0.0)],
             qual: [self.quality.ssr_steps(), 1.0 / SHADOW_PX as f32, 1.0, if self.quality == Quality::Low { 0.0 } else { 1.0 }],
             eye_water: ew,
         };

@@ -446,7 +446,9 @@ fn fs_terrain(in: TOut) -> @location(0) vec4<f32> {
     let sun = g.sun_col.rgb * sh * uw.x;
     let nl = max(dot(N, L), 0.0);
     var c = alb * (sun * nl + ambient(N) * mix(1.0, uw.x, 0.6)) + alb * sun * uw.y * 0.9;
-    c += sun * ggx(N, V, L, mix(0.6, 0.12, gloss), 0.02 + 0.03 * gloss) * (0.3 + gloss);
+    // under water there is no air-to-ground sheen (the water's own surface does the reflecting)
+    let in_air = select(0.0, 1.0, uw.x > 0.9999);
+    c += sun * ggx(N, V, L, mix(0.6, 0.12, gloss), 0.02 + 0.03 * gloss) * (0.3 + gloss) * in_air;
     c = fog(c, in.wpos);
     c = underwater_view(c, in.wpos);
     return vec4<f32>(c, 1.0);
