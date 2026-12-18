@@ -53,6 +53,10 @@ pub struct Camera {
 const GARAGE_LIGHT: Vec3 = Vec3::new(0.18, 1.0, 0.26);
 
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
+/// ambient occlusion: how open (r) and how far away (g)
+const AO_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rg16Float;
+/// how dark the ambient occlusion makes the nooks (0 = off)
+const AO_STRENGTH: f32 = 0.85;
 /// Everything 3D renders to linear HDR; the post pass tone-maps it onto the window.
 const HDR: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 /// Half-width in metres of the near and far sun-shadow maps.
@@ -111,7 +115,7 @@ struct Globals {
     warp_b: [f32; 4],
     /// tint colour, how much
     tint: [f32; 4],
-    /// x: the picture drawn into the hole 0..1
+    /// x: the picture drawn into the hole 0..1, y: ambient occlusion strength (0: off)
     warp_c: [f32; 4],
 }
 
@@ -204,6 +208,12 @@ struct SpeciesGpu {
 /// Window-sized render targets; rebuilt on resize.
 struct Targets {
     depth: wgpu::TextureView,
+    /// ambient occlusion at half resolution: raw, then blurred (r: how open, g: distance)
+    ao_raw: wgpu::TextureView,
+    ao: wgpu::TextureView,
+    /// the depth buffer, for the ambient occlusion pass
+    bg_ao: wgpu::BindGroup,
+    bg_ao_raw: wgpu::BindGroup,
     msaa_hdr: Option<wgpu::TextureView>,
     hdr: wgpu::TextureView,
     bloom: Vec<wgpu::TextureView>,
@@ -356,6 +366,8 @@ pub struct Renderer {
     targets: Targets,
     bloom_bgl: wgpu::BindGroupLayout,
     post_bgl: wgpu::BindGroupLayout,
+    /// the depth buffer as the ambient occlusion pass reads it: plain, multisampled
+    ao_bgls: [wgpu::BindGroupLayout; 2],
     lin_clamp: wgpu::Sampler,
 
     globals_buf: wgpu::Buffer,
@@ -387,6 +399,9 @@ pub struct Renderer {
     p_down: wgpu::RenderPipeline,
     p_up: wgpu::RenderPipeline,
     p_post: wgpu::RenderPipeline,
+    /// ambient occlusion from a plain / a multisampled depth buffer, and its blur
+    p_ao: [wgpu::RenderPipeline; 2],
+    p_ao_blur: wgpu::RenderPipeline,
     p_hud: wgpu::RenderPipeline,
     scene_layout: wgpu::PipelineLayout,
     scene_module: wgpu::ShaderModule,
@@ -749,12 +764,16 @@ impl Renderer {
         let light_bufs = [0, 1].map(|_| device.create_buffer(&wgpu::BufferDescriptor { label: Some("light"), size: std::mem::size_of::<LightU>() as u64, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false }));
         let light_bgs = [0, 1].map(|i: usize| device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("light bg"), layout: &light_bgl, entries: &[wgpu::BindGroupEntry { binding: 0, resource: light_bufs[i].as_entire_binding() }] }));
         let bloom_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("bloom bgl"), entries: &[ent(0, fr, tex2d), ent(1, fr, filt)] });
-        let post_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("post bgl"), entries: &[ent(0, fr, tex2d), ent(1, fr, tex2d), ent(2, fr, filt)] });
+        let post_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("post bgl"), entries: &[ent(0, fr, tex2d), ent(1, fr, tex2d), ent(2, fr, filt), ent(3, fr, tex2d)] });
+        let ao_bgls = [false, true].map(|multisampled| {
+            let ty = wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Depth, view_dimension: wgpu::TextureViewDimension::D2, multisampled };
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("ao bgl"), entries: &[ent(0, fr, ty)] })
+        });
         let preset = Preset::default_for_build();
         let quality = preset.settings();
         let scaler = Scaler::new(&quality);
         let scale = scaler.scale(&quality);
-        let targets = Self::make_targets(&device, &config, &bloom_bgl, &post_bgl, &lin_clamp, scale, &quality);
+        let targets = Self::make_targets(&device, &config, &bloom_bgl, &post_bgl, &ao_bgls, &lin_clamp, scale, &quality);
 
         let hud_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("hud bgl"),
@@ -935,6 +954,15 @@ impl Renderer {
         let p_down = mk2("bloom down", &bloom_layout, &bloom_sm, "vs", "fs_down", &[], HDR, 1, None);
         let p_up = mk2("bloom up", &bloom_layout, &bloom_sm, "vs", "fs_up", &[], HDR, 1, Some(wgpu::BlendState { color: add_c, alpha: add_c }));
         let p_post = mk2("post", &post_layout, &post_sm, "vs_post", "fs_post", &[], format, 1, None);
+        let p_ao = [0usize, 1].map(|k| {
+            let ty = if k == 1 { "texture_depth_multisampled_2d" } else { "texture_depth_2d" };
+            let src = format!("{}\n{}", common, include_str!("render/ao.wgsl").replace("DEPTH_T", ty));
+            let sm = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("ao"), source: wgpu::ShaderSource::Wgsl(src.into()) });
+            let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("ao layout"), bind_group_layouts: &[bgl, &ao_bgls[k]], push_constant_ranges: &[] });
+            mk2("ao", &layout, &sm, "vs_ao", "fs_ao", &[], AO_FORMAT, 1, None)
+        });
+        let ao_blur_sm = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("ao blur"), source: wgpu::ShaderSource::Wgsl(include_str!("render/ao_blur.wgsl").into()) });
+        let p_ao_blur = mk2("ao blur", &bloom_layout, &ao_blur_sm, "vs_ao", "fs_ao_blur", &[], AO_FORMAT, 1, None);
 
         loading("PAINTING THE SKY", 0.40);
         // all times of day are worked out up front so switching is instant
@@ -1024,6 +1052,7 @@ impl Renderer {
             targets,
             bloom_bgl,
             post_bgl,
+            ao_bgls,
             lin_clamp,
             globals_buf,
             bind_groups,
@@ -1047,6 +1076,8 @@ impl Renderer {
             p_down,
             p_up,
             p_post,
+            p_ao,
+            p_ao_blur,
             p_hud,
             scene_layout: layout,
             scene_module: scene,
@@ -1133,7 +1164,8 @@ impl Renderer {
         this
     }
 
-    fn make_targets(device: &wgpu::Device, config: &wgpu::SurfaceConfiguration, bloom_bgl: &wgpu::BindGroupLayout, post_bgl: &wgpu::BindGroupLayout, samp: &wgpu::Sampler, scale: f32, q: &Quality) -> Targets {
+    #[allow(clippy::too_many_arguments)]
+    fn make_targets(device: &wgpu::Device, config: &wgpu::SurfaceConfiguration, bloom_bgl: &wgpu::BindGroupLayout, post_bgl: &wgpu::BindGroupLayout, ao_bgls: &[wgpu::BindGroupLayout; 2], samp: &wgpu::Sampler, scale: f32, q: &Quality) -> Targets {
         let rt = wgpu::TextureUsages::RENDER_ATTACHMENT;
         let mk = |label: &str, w: u32, h: u32, samples: u32, format: wgpu::TextureFormat, usage: wgpu::TextureUsages| {
             device
@@ -1148,6 +1180,10 @@ impl Renderer {
         let sampled = rt | wgpu::TextureUsages::TEXTURE_BINDING;
         let hdr = mk("hdr", w, h, 1, HDR, sampled);
         let bloom: Vec<_> = (1..=q.bloom_levels.clamp(1, MAX_BLOOM)).map(|k| mk("bloom", w >> k, h >> k, 1, HDR, sampled)).collect();
+        let depth = mk("depth", w, h, q.msaa, DEPTH_FORMAT, sampled);
+        let ao_raw = mk("ao raw", (w / 2).max(1), (h / 2).max(1), 1, AO_FORMAT, sampled);
+        let ao = mk("ao", (w / 2).max(1), (h / 2).max(1), 1, AO_FORMAT, sampled);
+        let bg_ao = device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("ao bg"), layout: &ao_bgls[(q.msaa > 1) as usize], entries: &[wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&depth) }] });
         let bg1 = |v: &wgpu::TextureView| {
             device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("bloom bg"), layout: bloom_bgl, entries: &[wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(v) }, wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(samp) }] })
         };
@@ -1158,6 +1194,7 @@ impl Renderer {
                 wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&hdr) },
                 wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&bloom[0]) },
                 wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(samp) },
+                wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&ao) },
             ],
         });
         // the HUD layer is always window-sized
@@ -1168,7 +1205,11 @@ impl Renderer {
             hud_msaa,
             hud_tex,
             bg_hud,
-            depth: mk("depth", w, h, q.msaa, DEPTH_FORMAT, rt),
+            depth,
+            bg_ao_raw: bg1(&ao_raw),
+            ao_raw,
+            ao,
+            bg_ao,
             msaa_hdr: if q.msaa > 1 { Some(mk("msaa hdr", w, h, q.msaa, HDR, rt)) } else { None },
             bg_hdr: bg1(&hdr),
             bg_bloom: bloom.iter().map(|v| bg1(v)).collect(),
@@ -1315,7 +1356,7 @@ impl Renderer {
     }
 
     fn rebuild_targets(&mut self) {
-        self.targets = Self::make_targets(&self.device, &self.config, &self.bloom_bgl, &self.post_bgl, &self.lin_clamp, self.scale, &self.quality);
+        self.targets = Self::make_targets(&self.device, &self.config, &self.bloom_bgl, &self.post_bgl, &self.ao_bgls, &self.lin_clamp, self.scale, &self.quality);
         if !self.pipes.iter().any(|p| p.samples == self.quality.msaa) {
             self.pipes.push(build_scene_pipes(&self.device, &self.scene_layout, &self.scene_module, self.quality.msaa));
         }
@@ -2035,7 +2076,7 @@ impl Renderer {
             warp_a,
             warp_b,
             tint: fx.nuke.tint.extend(fx.nuke.tint_k).to_array(),
-            warp_c: [fx.nuke.consume, 0.0, 0.0, 0.0],
+            warp_c: [fx.nuke.consume, if self.quality.ssao { AO_STRENGTH } else { 0.0 }, 0.0, 0.0],
         };
         let globals = if in_garage {
             // indoors: no weather, no fog, no sky; even light from above and a dark floor below
@@ -2236,7 +2277,7 @@ impl Renderer {
                     Some(m) => wgpu::RenderPassColorAttachment { view: m, resolve_target: Some(&self.targets.hdr), ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Discard } },
                     None => wgpu::RenderPassColorAttachment { view: &self.targets.hdr, resolve_target: None, ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store } },
                 })],
-                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment { view: &self.targets.depth, depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(0.0), store: wgpu::StoreOp::Discard }), stencil_ops: None }),
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment { view: &self.targets.depth, depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(0.0), store: if self.quality.ssao { wgpu::StoreOp::Store } else { wgpu::StoreOp::Discard } }), stencil_ops: None }),
                 timestamp_writes: None,
                 occlusion_query_set: None,
             });
@@ -2348,8 +2389,27 @@ impl Renderer {
             }
         }
 
-        // ---- bloom: shrink the bright parts step by step, then blur back up
+        // ---- ambient occlusion from the depth buffer, at half resolution, then blurred
         let t = &self.targets;
+        if self.quality.ssao {
+            for (view, pipe, bg0, bg1) in [(&t.ao_raw, &self.p_ao[(self.quality.msaa > 1) as usize], &self.bind_groups[self.shadow_px_idx], Some(&t.bg_ao)), (&t.ao, &self.p_ao_blur, &t.bg_ao_raw, None)] {
+                let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("ao"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment { view, resolve_target: None, ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::WHITE), store: wgpu::StoreOp::Store } })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                });
+                pass.set_pipeline(pipe);
+                pass.set_bind_group(0, bg0, &[]);
+                if let Some(b) = bg1 {
+                    pass.set_bind_group(1, b, &[]);
+                }
+                pass.draw(0..3, 0..1);
+            }
+        }
+
+        // ---- bloom: shrink the bright parts step by step, then blur back up
         let mut blit = |view: &wgpu::TextureView, pipe: &wgpu::RenderPipeline, bg: &wgpu::BindGroup, load: wgpu::LoadOp<wgpu::Color>| {
             let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("bloom"),
@@ -2421,6 +2481,20 @@ mod tests {
         let src = [include_str!("render/common.wgsl"), include_str!("render/scene.wgsl"), include_str!("render/car.wgsl"), include_str!("render/sway.wgsl"), include_str!("render/nature.wgsl"), include_str!("render/blast.wgsl")].join("\n");
         let module = naga::front::wgsl::parse_str(&src).unwrap_or_else(|e| panic!("{}", e.emit_to_string(&src)));
         naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all()).validate(&module).unwrap_or_else(|e| panic!("{}", e.emit_to_string(&src)));
+    }
+
+    /// The ambient occlusion shaders (both depth-buffer kinds), its blur and the post pass validate too.
+    #[test]
+    fn screen_shaders_validate() {
+        use wgpu::naga;
+        let common = include_str!("render/common.wgsl");
+        let mut srcs: Vec<String> = ["texture_depth_2d", "texture_depth_multisampled_2d"].iter().map(|t| format!("{}\n{}", common, include_str!("render/ao.wgsl").replace("DEPTH_T", t))).collect();
+        srcs.push(include_str!("render/ao_blur.wgsl").to_string());
+        srcs.push(format!("{}\n{}", common, include_str!("render/post.wgsl")));
+        for src in &srcs {
+            let module = naga::front::wgsl::parse_str(src).unwrap_or_else(|e| panic!("{}", e.emit_to_string(src)));
+            naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all()).validate(&module).unwrap_or_else(|e| panic!("{}", e.emit_to_string(src)));
+        }
     }
 
     /// Every car in the garage builds all its meshes, with sane sizes, and its flaps hang under the body.
