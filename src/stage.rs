@@ -42,6 +42,11 @@ struct Lap {
 
 pub struct Stage {
     n: usize,
+    /// centreline steps from the start gate to the finish: round the lap, or along a
+    /// point-to-point road to its finish line
+    goal: i32,
+    /// a loop (false: point to point, the stage ends at the finish)
+    closed: bool,
     length: f32,
     pub notes: Vec<Note>,
     next_note: usize,
@@ -75,8 +80,9 @@ impl Stage {
 
     pub fn new(w: &World, save: Option<PathBuf>) -> Self {
         let n = w.centerline.len();
-        let best = save.as_ref().and_then(|p| load(p, n));
-        let mut s = Stage { n, length: w.length, notes: pace_notes(w), next_note: 0, called: false, idx: 0, done: 0, far: 0, countdown: COUNTDOWN, time: 0.0, running: false, lap: 1, cur: Lap::default(), best, save };
+        let goal = if w.closed { n as i32 } else { (w.finish_index() - GATE_INDEX) as i32 };
+        let best = save.as_ref().and_then(|p| load(p, goal as usize));
+        let mut s = Stage { n, goal, closed: w.closed, length: w.length, notes: pace_notes(w), next_note: 0, called: false, idx: 0, done: 0, far: 0, countdown: COUNTDOWN, time: 0.0, running: false, lap: 1, cur: Lap::default(), best, save };
         s.restart();
         s
     }
@@ -110,7 +116,11 @@ impl Stage {
         self.best.as_ref().map(|b| b.time)
     }
     pub fn progress(&self) -> f32 {
-        self.far.max(0) as f32 / self.n as f32
+        (self.far.max(0) as f32 / self.goal as f32).min(1.0)
+    }
+    /// A loop, run lap after lap (false: a point-to-point stage, run once to the finish).
+    pub fn closed(&self) -> bool {
+        self.closed
     }
     /// Seconds ahead (-) or behind (+) the best lap here.
     pub fn delta(&self) -> Option<f32> {
@@ -133,6 +143,9 @@ impl Stage {
     /// Upcoming note and how far away it is (m).
     pub fn upcoming(&self) -> Option<(&Note, f32)> {
         let note = self.notes.get(self.next_note)?;
+        if !self.closed && note.at < self.idx {
+            return None;
+        }
         let d = (note.at + self.n - self.idx) % self.n;
         let d = if d > self.n / 2 { 0 } else { d };
         Some((note, d as f32 * self.length / self.n as f32))
@@ -141,7 +154,11 @@ impl Stage {
     fn seek_note(&mut self) {
         // first note ahead of the car, wrapping round the lap
         let (idx, n) = (self.idx, self.n);
-        self.next_note = (0..self.notes.len()).min_by_key(|&i| (self.notes[i].at + n - idx) % n).unwrap_or(0);
+        self.next_note = if self.closed {
+            (0..self.notes.len()).min_by_key(|&i| (self.notes[i].at + n - idx) % n).unwrap_or(0)
+        } else {
+            self.notes.iter().position(|m| m.at >= idx).unwrap_or(self.notes.len().saturating_sub(1))
+        };
         self.called = false;
     }
 
@@ -166,7 +183,9 @@ impl Stage {
             (c.x - pos.x).powi(2) + (c.z - pos.z).powi(2)
         };
         let me = self.idx as i32;
-        let best = (-25..=25).min_by(|a, b| d2(me + a).total_cmp(&d2(me + b))).unwrap_or(0);
+        // (a point-to-point road does not join up: look only along it)
+        let span = if self.closed { -25..=25 } else { (-25).max(-me)..=25.min(n - 1 - me) };
+        let best = span.min_by(|a, b| d2(me + a).total_cmp(&d2(me + b))).unwrap_or(0);
         if d2(me + best) < 60.0f32.powi(2) {
             self.idx = (me + best).rem_euclid(n) as usize;
             self.done += best;
@@ -185,23 +204,25 @@ impl Stage {
                 self.cur.ghost.push((pos, rot));
             }
         }
+        let goal = self.goal;
         if self.done > self.far {
-            let third = |d: i32| d.max(0) * 3 / n;
-            let split = third(self.done) != third(self.far) && self.done < n && self.far > 0;
+            let third = |d: i32| d.max(0) * 3 / goal;
+            let split = third(self.done) != third(self.far) && self.done < goal && self.far > 0;
             self.far = self.done;
-            if !self.running && self.far >= 0 {
+            // (past the finish of a point-to-point stage the clock stays stopped)
+            if !self.running && self.far >= 0 && (self.closed || self.far < goal) {
                 self.running = true;
                 self.time = 0.0;
                 self.cur = Lap::default();
                 ev.push(Event::LapStart);
             }
-            while self.running && (self.cur.at.len() as i32) <= self.far.min(n - 1) {
+            while self.running && (self.cur.at.len() as i32) <= self.far.min(goal - 1) {
                 self.cur.at.push(self.time);
             }
             if split {
                 ev.push(Event::Split(self.time));
             }
-            if self.far >= n {
+            if self.far >= goal && self.running {
                 let mut lap = std::mem::take(&mut self.cur);
                 lap.time = self.time;
                 let record = self.best.as_ref().is_none_or(|b| lap.time < b.time);
@@ -212,19 +233,30 @@ impl Stage {
                     }
                     self.best = Some(lap);
                 }
-                self.lap += 1;
-                self.done -= n;
-                self.far = self.done;
-                self.time = 0.0;
-                ev.push(Event::LapStart);
+                if self.closed {
+                    self.lap += 1;
+                    self.done -= n;
+                    self.far = self.done;
+                    self.time = 0.0;
+                    ev.push(Event::LapStart);
+                } else {
+                    // the stage is over: the clock stops on the finish time
+                    self.running = false;
+                }
             }
         }
 
         // co-driver: read the note about three and a half seconds ahead
         if !self.notes.is_empty() {
             let note = &self.notes[self.next_note];
-            let ahead = (note.at as i32 - self.idx as i32).rem_euclid(n);
-            if ahead > n / 2 {
+            let ahead = if self.closed { (note.at as i32 - self.idx as i32).rem_euclid(n) } else { note.at as i32 - self.idx as i32 };
+            if !self.closed && ahead < 0 {
+                // behind the car; on a point-to-point stage the notes do not come round again
+                if self.next_note + 1 < self.notes.len() {
+                    self.next_note += 1;
+                    self.called = false;
+                }
+            } else if ahead > n / 2 {
                 self.next_note = (self.next_note + 1) % self.notes.len();
                 self.called = false;
             } else if !self.called && (ahead as f32 * self.length / self.n as f32) < (speed * 3.4).max(38.0) && speed > 2.0 {
@@ -244,11 +276,13 @@ fn pace_notes(w: &World) -> Vec<Note> {
         let c = w.centerline[i % n];
         glam::Vec2::new(c.x, c.z)
     };
+    // three points back and on (a point-to-point road's ends do not join: stay on it)
+    let (back, on) = (|i: usize| if w.closed { i + n - 3 } else { i.saturating_sub(3) }, |i: usize| if w.closed { i + 3 } else { (i + 3).min(n - 1) });
     // signed curvature (1/m, + = right), averaged over about 12 m
     let k: Vec<f32> = (0..n)
         .map(|i| {
-            let (a, b, c) = (p(i + n - 3), p(i), p(i + 3));
-            let (u, v) = ((b - a).normalize(), (c - b).normalize());
+            let (a, b, c) = (p(back(i)), p(i), p(on(i)));
+            let (u, v) = ((b - a).normalize_or_zero(), (c - b).normalize_or_zero());
             u.perp_dot(v).clamp(-1.0, 1.0).asin() / (3.0 * step)
         })
         .collect();
@@ -289,10 +323,14 @@ fn pace_notes(w: &World) -> Vec<Note> {
     for &j in &w.jumps {
         notes.push(Note { at: j, side: 0.0, sev: 4, text: "JUMP".into(), words: vec!["caution", "jump"] });
     }
+    // nothing to call past the finish of a point-to-point stage
+    let finish = w.finish_index();
+    notes.retain(|m| w.closed || m.at < finish);
     notes.sort_by_key(|m| m.at);
     // link quick successions, and say the distance before long straights
     for a in 0..notes.len() {
-        let gap = ((notes[(a + 1) % notes.len()].at + n - notes[a].at) % n) as f32 * step;
+        let next = if w.closed { notes[(a + 1) % notes.len()].at } else { notes.get(a + 1).map_or(finish, |m| m.at) };
+        let gap = ((next + n - notes[a].at) % n) as f32 * step;
         let extra = if gap < 45.0 { "into" } else if gap > 175.0 { "two_hundred" } else if gap > 125.0 { "one_fifty" } else if gap > 95.0 { "one_hundred" } else { continue };
         notes[a].words.push(extra);
     }
@@ -389,6 +427,46 @@ mod tests {
                 assert!(!matches!(e, Event::Finish { .. }));
             }
         }
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_point_to_point_stage_finishes_once() {
+        let st = crate::stages::STAGES.iter().find(|s| s.point).unwrap();
+        let w = st.world();
+        let path = std::env::temp_dir().join("apex_stage_p2p_test.lap");
+        let _ = std::fs::remove_file(&path);
+        let mut s = Stage::new(&w, Some(path.clone()));
+        let n = w.centerline.len();
+        let finish = w.finish_index();
+        assert!(s.notes.len() > 10 && s.notes.iter().all(|m| m.at < finish));
+        let (mut finishes, mut starts, mut calls) = (Vec::new(), 0, 0);
+        let mut u = 0.0f32;
+        // drive the whole road to its very end, and sit there a while
+        for _ in 0..60 * 400 {
+            if !s.held() {
+                u = (u + 20.0 / 60.0 * n as f32 / w.length).min(n as f32 - 1.0);
+            }
+            let p = w.centerline[u as usize];
+            for e in s.update(&w, p, Quat::IDENTITY, 20.0, 1.0 / 60.0) {
+                match e {
+                    Event::Finish { time, record } => finishes.push((time, record, s.idx)),
+                    Event::LapStart => starts += 1,
+                    Event::Call(_) => calls += 1,
+                    _ => {}
+                }
+            }
+        }
+        let expect = (finish - GATE_INDEX) as f32 * w.length / n as f32 / 20.0;
+        println!("{finishes:?}, {starts} starts, {calls} calls, expected {expect:.1} s");
+        assert_eq!(finishes.len(), 1);
+        assert_eq!(starts, 1);
+        assert!(finishes[0].1 && (finishes[0].0 - expect).abs() < 2.0);
+        assert!(calls >= s.notes.len() - 1 && calls <= s.notes.len());
+        assert!(!s.running() && (s.time - finishes[0].0).abs() < 1e-3 && s.progress() == 1.0);
+        // the best run is saved and loads again for the same stage
+        let s2 = Stage::new(&w, Some(path.clone()));
+        assert!(s2.best_time().is_some());
         let _ = std::fs::remove_file(&path);
     }
 }

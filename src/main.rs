@@ -3179,17 +3179,23 @@ impl Game {
     /// Simple driver for demo mode.
     fn autopilot(&self, s: &VehicleState, d: &Demo) -> Input {
         let n = self.world.centerline.len();
+        // the point `o` on from here (a point-to-point road stops at its end)
+        let at = |o: usize| self.world.centerline[if self.world.closed { (self.stage.idx + o) % n } else { (self.stage.idx + o).min(n - 1) }];
         let v = s.vel.length();
         // slow for the tightest corner coming up
         let mut target = d.speed;
         for k in (2..34).step_by(2) {
-            let p = |o: usize| self.world.centerline[(self.stage.idx + k + o) % n];
-            let (a, b) = ((p(4) - p(0)).normalize(), (p(8) - p(4)).normalize());
+            let p = |o: usize| at(k + o);
+            let (a, b) = ((p(4) - p(0)).normalize_or_zero(), (p(8) - p(4)).normalize_or_zero());
             let curv = a.cross(b).length() / 8.0;
             target = target.min((5.2 / curv.max(1e-4)).sqrt() + k as f32 * 0.25);
         }
+        // and pull up at the end of a point-to-point road
+        if !self.world.closed && self.stage.idx + 40 >= n {
+            target = 0.0;
+        }
         let look = 4 + (v * 0.4) as usize;
-        let c = self.world.centerline[(self.stage.idx + look) % n];
+        let c = at(look);
         let local = s.rot.inverse() * (c - s.pos);
         let steer = ((local.x + (self.clock * 1.3).sin() * d.wander).atan2(-local.z) * 3.0 + (self.clock * 2.2).sin() * d.weave).clamp(-1.0, 1.0);
         let e = target - v;
@@ -3603,6 +3609,7 @@ impl Game {
                         snow: st.snow,
                         sea: st.land.sea > 0.0,
                         open: st.open,
+                        point: st.point,
                         best: best.map(render::hud::fmt_time),
                         outline: outline.clone(),
                         map: self.stage_maps[i].clone(),
@@ -3732,7 +3739,8 @@ impl Game {
                 others: self.net.cars().iter().map(|c| { let p = c.pose().0; [p.x, p.z] }).collect(),
                 trail: self.trail.clone(),
                 free,
-                lap: self.stage.lap,
+                // (0: a point-to-point stage, run once rather than in laps)
+                lap: if self.stage.closed() { self.stage.lap } else { 0 },
                 time: self.stage.time,
                 best: self.stage.best_time(),
                 progress: self.stage.progress(),
@@ -3902,10 +3910,12 @@ impl Game {
             h.time = self.stage.time;
             h.best = self.stage.best_time();
             h.delta = self.stage.delta();
-            h.lap = self.stage.lap;
+            h.lap = if self.stage.closed() { self.stage.lap } else { 0 };
             h.progress = self.stage.progress();
             h.note = self.stage.upcoming().filter(|(_, d)| *d < 190.0).map(|(n, d)| (n.side, n.sev, n.text.clone(), d));
-            h.status = if self.muted { "MUTED".into() } else { String::new() };
+            // a point-to-point stage is over at the finish: say how to run it again
+            let done = !self.stage.closed() && !self.stage.running() && self.stage.progress() >= 1.0 && self.mode == GameMode::TimeAttack;
+            h.status = if self.muted { "MUTED".into() } else if done { "STAGE COMPLETE  \u{00b7}  ENTER TO RUN IT AGAIN".into() } else { String::new() };
             h.menu = menu;
             h.front = front;
             h.tab = tab;

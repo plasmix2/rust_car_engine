@@ -40,6 +40,9 @@ pub struct MapData {
     pub trees: Vec<[f32; 3]>,
     pub length: f32,
     pub start: usize,
+    /// the road is a loop; otherwise it runs from its start to its end, with the finish at `finish`
+    pub closed: bool,
+    pub finish: usize,
     /// bounds of the road, for "fit"
     pub lo: [f32; 2],
     pub hi: [f32; 2],
@@ -234,6 +237,8 @@ impl MapData {
             trees: w.trees.iter().map(|t| [t.pos.x, t.pos.z, 2.1 * t.scale * if t.kind == 2 { 1.35 } else { 1.0 }]).collect(),
             length: w.length,
             start: GATE_INDEX,
+            closed: w.closed,
+            finish: w.finish_index(),
             lo,
             hi,
             snow: w.snow,
@@ -261,6 +266,10 @@ impl MapData {
     /// Metres along the stage from the start gate to centreline index `i`.
     pub fn km_at(&self, i: usize) -> f32 {
         let n = self.road.len().max(1);
+        if !self.closed {
+            // behind the start line of a point-to-point stage is short of km 0, not near the end
+            return i.saturating_sub(self.start) as f32 * self.length / n as f32;
+        }
         ((i + n - self.start % n) % n) as f32 * self.length / n as f32
     }
 
@@ -273,6 +282,10 @@ impl MapData {
     /// (+1 with the stage, -1 against it). Time attack always goes with the stage.
     pub fn route(&self, from: usize, to: usize, either_way: bool) -> (usize, i32) {
         let n = self.road.len().max(1);
+        if !self.closed {
+            // a point-to-point road goes only one way round: along it, or back
+            return if to >= from { (to - from, 1) } else { (from - to, -1) };
+        }
         let fwd = (to + n - from) % n;
         if either_way && fwd > n / 2 { (n - fwd, -1) } else { (fwd, 1) }
     }
