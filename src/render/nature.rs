@@ -463,7 +463,7 @@ fn blob(mb: &mut MeshBuilder, c: Vec3, r: Vec3, sub: usize, col: [f32; 3], seed:
 /// lumpy leaf clumps, so the crown has gaps and depth instead of being one ball.
 fn broadleaf(hi: bool) -> MeshBuilder {
     let mut mb = MeshBuilder::default();
-    let c = [0.105, 0.125, 0.022];
+    let c = [0.082, 0.128, 0.030];
     let bark = [0.46, 0.43, 0.38];
     if !hi {
         trunk(&mut mb, 0.15, 0.06, 5.2, 4, bark, false);
@@ -554,7 +554,7 @@ fn rock() -> MeshBuilder {
 fn grass() -> MeshBuilder {
     let mut mb = MeshBuilder::default();
     let mut rng = Rng(0x51F1_5EED);
-    let (lo, hi) = ([0.035, 0.050, 0.012], [0.125, 0.150, 0.045]);
+    let (lo, hi) = ([0.030, 0.050, 0.014], [0.102, 0.150, 0.044]);
     for _ in 0..11 {
         let a = rng.r(0.0, 6.28);
         let base = Vec3::new(rng.r(-0.22, 0.22), -0.04, rng.r(-0.22, 0.22));

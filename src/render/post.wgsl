@@ -1,6 +1,7 @@
 @group(1) @binding(0) var hdr: texture_2d<f32>;
 @group(1) @binding(1) var bloom: texture_2d<f32>;
 @group(1) @binding(2) var post_s: sampler;
+@group(1) @binding(3) var ao_t: texture_2d<f32>;
 struct PV { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };
 
 @vertex
@@ -83,6 +84,11 @@ fn fs_post(in: PV) -> @location(0) vec4<f32> {
                 + textureSampleLevel(hdr, post_s, uv + vec2<f32>(0.0, t.y), 0.0).rgb + textureSampleLevel(hdr, post_s, uv - vec2<f32>(0.0, t.y), 0.0).rgb) * 0.25;
         c = max(c + clamp(c - bl, vec3<f32>(-0.4), vec3<f32>(0.4)) * g.screen.w, vec3<f32>(0.0));
     }
+    // ambient occlusion: the nooks and the places where things meet get less of the sky's light
+    if (g.warp_c.y > 0.0) {
+        let a = textureSampleLevel(ao_t, post_s, uv, 0.0).r;
+        c *= mix(1.0, a * a, g.warp_c.y);
+    }
     // frosted glass behind the menus: a wide disc blur, each pixel's taps turned by its own
     // random angle so 40 taps read as a smooth blur instead of 40 ghost copies
     let mb = g.sun_dir.w;
@@ -136,8 +142,16 @@ fn fs_post(in: PV) -> @location(0) vec4<f32> {
             var acc = vec3<f32>(0.0);
             var w = 1.0;
             let decay = select(0.95, 0.975, g.qual2.w > 0.5);
+            // only open sky casts rays. Sunlit leaves, gravel and paint are bright enough to pass a
+            // brightness test too, and they used to throw rays out through the forest; with the
+            // ambient occlusion's distance (60 km = sky) the test is exact, without it a much
+            // higher threshold keeps all but the brightest sky out
+            let use_depth = g.warp_c.y > 0.0;
             for (var k = 0; k < steps; k++) {
-                acc += min(textureSampleLevel(hdr, post_s, su, 0.0).rgb, vec3<f32>(6.0)) * smoothstep(1.6, 4.0, textureSampleLevel(hdr, post_s, su, 0.0).r) * w;
+                let h = textureSampleLevel(hdr, post_s, su, 0.0).rgb;
+                var open_sky = smoothstep(4.0, 8.0, h.r);
+                if (use_depth) { open_sky = smoothstep(30000.0, 55000.0, textureSampleLevel(ao_t, post_s, su, 0.0).g) * smoothstep(1.6, 4.0, h.r); }
+                acc += min(h, vec3<f32>(6.0)) * open_sky * w;
                 w *= decay;
                 su += dv;
             }
