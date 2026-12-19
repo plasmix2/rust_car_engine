@@ -523,7 +523,7 @@ fn cpu_cost() {
     let mut m = Mixer::new(&car("rally"), SR, clips(SR));
     let mut s = driving(35.0, 1.0);
     s.wheels.iter_mut().for_each(|w| w.slip_speed = 6.0);
-    let e = Env { rain: 1.0, wet: 1.0, night: 1.0, forest: 1.0, inside: 0.5, tunnel: 1.0, bridge: 1.0 };
+    let e = Env { rain: 1.0, wet: 1.0, night: 1.0, forest: 1.0, inside: 0.5, tunnel: 1.0, bridge: 1.0, water: 1.0, shore: 1.0 };
     let mut d = Director::new(&car("rally"));
     let mut b = vec![0.0; 1024];
     let n = 1000;

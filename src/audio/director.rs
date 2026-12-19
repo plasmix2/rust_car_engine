@@ -28,7 +28,7 @@ macro_rules! params {
         }
     };
 }
-params!(rpm, throttle, load, cut, boost, speed, gear, brake, abs, scrape, rough, grounded, rain, wet, night, inside, forest, tunnel, bridge, horn, master, paused);
+params!(rpm, throttle, load, cut, boost, speed, gear, brake, abs, scrape, rough, grounded, rain, wet, night, inside, forest, tunnel, bridge, water, shore, horn, master, paused);
 
 impl Params {
     /// Replace anything non-finite or out of range.
@@ -41,7 +41,7 @@ impl Params {
         for x in [
             &mut self.throttle, &mut self.load, &mut self.cut, &mut self.boost, &mut self.brake, &mut self.grounded, &mut self.rain,
             &mut self.wet, &mut self.night, &mut self.inside, &mut self.forest, &mut self.horn, &mut self.master, &mut self.paused,
-            &mut self.abs, &mut self.scrape, &mut self.tunnel, &mut self.bridge,
+            &mut self.abs, &mut self.scrape, &mut self.tunnel, &mut self.bridge, &mut self.water, &mut self.shore,
         ] {
             c(x, 0.0, 1.0);
         }
@@ -265,6 +265,8 @@ impl Director {
             forest: e.forest,
             tunnel: e.tunnel,
             bridge: e.bridge,
+            water: e.water,
+            shore: e.shore * (1.0 - e.tunnel),
             master: 1.0,
             ..Default::default()
         };

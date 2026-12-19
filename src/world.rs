@@ -1514,6 +1514,11 @@ impl World {
         None
     }
 
+    /// Distance from the open sea (0 in it or at the shore; f32::MAX with no sea).
+    pub fn sea_dist(&self, x: f32, z: f32) -> f32 {
+        self.coast.as_ref().map_or(f32::MAX, |c| (-c.place(x, z).0).max(0.0))
+    }
+
     /// Whether the stage has any water for the water renderer to drive.
     pub fn has_water(&self) -> bool {
         self.coast.is_some() || !self.water.is_empty() || !self.lakes.is_empty()

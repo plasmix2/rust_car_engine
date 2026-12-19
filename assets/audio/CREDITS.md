@@ -144,3 +144,6 @@ All from [Freesound](https://freesound.org), released under
 | `nuke/birth.ogg` | [Energy Blast](https://freesound.org/s/369516/) | Kinoton | whole |
 | `nuke/void.ogg` | [Black Hole.mp3](https://freesound.org/s/232302/) | tec_studio | 2–19 s |
 | `nuke/warp.ogg` | [Fast Warp In](https://freesound.org/s/735062/) | GammaGool | whole |
+| `sfx/splash_1.wav` | [Water Puddle Splash](https://freesound.org/s/563021/) | (Freesound, CC0 filter) | 0–2.4 s |
+| `sfx/splash_2.wav`, `sfx/water_bed_1.wav` | [16_Car driving through burst water main on Wilton Way](https://freesound.org/s/381698/) | bengomori | first 3 s / 9.5 s looped |
+| `sfx/surf_1.wav` | [Ocean Waves on Beach](https://freesound.org/s/623052/) | goochiano | 20–50 s, looped |
