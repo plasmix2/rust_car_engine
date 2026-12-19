@@ -1645,6 +1645,11 @@ impl Renderer {
         self.update_dust(s);
     }
     /// A ring on the water at (x, z), `strength` 0..1; spaced out so the 32 slots cover a few seconds.
+    /// The wave clock the GPU ocean is running on (None while the FFT waves are off).
+    pub fn wave_clock(&self) -> Option<f32> {
+        (self.has_water && self.quality.water && self.ocean_t > 0.0).then_some(self.ocean_t)
+    }
+
     pub fn add_wake(&mut self, x: f32, z: f32, strength: f32, dt: f32) {
         self.wake_acc += dt;
         if self.wake_acc < 0.12 || strength < 0.05 {
