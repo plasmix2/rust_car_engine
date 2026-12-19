@@ -127,3 +127,5 @@ cargo test --release
 ```
 
 Asset credits are in `assets/CREDITS.md` and `assets/audio/CREDITS.md`.
+
+Water: the sea, rivers and lakes use an FFT ocean on Balanced and above (Potato and Performance keep the simple water).
