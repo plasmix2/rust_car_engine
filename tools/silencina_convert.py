@@ -7,6 +7,7 @@ Authoring space: x = metres right of the centreline, h = metres above the road, 
 """
 import pickle, struct, sys, numpy as np
 import fast_simplification as fs
+import trimesh
 parts = pickle.load(open(sys.argv[1], 'rb'))
 out = sys.argv[2]
 
@@ -44,7 +45,7 @@ def cls(i, name, grp, v):
 DROP = lambda name, v: v[:, 1].max() < 0.02  # shadow planes on the ground
 
 body, wheel = [], []
-budget = {PAINT: 0.5, HEAD: 0.2, TAIL: 0.2, CHROME: 0.2, TRIM: 0.35, DARK: 0.15, CABIN: 0.035, PLATE: 1.0, AMBER: 0.2}
+budget = {PAINT: 0.5, HEAD: 0.6, TAIL: 0.2, CHROME: 0.2, TRIM: 1.0, DARK: 0.5, CABIN: 0.035, PLATE: 1.0, AMBER: 0.2}
 from collections import Counter
 cc = Counter()
 for i, (name, grp, v, f) in enumerate(parts):
@@ -58,6 +59,11 @@ for i, (name, grp, v, f) in enumerate(parts):
         if tgt < len(f):
             v, f = fs.simplify(v, f, target_reduction=1 - tgt / len(f))
     cc[c] += len(f)
+    # the source winding flips from face to face: make each part consistent and outward facing
+    tm = trimesh.Trimesh(v, f, process=True)
+    trimesh.repair.fix_winding(tm)
+    trimesh.repair.fix_inversion(tm, multibody=True)
+    v, f = np.asarray(tm.vertices), np.asarray(tm.faces)
     body.append((c, v, f))
 print('classes', dict(cc), 'total', sum(cc.values()))
 
@@ -69,7 +75,7 @@ def to_auth(v):  # model: x back (front = -x), y up, z left
 wtris = []
 for name, v, f in wheel:
     if len(f) > 400:
-        v, f = fs.simplify(v, f, target_reduction=1 - max(400, len(f) * 0.35) / len(f))
+        v, f = fs.simplify(v, f, target_reduction=1 - max(400, len(f) * 0.9) / len(f))
     t = v[f]
     r = np.hypot(t[:, :, 0], t[:, :, 1]).mean(1)
     for k, tri in enumerate(t):

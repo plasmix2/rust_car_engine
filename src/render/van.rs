@@ -117,12 +117,26 @@ fn mat(c: u8) -> Mat {
     }
 }
 
-/// One face drawn from both sides. The back copy sits 1.5 mm behind the front one, so the two
+/// One face, and with `back` its back side too (only the cabin and wheel need that: a back copy
+/// on the shell pokes through neighbouring panels as dark speckles). The back copy sits 1.5 mm behind the front one, so the two
 /// never share vertices (shared ones would average their opposite normals to nothing) or z-fight.
-fn both(k: &mut Kit, t: &[Vec3; 3], m: Mat) {
-    let s = -(t[1] - t[0]).cross(t[2] - t[0]).normalize_or_zero() * 0.0015;
-    k.tri(t[0], t[1], t[2], m);
-    k.tri(t[0] + s, t[2] + s, t[1] + s, m);
+/// With `c` the front copy is turned to face away from it (the cabin's spine, the wheel's hub),
+/// so neighbouring faces agree; the shell's winding was already made consistent when baking.
+fn both(k: &mut Kit, t: &[Vec3; 3], m: Mat, c: Option<Vec3>, back: bool) {
+    let n = (t[1] - t[0]).cross(t[2] - t[0]).normalize_or_zero();
+    let mid = (t[0] + t[1] + t[2]) / 3.0;
+    let (a, b, cc, n) = if c.is_none_or(|c| n.dot(mid - c) >= 0.0) { (t[0], t[1], t[2], n) } else { (t[0], t[2], t[1], -n) };
+    let s = -n * 0.0015;
+    k.tri(a, b, cc, m);
+    if back {
+        k.tri(a + s, cc + s, b + s, m);
+    }
+}
+
+/// The body's spine below `p`: a line along the van at mid width, a little above the sills.
+fn spine(t: &[Vec3; 3]) -> Vec3 {
+    let z = (t[0].z + t[1].z + t[2].z) / 3.0;
+    vec3(0.0, 0.85, z.clamp(0.9, 4.2))
 }
 
 fn is_cabin(c: u8) -> bool {
@@ -136,8 +150,7 @@ pub fn build_body(def: &CarDef) -> MeshBuilder {
     k.rp_shift = LIVERY_VAN;
     for (t, c) in &m.body {
         if *c < C_GLASS && !is_cabin(*c) {
-            // the model's winding is not consistent, so every face is drawn from both sides
-            both(&mut k, t, mat(*c));
+            both(&mut k, t, mat(*c), None, *c != C_PAINT);
         }
     }
     k.finish(&f.warp(), 35.0)
@@ -176,14 +189,14 @@ pub fn build_interior(def: &CarDef, lite: bool) -> MeshBuilder {
     let Some(m) = model() else { return super::van_shape::build_interior(def, lite) };
     let f = Frame::new(def);
     let mut k = Kit::new(false);
-    for (i, (t, c)) in m.body.iter().enumerate() {
+    for (t, c) in &m.body {
         if !is_cabin(*c) {
             continue;
         }
-        if lite && (i % 5 != 0 || (t[1] - t[0]).cross(t[2] - t[0]).length() < 2e-4) {
+        if lite && (t[1] - t[0]).cross(t[2] - t[0]).length() < 2e-3 {
             continue;
         }
-        both(&mut k, t, mat(*c));
+        both(&mut k, t, mat(*c), Some(spine(t)), true);
     }
     k.finish(&f.warp(), 35.0)
 }
@@ -194,7 +207,7 @@ pub fn build_wheel(def: &CarDef) -> MeshBuilder {
     let s = def.tires.radius / TYRE_R;
     let mut k = Kit::new(false);
     for (t, c) in &m.wheel {
-        both(&mut k, &[t[0] * s, t[1] * s, t[2] * s], mat(*c));
+        both(&mut k, &[t[0] * s, t[1] * s, t[2] * s], mat(*c), Some(Vec3::ZERO), true);
     }
     k.finish(&|p| p, 30.0)
 }
@@ -229,5 +242,9 @@ mod tests {
         assert!(m.body.len() > 50_000 && m.wheel.len() > 1000);
         let glass = m.body.iter().filter(|(_, c)| *c >= super::C_GLASS).count();
         assert!(glass > 100, "glass tris {glass}");
+        let def = crate::car_def::CarDef::load("assets/cars/silencina.toml").unwrap();
+        let (full, lite) = (super::build_interior(&def, false), super::build_interior(&def, true));
+        println!("interior {} lite {}", full.idx.len() / 3, lite.idx.len() / 3);
+        assert!(lite.idx.len() * 3 < full.idx.len());
     }
 }
