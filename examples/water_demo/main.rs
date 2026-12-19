@@ -26,6 +26,8 @@ mod car;
 mod truck;
 #[path = "../../src/render/supercar.rs"]
 mod supercar;
+#[path = "../../src/render/van.rs"]
+mod van;
 mod gfx;
 #[path = "../../src/render/ocean.rs"]
 mod ocean;

@@ -512,6 +512,9 @@ fn flare(k: &mut Kit, z0: f32, top: f32) {
 
 /// Outside of the car without any glass. Draw `build_glass` after it, alpha blended.
 pub fn build_body(def: &CarDef) -> MeshBuilder {
+    if def.body.style == BodyStyle::Van {
+        return super::van::build_body(def);
+    }
     if def.body.style == BodyStyle::Super {
         return super::supercar::build_body(def);
     }
@@ -822,6 +825,9 @@ fn finish_hatch(mut k: Kit, s: &Shape, def: &CarDef, rally: bool) -> MeshBuilder
 
 /// All window glass. Outside faces only, so it never blocks the view from within.
 pub fn build_glass(def: &CarDef) -> MeshBuilder {
+    if def.body.style == BodyStyle::Van {
+        return super::van::build_glass(def);
+    }
     if def.body.style == BodyStyle::Super {
         return super::supercar::build_glass(def);
     }
@@ -919,6 +925,9 @@ pub fn build_shard() -> MeshBuilder {
 
 /// Everything inside, except the steering wheel. Only drawn from the driver's seat: see `build_interior_lite`.
 pub fn build_interior(def: &CarDef) -> MeshBuilder {
+    if def.body.style == BodyStyle::Van {
+        return super::van::build_interior(def, false);
+    }
     if def.body.style == BodyStyle::Super {
         return super::supercar::build_interior(def, false);
     }
@@ -1097,6 +1106,9 @@ pub fn build_interior(def: &CarDef) -> MeshBuilder {
 /// What you see of the cabin through the windows from outside: dark linings, seats and dash, a few
 /// hundred triangles. The full interior is drawn only from the driver's seat.
 pub fn build_interior_lite(def: &CarDef) -> MeshBuilder {
+    if def.body.style == BodyStyle::Van {
+        return super::van::build_interior(def, true);
+    }
     if def.body.style == BodyStyle::Super {
         return super::supercar::build_interior(def, true);
     }
@@ -1323,6 +1335,9 @@ pub fn build_steering_wheel(_def: &CarDef) -> MeshBuilder {
 
 /// Where the steering wheel sits (body space) and how far its face tilts up, in radians.
 pub fn steering_wheel_mount(def: &CarDef) -> (Vec3, f32) {
+    if def.body.style == BodyStyle::Van {
+        return super::van::steering_wheel_mount(def);
+    }
     if def.body.style == BodyStyle::Super {
         return super::supercar::steering_wheel_mount(def);
     }
@@ -1340,6 +1355,9 @@ pub fn steering_wheel_matrix(def: &CarDef, angle: f32) -> Mat4 {
 
 /// Driver's eyes, body space. Look along -Z.
 pub fn driver_eye(def: &CarDef) -> Vec3 {
+    if def.body.style == BodyStyle::Van {
+        return super::van::driver_eye(def);
+    }
     if def.body.style == BodyStyle::Super {
         return super::supercar::driver_eye(def);
     }
@@ -1351,6 +1369,9 @@ pub fn driver_eye(def: &CarDef) -> Vec3 {
 
 /// Bonnet camera, body space.
 pub fn hood_eye(def: &CarDef) -> Vec3 {
+    if def.body.style == BodyStyle::Van {
+        return super::van::hood_eye(def);
+    }
     if def.body.style == BodyStyle::Super {
         return super::supercar::hood_eye(def);
     }
@@ -1391,7 +1412,7 @@ pub struct Flap {
 /// The mud flaps, in wheel order. Empty for cars without them.
 pub fn flap_hinges(def: &CarDef) -> Vec<Flap> {
     match def.body.style {
-        BodyStyle::Street | BodyStyle::Super => Vec::new(),
+        BodyStyle::Street | BodyStyle::Super | BodyStyle::Van => Vec::new(),
         BodyStyle::Pickup | BodyStyle::Raid | BodyStyle::Nuke => super::truck::flap_hinges(def),
         BodyStyle::Rally => {
             let wp = warp(def);

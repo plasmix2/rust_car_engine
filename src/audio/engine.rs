@@ -30,6 +30,7 @@ pub struct Tuning {
     pub shift_time: f32,
     pub gear_whine: f32,
     pub pops: f32,
+    pub wheeze: f32,
 }
 impl Tuning {
     pub fn from_car(c: &CarDef) -> Self {
@@ -47,6 +48,7 @@ impl Tuning {
             shift_time: c.drivetrain.shift_time.clamp(0.05, 0.4),
             gear_whine: sane(c.audio.gear_whine, 1.0).clamp(0.0, 3.0),
             pops: sane(c.audio.pops, 1.0).clamp(0.0, 3.0),
+            wheeze: sane(c.audio.wheeze, 0.0).clamp(0.0, 2.0),
         }
     }
 }
@@ -414,7 +416,7 @@ impl Engine {
         self.a_blow = blow;
         self.a_push = 0.16 + 0.10 * r;
         self.w_deg = 6.5 + 0.00034 * dps;
-        self.sigma = lerp(0.045, 0.22, self.idle_w) + 0.12 * self.overrun;
+        self.sigma = lerp(0.045, 0.22, self.idle_w) + 0.12 * self.overrun + 0.07 * self.t.wheeze;
         self.noise_amt = 0.08 + 0.22 * self.load + 0.10 * r;
         self.steep = 0.00024 * sr * (0.25 + 0.75 * self.load);
         let bright = clamp01(0.25 * r + 0.75 * self.load * (1.0 - 0.8 * self.overrun));
@@ -550,7 +552,7 @@ impl Engine {
 
         // --- intake ---
         let open = 0.06 + self.thr * self.thr.max(0.0).sqrt();
-        let fl = intake_flow * (1.0 + 0.8 * n0) * open;
+        let fl = intake_flow * (1.0 + (0.8 + 1.6 * self.t.wheeze) * n0) * open;
         let intake = self.in_bp[0].bp(fl) * 0.7 + self.in_bp[1].bp(fl) + self.in_bp[2].bp(fl) * 0.9;
 
         // --- block ---

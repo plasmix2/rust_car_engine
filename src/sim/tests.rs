@@ -1185,3 +1185,28 @@ fn guardrails_hold_the_car() {
     }
     assert!(tried > 5);
 }
+
+/// The Theoyota Silencina (a worn-out 2009 minivan) has to feel like one: slow, heavy, leaning.
+#[test]
+fn silencina_is_a_bad_car() {
+    let def: CarDef = toml::from_str(include_str!("../../assets/cars/silencina.toml")).expect("silencina.toml");
+    let g = FlatGround;
+    let mut v = Vehicle::new(&def, Vec3::new(0.0, def.body.cg_height, 0.0));
+    run(&mut v, &Input { handbrake: 1.0, ..Default::default() }, &g, 3.0);
+    assert!(finite(&v));
+    let inp = Input { throttle: 1.0, ..Default::default() };
+    let (mut t, mut t60) = (0.0, 0.0);
+    while v.state().speed_kmh < 100.0 && t < 40.0 {
+        v.step(DT, &inp, &g);
+        t += DT;
+        if t60 == 0.0 && v.state().speed_kmh >= 60.0 { t60 = t; }
+    }
+    { let st = v.state(); println!("silencina dbg: {:.0} km/h gear {} rpm {:.0} t {t:.1}", st.speed_kmh, st.gear, st.rpm); }
+    println!("silencina 0-60: {t60:.2} s, 0-100: {t:.2} s");
+    assert!(t > 10.5 && t < 20.0, "0-100 = {t}");
+    run(&mut v, &inp, &g, 120.0);
+    let top = v.state().speed_kmh;
+    println!("silencina top speed {top:.0} km/h");
+    assert!(top > 140.0 && top < 190.0, "top speed {top}");
+    assert!(finite(&v));
+}

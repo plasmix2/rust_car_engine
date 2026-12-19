@@ -32,7 +32,7 @@ pub struct Body {
     pub track_rear: f32,           // m
     pub size: [f32; 3],            // render box: width, height, length (m)
     pub color: [f32; 3],           // linear RGB
-    /// Which body is drawn: "rally" hatch (default), "street" hatch, "pickup" truck, "raid" truck, "super" car or "nuke" (the Doomsday).
+    /// Which body is drawn: "rally" hatch (default), "street" hatch, "pickup" truck, "raid" truck, "super" car, "van" or "nuke" (the Doomsday).
     #[serde(default)] pub style: BodyStyle,
 }
 
@@ -52,6 +52,8 @@ pub enum BodyStyle {
     Super,
     /// The Doomsday: the pickup in army drab with a warhead strapped in the bed.
     Nuke,
+    /// Family minivan with a sliding door and three rows of seats (the Theoyota Silencina).
+    Van,
 }
 impl BodyStyle {
     pub fn is_truck(self) -> bool { matches!(self, BodyStyle::Pickup | BodyStyle::Raid | BodyStyle::Nuke) }
@@ -172,10 +174,12 @@ pub struct AudioDef {
     pub gear_whine: f32,
     /// Overrun pops and bangs, 0 = none, 1 = rally car.
     pub pops: f32,
+    /// Tired, wheezy intake and uneven firing: 0 = healthy engine, 1 = a worn-out minivan V6.
+    #[serde(default)] pub wheeze: f32,
 }
 impl Default for AudioDef {
     fn default() -> Self {
-        AudioDef { sample_dir: "assets/audio".into(), engine_gain: 1.0, open_exhaust: false, gear_whine: 0.2, pops: 0.3 }
+        AudioDef { sample_dir: "assets/audio".into(), engine_gain: 1.0, open_exhaust: false, gear_whine: 0.2, pops: 0.3, wheeze: 0.0 }
     }
 }
 
