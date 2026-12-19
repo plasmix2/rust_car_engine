@@ -58,8 +58,10 @@ fn cs_ripple(@builtin(global_invocation_id) id: vec3<u32>) {
             foam += st.b.x * k * ru.dt;
         }
     }
-    // churned water stays white for a while
-    foam += min(abs(h - c.x) * 6.0, 0.5) * ru.dt * 4.0;
+    // water churned hard (moving up or down fast) turns white and stays so for a while; gentle
+    // rings spreading out do not
+    let vy = abs(h - c.x) / ru.dt;
+    foam += clamp((vy - 0.9) * 0.6, 0.0, 0.5) * ru.dt * 4.0;
     h = clamp(h, -0.5, 0.5);
     textureStore(rdst, s, vec4<f32>(h, c.x, clamp(foam, 0.0, 1.5), 0.0));
 }
