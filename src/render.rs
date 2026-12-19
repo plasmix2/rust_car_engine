@@ -37,6 +37,8 @@ mod truck;
 mod supercar;
 #[path = "render/van.rs"]
 mod van;
+#[path = "render/van_shape.rs"]
+mod van_shape;
 #[path = "render/blast.rs"]
 pub mod blast;
 #[path = "render/ocean.rs"]

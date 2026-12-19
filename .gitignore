@@ -6,3 +6,6 @@ apex_error.txt
 settings.toml
 /update/
 apex.old.exe
+
+# personal 3D models (not ours to publish): installed by hand, see src/render/van.rs
+/assets/models/*.bin

@@ -1436,6 +1436,14 @@ const TREAD_FLOOR: f32 = 0.978;
 const TREAD_SWEEP: f32 = 5.0;
 /// Gravel tyre, eight-spoke rim, brake disc and caliper. Axle along X, both faces finished.
 pub fn build_wheel(def: &CarDef) -> MeshBuilder {
+    if def.body.style == BodyStyle::Van {
+        return super::van::build_wheel(def);
+    }
+    build_wheel_generic(def)
+}
+
+/// The wheel built from code, for every car without a model of its own.
+pub(super) fn build_wheel_generic(def: &CarDef) -> MeshBuilder {
     use std::f32::consts::TAU;
     let (r, w) = (def.tires.radius, def.tires.width);
     let mut k = Kit::new(false);

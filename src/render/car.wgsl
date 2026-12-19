@@ -283,22 +283,13 @@ fn livery_super(rp: vec3<f32>, n: vec3<f32>, px: f32, paint: vec3<f32>) -> Skin 
     return o;
 }
 
-/// The minivan's paint: one plain coat with shut lines for the doors and the tailgate. rp = (x, height, metres behind the nose).
+/// The minivan's paint: one plain coat. Its panel gaps are real geometry in the model, so no painted
+/// shut lines. rp = (x, height, metres behind the nose).
 fn livery_van(rp: vec3<f32>, n: vec3<f32>, px: f32, paint: vec3<f32>) -> Skin {
-    var gap = 10.0;
-    if (abs(n.x) > 0.35 && rp.y > 0.42 && rp.y < 1.75) {
-        gap = min(abs(rp.z - 1.38), min(abs(rp.z - 2.58), abs(rp.z - 3.92)));
-        gap = max(gap, 0.42 - rp.y);
-        gap = min(gap, abs(rp.y - 0.45) + select(0.0, 1.0, rp.z < 1.38 || rp.z > 3.92));
-    }
-    if (n.z > 0.4 && rp.z > 4.9) {
-        gap = min(abs(abs(rp.x) - 0.82), abs(rp.y - 0.84));
-    }
-    if (n.y > 0.6 && rp.z < 1.4) { gap = abs(abs(rp.x) - 0.78); }
     var o: Skin;
     o.base = paint;
-    o.dirt = grime(vec3<f32>(rp.x * 0.9, rp.y * 1.33 - 0.22, rp.z * 0.72));
-    o.seam = cov(gap - 0.004, px) * clamp(0.02 / px, 0.0, 1.0);
+    o.dirt = grime(vec3<f32>(rp.x * 0.9, rp.y * 2.0 - 0.42, rp.z * 0.72)) * 0.5;
+    o.seam = 0.0;
     return o;
 }
 
