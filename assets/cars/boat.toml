@@ -4,7 +4,7 @@ price = 2500
 
 [body]
 mass = 1100.0
-inertia = [1350.0, 1500.0, 430.0]
+inertia = [4200.0, 3800.0, 900.0]
 cg_height = 0.56
 cg_to_front_axle = 1.2
 wheelbase = 2.4

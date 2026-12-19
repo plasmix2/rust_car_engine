@@ -580,6 +580,17 @@ impl Vehicle {
         self.ang += self.c.inv_inertia * (self.quat.inverse() * arm.cross(impulse));
     }
 
+    /// Add to the spin about the body's own axes (rad/s).
+    pub fn add_ang(&mut self, d: Vec3) {
+        self.ang += d;
+    }
+
+    /// Damp the spin about the body's own axes (x pitch, y yaw, z roll) by `k` per second each:
+    /// water holding a hull steady.
+    pub fn damp_ang(&mut self, k: Vec3, dt: f32) {
+        self.ang *= Vec3::new((-k.x * dt).exp(), (-k.y * dt).exp(), (-k.z * dt).exp());
+    }
+
     /// Velocity of a point on the car (world space).
     pub fn point_vel(&self, at: Vec3) -> Vec3 {
         self.vel + (self.quat * self.ang).cross(at - self.pos)
