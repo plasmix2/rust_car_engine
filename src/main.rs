@@ -15,6 +15,7 @@ mod sim;
 mod stage;
 mod update;
 mod world;
+mod float;
 mod wheel;
 mod rumble;
 mod media;
@@ -457,6 +458,7 @@ struct Game {
     rival_cool: std::collections::HashMap<net::PlayerId, f32>,
     world: World,
     vehicle: sim::Vehicle,
+    float: float::Float,
     /// the car standing in the garage, and the garage camera
     showroom: showroom::Showroom,
     /// the setup knob the garage camera was last framed for (None: free view)
@@ -790,6 +792,7 @@ impl Game {
             garage_view: None,
             garage_drag: None,
             vehicle,
+            float: float::Float::default(),
             stage,
             audio,
             window: None,
@@ -1197,7 +1200,15 @@ impl Game {
 
     /// Put the car on the line and start the chosen mode.
     /// Put the car back on the road where it left it, for a time penalty.
+    /// A ring on the water where the car is going through (at most one every 80 ms).
+    fn renderer_wake(&mut self, x: f32, z: f32, strength: f32, dt: f32) {
+        if let Some(r) = self.renderer.as_mut() {
+            r.add_wake(x, z, strength, dt);
+        }
+    }
+
     fn recover(&mut self) {
+        self.float.reset();
         if self.void.as_ref().is_some_and(|v| v.phase == VoidPhase::Drive) {
             self.void_respawn();
             return;
@@ -3297,7 +3308,13 @@ impl Game {
         while self.acc >= PHYSICS_DT && steps < 100 {
             match &self.void {
                 Some(v) => self.vehicle.step(PHYSICS_DT, &input, &v.course),
-                None => self.vehicle.step(PHYSICS_DT, &input, &self.world),
+                None => {
+                    self.vehicle.step(PHYSICS_DT, &input, &self.world);
+                    if !in_menu {
+                        let sz = self.def.body.size;
+                        self.float.step(&mut self.vehicle, &self.world, PHYSICS_DT, sz, 0.45);
+                    }
+                }
             }
             self.vehicle.collide(solids.iter());
             for r in rivals.iter_mut() {
@@ -3368,7 +3385,13 @@ impl Game {
         }
         let upright = (state.rot * Vec3::Y).y;
         // driven into the sea: the car is fished out and put back on the road
-        let swamped = state.pos.y < self.world.sea_level() - 0.2;
+        let swamped = self.float.flood > 0.97 || state.pos.y < self.world.sea_level() - 3.0 && self.world.coast.is_some();
+        // the car's wake and splash in the water
+        if let Some((_, d)) = self.world.still_water(state.pos.x, state.pos.z) {
+            if d > 0.08 && !in_menu {
+                self.renderer_wake(state.pos.x, state.pos.z, (state.vel.length() / 9.0).clamp(0.0, 1.0), dt);
+            }
+        }
         if ((upright < 0.35 && state.vel.length() < 2.0) || swamped) && !in_menu && !self.paused {
             self.damage.stuck += dt;
             if self.damage.stuck > if swamped { 2.0 } else { 3.0 } {

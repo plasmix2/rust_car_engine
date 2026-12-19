@@ -58,6 +58,10 @@ pub struct Ocean {
     pub cur: usize,
     pub disp_v: [wgpu::TextureView; 2],
     pub deriv_v: wgpu::TextureView,
+    disp_t: [wgpu::Texture; 2],
+    read_t: wgpu::Texture,
+    /// the newest displacement/foam, in a texture that stays put (for the game's bind group)
+    pub read_v: wgpu::TextureView,
     pub sky_v: wgpu::TextureView,
     sky_done: Option<usize>,
 }
@@ -380,9 +384,11 @@ impl Ocean {
         let spec_v = spec.create_view(&arr);
         let tmp_v = tmp.create_view(&arr);
         let res_v = res.create_view(&arr);
-        let small = |label: &str| device.create_texture(&wgpu::TextureDescriptor { label: Some(label), size: size3(LAYERS), mip_level_count: MIPS, sample_count: 1, dimension: wgpu::TextureDimension::D2, format: wgpu::TextureFormat::Rgba16Float, usage: U::TEXTURE_BINDING | U::STORAGE_BINDING, view_formats: &[] });
+        let small = |label: &str| device.create_texture(&wgpu::TextureDescriptor { label: Some(label), size: size3(LAYERS), mip_level_count: MIPS, sample_count: 1, dimension: wgpu::TextureDimension::D2, format: wgpu::TextureFormat::Rgba16Float, usage: U::TEXTURE_BINDING | U::STORAGE_BINDING | U::COPY_SRC, view_formats: &[] });
         let disp = [small("ocean displacement a"), small("ocean displacement b")];
         let deriv = small("ocean slopes");
+        let read_t = device.create_texture(&wgpu::TextureDescriptor { label: Some("ocean displacement read"), size: size3(LAYERS), mip_level_count: MIPS, sample_count: 1, dimension: wgpu::TextureDimension::D2, format: wgpu::TextureFormat::Rgba16Float, usage: U::TEXTURE_BINDING | U::COPY_DST, view_formats: &[] });
+        let read_v = read_t.create_view(&arr);
         let mip_view = |t: &wgpu::Texture, m: u32| t.create_view(&wgpu::TextureViewDescriptor { dimension: Some(wgpu::TextureViewDimension::D2Array), base_mip_level: m, mip_level_count: Some(1), ..Default::default() });
         let disp_v = [disp[0].create_view(&arr), disp[1].create_view(&arr)];
         let deriv_v = deriv.create_view(&arr);
@@ -446,6 +452,9 @@ impl Ocean {
             cur: 0,
             disp_v,
             deriv_v,
+            disp_t: disp,
+            read_t,
+            read_v,
             sky_v,
             sky_done: None,
         }
@@ -490,6 +499,15 @@ impl Ocean {
         }
         drop(pass);
         self.cur = k;
+    }
+
+    /// Copy the frame just made into `read_v`'s texture.
+    pub fn publish(&self, enc: &mut wgpu::CommandEncoder) {
+        for m in 0..MIPS {
+            let s = (N >> m).max(1);
+            fn at(t: &wgpu::Texture, m: u32) -> wgpu::TexelCopyTextureInfo<'_> { wgpu::TexelCopyTextureInfo { texture: t, mip_level: m, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All } }
+            enc.copy_texture_to_texture(at(&self.disp_t[self.cur], m), at(&self.read_t, m), wgpu::Extent3d { width: s, height: s, depth_or_array_layers: LAYERS });
+        }
     }
 
     /// Work out the sky panorama for a time of day (only when it changes). `scale` maps the

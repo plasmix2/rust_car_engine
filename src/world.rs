@@ -65,11 +65,13 @@ pub struct Land {
     /// how broken up the road is: 0 = a graded track, 1 = moguls, whoops, potholes and loose
     /// rocks the whole way round (a suspension test)
     pub rough: f32,
+    /// still lakes in basins away from the road (0 = none)
+    pub lakes: u8,
 }
 
 impl Default for Land {
     fn default() -> Self {
-        Land { hills: 1.0, ridged: 0.0, sea: 0.0, rough: 0.0 }
+        Land { hills: 1.0, ridged: 0.0, sea: 0.0, rough: 0.0, lakes: 0 }
     }
 }
 
@@ -235,6 +237,18 @@ impl River {
         let q = p - self.c;
         (q.dot(self.dir.perp()) - self.meander(q.dot(self.dir))).abs()
     }
+}
+
+/// A still lake in a basin dug into the land.
+#[derive(Clone, Copy, Debug)]
+pub struct Lake {
+    pub c: Vec2,
+    /// radius of the water (m)
+    pub r: f32,
+    pub level: f32,
+    /// how the bowl is turned and stretched (an ellipse of this aspect along this angle, before the wobble)
+    pub stretch: f32,
+    pub aspect: f32,
 }
 
 /// A bridge carrying the road over a river.
@@ -586,6 +600,8 @@ pub struct World {
     rail_solid: std::collections::HashMap<(i32, i32), Vec<(f32, f32, f32, f32)>>,
     /// water surface along each river: (centre, half the width across), in runs
     pub water: Vec<Vec<(Vec3, Vec3)>>,
+    /// still lakes: a flat sheet at `level` over each basin
+    pub lakes: Vec<Lake>,
     /// Centreline indices of the jump crests.
     pub jumps: Vec<usize>,
     /// 0 = dry, 1 = soaked. Wet gravel grips less.
@@ -1156,6 +1172,71 @@ impl World {
             asphalt[k] = 0.0;
             mud[k] = 0.0;
         }
+        // ---- lakes: basins dug into the land well away from the road, rivers and the sea ---------------
+        let mut lakes: Vec<Lake> = Vec::new();
+        if layout.land.lakes > 0 {
+            let at = |hs: &Vec<f32>, x: f32, z: f32| {
+                let fx = ((x + hx) / CELL).clamp(0.0, (gn - 1) as f32 - 1.001);
+                let fz = ((z + hx) / CELL).clamp(0.0, (gn - 1) as f32 - 1.001);
+                let (ix, iz) = (fx as usize, fz as usize);
+                let (u, v) = (fx - ix as f32, fz - iz as f32);
+                let (a, b) = (hs[iz * gn + ix] + (hs[iz * gn + ix + 1] - hs[iz * gn + ix]) * u, hs[(iz + 1) * gn + ix] + (hs[(iz + 1) * gn + ix + 1] - hs[(iz + 1) * gn + ix]) * u);
+                a + (b - a) * v
+            };
+            for k in 0..layout.land.lakes as i32 {
+                for attempt in 0..500 {
+                    let c = Vec2::new((hash2(k, attempt, seed ^ 0x1A4E) - 0.5) * 2.0 * (hx - 150.0), (hash2(k, attempt + 500, seed ^ 0x1A4F) - 0.5) * 2.0 * (hx - 150.0));
+                    let r = 48.0 + 38.0 * hash2(k, attempt + 900, seed ^ 0x1A50);
+                    let road = dist[(((c.y + hx) / CELL) as usize).min(gn - 1) * gn + (((c.x + hx) / CELL) as usize).min(gn - 1)];
+                    if road < r * 2.8 + 50.0 || rivers.iter().any(|rv| rv.dist(c) < r * 2.8 + 40.0) || lakes.iter().any(|l| (l.c - c).length() < l.r + r + 90.0) {
+                        continue;
+                    }
+                    let stretch = hash2(k, attempt + 1300, seed ^ 0x1A52) * 3.14;
+                    let aspect = 1.0 + 0.9 * hash2(k, attempt + 1700, seed ^ 0x1A53);
+                    // the land all round the bowl, out past the wobbly shore
+                    let ring: Vec<f32> = (0..48).map(|i| { let a = i as f32 / 48.0 * std::f32::consts::TAU; let (ex, ez) = (a.cos() * r * aspect * 1.4, a.sin() * r * 1.4); at(&heights, c.x + ex * stretch.cos() - ez * stretch.sin(), c.y + ex * stretch.sin() + ez * stretch.cos()) }).collect();
+                    let (lo, hi) = ring.iter().fold((f32::MAX, f32::MIN), |(l, h), &v| (l.min(v), h.max(v)));
+                    // flat enough that the bowl does not need cliffs, and high enough to be dry land
+                    let sea_ok = coast.as_ref().map_or(true, |_| lo > SEA_LEVEL + 6.0);
+                    if hi - lo > 8.0 || !sea_ok || lo < 3.0 {
+                        continue;
+                    }
+                    lakes.push(Lake { c, r, level: lo - 0.35, stretch, aspect });
+                    break;
+                }
+            }
+            // dig the bowls
+            for lake in &lakes {
+                let depth = 6.0;
+                let reach = lake.r * lake.aspect.max(1.0) * 1.9;
+                let (i0, i1) = ((((lake.c.x - reach + hx) / CELL).floor().max(0.0)) as usize, (((lake.c.x + reach + hx) / CELL).ceil() as usize).min(gn - 1));
+                let (j0, j1) = ((((lake.c.y - reach + hx) / CELL).floor().max(0.0)) as usize, (((lake.c.y + reach + hx) / CELL).ceil() as usize).min(gn - 1));
+                for j in j0..=j1 {
+                    for i in i0..=i1 {
+                        let (x, z) = (i as f32 * CELL - hx, j as f32 * CELL - hx);
+                        let d = (Vec2::new(x, z) - lake.c).length();
+                        if d >= reach { continue; }
+                        // an irregular shore: stretched one way, with bays and points, deepest in the middle
+                        let (ca, sa) = (lake.stretch.cos(), lake.stretch.sin());
+                        let (rx, rz) = ((x - lake.c.x) * ca + (z - lake.c.y) * sa, -(x - lake.c.x) * sa + (z - lake.c.y) * ca);
+                        let wob = 1.0 + 0.55 * (fbm(x * 0.02, z * 0.02, seed ^ 0x1A51, 3) - 0.5);
+                        let q = (rx * rx / (lake.aspect * lake.aspect) + rz * rz).sqrt() / (lake.r * wob);
+                        let idx = j * gn + i;
+                        let tgt = if q < 1.0 { lake.level - depth * (1.0 - q).powf(1.25) - 0.05 } else { lake.level };
+                        let wgt = if q < 1.0 { 1.0 } else { 1.0 - smoothstep(1.0, 1.9, q) };
+                        let mut h = heights[idx] - wgt * (heights[idx] - tgt);
+                        // a low bank all round, so the water never has a bare edge
+                        if q >= 1.0 { h = h.max(lake.level + 0.3 * (1.0 - smoothstep(1.0, 1.7, q))); }
+                        heights[idx] = h;
+                        if h < lake.level - 0.3 {
+                            surf[idx] = SURF_GRASS;
+                            grip[idx] = 0.30;
+                        }
+                    }
+                }
+            }
+        }
+
         // soften grip transitions so the tyre force does not jump (1 box-blur pass)
         let g0 = grip.clone();
         for j in 1..gn - 1 {
@@ -1166,7 +1247,7 @@ impl World {
         }
 
         // ---- 4. trees -----------------------------------------------------------------------------
-        let mut w = World { heights, surf, asphalt, mud, snow: layout.snow, grip, road_dist: dist.clone(), road_phase, centerline, closed, trees: Vec::new(), rocks: Vec::new(), solid: Default::default(), stones: Default::default(), deform: crate::deform::Deform::new(), rivers: rivers.clone(), bridges: Vec::new(), tunnels: Vec::new(), guardrails: Vec::new(), rail_solid: Default::default(), water: Vec::new(), jumps, wet: 0.0, length, coast: coast.clone(), n: gn, half: hx, cell: CELL, roads: Vec::new(), towns: Vec::new(), buildings: Vec::new() };
+        let mut w = World { heights, surf, asphalt, mud, snow: layout.snow, grip, road_dist: dist.clone(), road_phase, centerline, closed, trees: Vec::new(), rocks: Vec::new(), solid: Default::default(), stones: Default::default(), deform: crate::deform::Deform::new(), rivers: rivers.clone(), bridges: Vec::new(), tunnels: Vec::new(), guardrails: Vec::new(), rail_solid: Default::default(), water: Vec::new(), lakes: lakes.clone(), jumps, wet: 0.0, length, coast: coast.clone(), n: gn, half: hx, cell: CELL, roads: Vec::new(), towns: Vec::new(), buildings: Vec::new() };
         w.roads = spurs.into_iter().map(|s| Road { pts: s.pts, half: coastal::SPUR_HALF, kind: RoadKind::Dirt, closed: false }).collect();
         // bridge decks follow the road over the gorge, a little past each bank
         for &(st, len) in &spans {
@@ -1255,6 +1336,7 @@ impl World {
             if !occ.insert(key) { continue; }
             let h = w.height(x, z);
             if h > 95.0 { continue; }
+            if w.lakes.iter().any(|l| (Vec2::new(x, z) - l.c).length() < l.r * l.aspect.max(1.0) * 1.8 && h < l.level + 1.2) { continue; }
             // nothing grows on the beach or in the sea, and the trees thin out right by the shore
             if let Some(c) = &w.coast {
                 let d = c.place(x, z).0;
@@ -1282,7 +1364,7 @@ impl World {
             let off = (ROAD_HALF_WIDTH + 1.6 + rnd() * 13.0) * if rnd() < 0.5 { -1.0 } else { 1.0 };
             let (x, z) = (a.x - d.z * off, a.z + d.x * off);
             let k = (((z + hx) / CELL) as usize).min(gn - 1) * gn + (((x + hx) / CELL) as usize).min(gn - 1);
-            if w.road_dist[k] < ROAD_HALF_WIDTH + 1.4 || w.river_dist(x, z) < 26.0 || near_tunnel(i, TUNNEL_APPROACH) || w.height(x, z) < w.sea_level() + 0.3 { continue; }
+            if w.road_dist[k] < ROAD_HALF_WIDTH + 1.4 || w.river_dist(x, z) < 26.0 || near_tunnel(i, TUNNEL_APPROACH) || w.height(x, z) < w.sea_level() + 0.3 || w.still_water(x, z).is_some() { continue; }
             let scale = 0.35 + 0.65 * rnd() + rnd().powi(6) * 1.8;
             w.rocks.push((Vec3::new(x, w.height(x, z), z), scale, rnd() * 6.28));
         }
@@ -1414,6 +1496,27 @@ impl World {
     /// How deep the sea is here (0 on land or with no sea).
     pub fn sea_depth(&self, x: f32, z: f32) -> f32 {
         (self.sea_level() - self.height(x, z)).max(0.0)
+    }
+
+    /// Height of the still water at a point if there is some (the sea, or a lake's sheet), and
+    /// how deep it is there.
+    pub fn still_water(&self, x: f32, z: f32) -> Option<(f32, f32)> {
+        let h = self.height(x, z);
+        if self.coast.is_some() && h < SEA_LEVEL {
+            return Some((SEA_LEVEL, SEA_LEVEL - h));
+        }
+        for l in &self.lakes {
+            let d = l.level - h;
+            if d > 0.0 && (Vec2::new(x, z) - l.c).length() < l.r * l.aspect.max(1.0) * 1.6 {
+                return Some((l.level, d));
+            }
+        }
+        None
+    }
+
+    /// Whether the stage has any water for the water renderer to drive.
+    pub fn has_water(&self) -> bool {
+        self.coast.is_some() || !self.water.is_empty() || !self.lakes.is_empty()
     }
 
     /// Distance to the nearest river's centre line (f32::MAX with none).
@@ -1574,7 +1677,7 @@ impl Ground for World {
     fn drag(&self, x: f32, z: f32) -> f32 {
         let s = self.surface(x, z);
         // wading into the sea: the water holds the car back harder the deeper it gets
-        let sea = self.sea_depth(x, z);
+        let sea = self.still_water(x, z).map_or(0.0, |w| w.1);
         if sea > 0.05 && self.deck_height(x, z).is_none() {
             return SURF_DRAG[2] + 0.45 * smoothstep(0.05, 1.0, sea);
         }
@@ -1600,6 +1703,19 @@ impl Ground for World {
 
 #[cfg(test)]
 mod tests {
+    /// Point-to-point coast stages get lakes: still water sitting in a dug bowl, away from the road.
+    #[test]
+    fn lakes_hold_water_away_from_the_road() {
+        let st = crate::stages::STAGES.iter().find(|s| s.id == "bay").unwrap();
+        let w = World::generate_with(st.seed, st.layout());
+        assert!(!w.lakes.is_empty(), "no lake on the bay stage");
+        for l in &w.lakes {
+            let (lvl, d) = w.still_water(l.c.x, l.c.y).expect("water at the lake's middle");
+            assert!((lvl - l.level).abs() < 1e-3 && d > 2.0);
+            let k = (((l.c.y + w.half()) / w.grid_cell()) as usize) * w.grid_n() + ((l.c.x + w.half()) / w.grid_cell()) as usize;
+            assert!(w.road_dist[k] > l.r * 2.0, "lake too near the road");
+        }
+    }
     use super::*;
 
     /// Every stage on the menu generates a drivable road.

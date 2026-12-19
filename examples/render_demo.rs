@@ -374,6 +374,9 @@ fn main() {
                     println!("sea beside the road at --t {:.1}", (i as f32 - 12.0) * w.length / n as f32 / 22.0);
                 }
             }
+            for l in &w.lakes {
+                println!("lake at ({:.0}, {:.0}) r {:.0} m, level {:.1} m: --eye {:.0},{:.0},{:.0},{:.0},{:.1},{:.0}", l.c.x, l.c.y, l.r, l.level, l.c.x - l.r * 0.9, l.level + 38.0, l.c.y - l.r * 1.5, l.c.x, l.level, l.c.y);
+            }
             w
         }
         None => world::World::generate(7),

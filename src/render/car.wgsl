@@ -485,6 +485,131 @@ fn apply_decals(base: vec3<f32>, p: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
     return c;
 }
 
+
+// ------------------------------------------------------------------ water (FFT ocean, rivers, lakes)
+// The ocean (ocean.rs): three cascades of these patch sizes (m), each tiling on its own.
+const OCEAN_L = array<f32, 3>(233.0, 37.3, 6.93);
+
+// How much of each cascade this water gets. The open sea has all of it; lakes and rivers only the
+// short wind chop. Long waves feel the bed first, then die on the beach.
+fn ocean_amp(open: f32, depth: f32) -> vec3<f32> {
+    let a = mix(vec3<f32>(0.0, 0.07, 0.42), vec3<f32>(1.0), open);
+    let sh0 = smoothstep(0.0, 3.5, depth) * (1.0 + 0.4 * (1.0 - smoothstep(2.0, 10.0, depth)));
+    let sh1 = smoothstep(0.0, 1.2, depth);
+    let sh2 = smoothstep(0.0, 0.2, depth);
+    return a * vec3<f32>(sh0, sh1, sh2) * g.water.y;
+}
+
+struct SeaS { slope: vec2<f32>, h: f32, foam: f32 };
+
+// slopes, height and foam of the surface at p; `dx`, `dy` are the pixel's footprint (so this may be
+// called from inside a branch)
+fn ocean_view(p: vec2<f32>, amp: vec3<f32>, dx: vec2<f32>, dy: vec2<f32>) -> SeaS {
+    var o: SeaS;
+    var sx = 0.0;
+    var sz = 0.0;
+    var jxx = 1.0;
+    var jzz = 1.0;
+    var h = 0.0;
+    var foam = 0.0;
+    let fw = array<f32, 3>(1.0, 0.75, 0.25);
+    for (var c = 0; c < 3; c++) {
+        let a = amp[c];
+        if (a < 1e-4) { continue; }
+        let Lc = OCEAN_L[c];
+        let uv = p / Lc;
+        let d = textureSampleGrad(ocean_deriv, ocean_samp, uv, c, dx / Lc, dy / Lc);
+        let s = textureSampleGrad(ocean_disp, ocean_samp, uv, c, dx / Lc, dy / Lc);
+        sx += d.x * a;
+        sz += d.y * a;
+        jxx += d.z * a;
+        jzz += d.w * a;
+        h += s.y * a;
+        foam += s.w * min(a, 1.0) * min(a, 1.0) * fw[c];
+    }
+    o.slope = vec2<f32>(sx / max(jxx, 0.2), sz / max(jzz, 0.2));
+    o.h = h;
+    o.foam = clamp(foam, 0.0, 1.0);
+    return o;
+}
+
+// The car's wake: rings spreading out from where it went through, and foam where it churned.
+// Returns (slope x, slope z, foam).
+fn wake_at(p: vec2<f32>) -> vec3<f32> {
+    var sl = vec2<f32>(0.0);
+    var foam = 0.0;
+    for (var i = 0; i < 32; i++) {
+        let w = g.wake[i];
+        if (w.w <= 0.0) { continue; }
+        let rel = p - w.xy;
+        let r = length(rel);
+        let ring = 1.2 + w.z * 2.6;
+        if (r > ring + 3.0 || r < 1e-3) { continue; }
+        let k = 3.2;
+        let width = 0.7 + w.z * 0.35;
+        let u = (r - ring) / width;
+        let env = exp(-u * u) * w.w * exp(-w.z * 0.45) / (1.0 + 0.25 * r);
+        sl += rel / r * (-sin((r - ring) * k) * k * 0.05 * env);
+        foam += w.w * exp(-w.z * 0.7) * (1.0 - smoothstep(0.6, 2.4 + w.z * 0.6, r)) * 1.2;
+    }
+    return vec3<f32>(sl, clamp(foam, 0.0, 1.0));
+}
+
+// Water as the FFT ocean draws it. `depth` is how deep the water is under this point, `open` how
+// much it is the open sea (1) or a closed lake/river (0), `flow` the river's current (m/s direction).
+fn water_surface(wpos: vec3<f32>, depth: f32, open: f32, flow: vec2<f32>, V: vec3<f32>, L: vec3<f32>, sun: vec3<f32>, dx: vec2<f32>, dy: vec2<f32>) -> vec3<f32> {
+    let t = g.eye.w;
+    let q = wpos.xz;
+    let dist = length(g.eye.xyz - wpos);
+    let speed = length(flow);
+    // the current carries the chop along
+    let amp = ocean_amp(open, max(depth, 0.0));
+    let sea = ocean_view(q - flow * t * 1.6, amp, dx, dy);
+    var slope = sea.slope;
+    let wk = wake_at(q);
+    slope += wk.xy;
+    // fine ripples on still water, stretched downstream on a river
+    let fine = vec2<f32>(vnoise(q * 3.1 + vec2<f32>(t * 0.9, t * 0.5) - flow * t * 1.2) - 0.5, vnoise(q * 2.7 + vec2<f32>(9.1 - t * 0.7, t * 0.6) - flow * t * 1.2) - 0.5);
+    slope += fine * (0.05 + 0.10 * min(speed, 1.0)) * (1.0 - smoothstep(25.0, 140.0, dist));
+    let Nw = normalize(vec3<f32>(-slope.x, 1.0, -slope.y));
+    let nv = max(dot(Nw, V), 0.0);
+    let F = 0.02 + 0.98 * pow(1.0 - nv, 5.0);
+    var Rr = reflect(-V, Nw);
+    Rr.y = abs(Rr.y);
+    let night = g.wx.z;
+    // what is under the surface: the bed seen through the water (Beer-Lambert: red goes first),
+    // the sea clear and blue-green, lakes greener, rivers a little silty
+    let sigma = mix(vec3<f32>(0.46, 0.075, 0.050), vec3<f32>(0.30, 0.085, 0.075), open) * (1.0 + 0.8 * smoothstep(0.6, 2.0, speed));
+    let path = max(depth, 0.0) / max(0.15 + 0.85 * nv, 0.15);
+    let tr = exp(-sigma * min(path, 90.0));
+    let sky_l = ambient(vec3<f32>(0.0, 1.0, 0.0));
+    let bed = vec3<f32>(0.20, 0.18, 0.12) * (sun * max(L.y, 0.0) * 0.45 * exp(-sigma * depth * 1.3) + sky_l * 0.9);
+    let scat = mix(vec3<f32>(0.020, 0.085, 0.060), vec3<f32>(0.012, 0.085, 0.115), open) * (sun * max(L.y, 0.0) * 0.4 + sky_l * 1.1);
+    var col = bed * tr + scat * (1.0 - tr);
+    // light shining through the backs of waves
+    let crest = max(sea.h, 0.0);
+    let k1 = 2.2 * crest * pow(max(dot(L, -V), 0.0), 4.0) * pow(0.5 - 0.5 * dot(L, Nw), 3.0);
+    let sss = vec3<f32>(0.03, 0.17, 0.17) * (k1 + 0.30 * nv * nv) * sun * (0.25 + 0.75 * open);
+    let refl = env(Rr);
+    let rough = 0.04 + clamp(dist * 0.00022, 0.0, 0.16);
+    let spec = min(sun * ggx(Nw, V, L, rough, 0.02) * 2.0, vec3<f32>(30.0));
+    col = mix(col, refl, F) + spec + sss * (1.0 - F);
+    // foam: lace, whitecaps from the simulation, waves breaking over the shallows, the lapping
+    // edge where water meets land, the wake of the car
+    let lace = vnoise(q * 1.7 + slope * 2.0 + vec2<f32>(t * 0.2, -t * 0.12)) * 0.55 + vnoise(q * 5.3 - slope + vec2<f32>(3.0, t * 0.3)) * 0.45;
+    let caps = clamp((sea.foam * open * 1.25 - (1.0 - lace)) * 2.2, 0.0, 1.0) * smoothstep(0.02, 0.12, sea.foam * open);
+    let br = sea.h / max(depth, 0.15);
+    let surf = smoothstep(0.22, 0.42, br) * smoothstep(0.08, 0.3, depth) * open * smoothstep(0.25, 0.6, lace + 0.2);
+    let lap = 0.5 + 0.5 * sin(t * 1.3 + depth * 4.0 + lace * 3.0);
+    let shore = (1.0 - smoothstep(0.0, 0.10 + 0.40 * lap * (0.4 + open), depth)) * smoothstep(0.3, 0.65, lace);
+    let rapids = smoothstep(1.2, 2.6, speed) * smoothstep(0.45, 0.75, lace);
+    let car_foam = wk.z * smoothstep(0.2, 0.6, lace + 0.2);
+    let foam = clamp(max(max(shore, surf), max(max(caps, rapids), car_foam)), 0.0, 1.0);
+    let foam_c = vec3<f32>(0.90, 0.93, 0.94) * (sun * (max(dot(Nw, L), 0.0) * 0.8 + 0.12) + sky_l * 1.2);
+    col = mix(col, foam_c, foam * 0.92);
+    return col;
+}
+
 @fragment
 fn fs_mesh(in: MOut) -> @location(0) vec4<f32> {
     // water on our own car (not ghosts: tint.w < 0); worked out before any branching so the
@@ -634,6 +759,9 @@ fn fs_mesh(in: MOut) -> @location(0) vec4<f32> {
             col = vec3<f32>(0.75, 0.20, 0.018) * (sun * nl + amb * 0.65 + 0.12) + vec3<f32>(8.0, 1.8, 0.12) * lamp.z;
         }
         case 11: {
+          if (g.water.x > 0.5) {
+            col = water_surface(in.wpos, in.col.r, 0.0, in.col.gb * 0.9, V, L, sun, dp1.xz, dp2.xz);
+          } else {
             // river: dark water, rippling as it flows, mirroring the sky and banks
             let q = in.wpos.xz;
             let t = g.eye.w;
@@ -642,8 +770,13 @@ fn fs_mesh(in: MOut) -> @location(0) vec4<f32> {
             let fres = 0.025 + 0.975 * pow(1.0 - max(dot(Nw, V), 0.0), 5.0);
             let deep = mix(vec3<f32>(0.018, 0.036, 0.034), vec3<f32>(0.05, 0.045, 0.03), g.wx.x);
             col = deep * (sun * max(dot(Nw, L), 0.0) * 0.4 + ambient(Nw)) + env(reflect(-V, Nw)) * fres * 0.85 + min(sun * ggx(Nw, V, L, 0.07, 0.02) * 0.9, vec3<f32>(6.0));
+          }
         }
         case 15: {
+          if (g.water.x > 0.5) {
+            // closed water (a lake) is flagged in col.g
+            col = water_surface(in.wpos, in.col.r, 1.0 - in.col.g, vec2<f32>(0.0), V, L, sun, dp1.xz, dp2.xz);
+          } else {
             // open sea: long swells rolling in under a fine chop, deep blue offshore and green over
             // the sand, with surf breaking along the beach; col.r = depth of the water here
             let q = in.wpos.xz;
@@ -670,6 +803,7 @@ fn fs_mesh(in: MOut) -> @location(0) vec4<f32> {
             let foam = clamp(edge * (0.55 + 0.45 * lace) + breakers * (0.45 + 0.55 * lace), 0.0, 1.0) * (1.0 - calm);
             let froth = vec3<f32>(0.80, 0.83, 0.84) * (sun * max(L.y, 0.0) * 0.5 + ambient(vec3<f32>(0.0, 1.0, 0.0)) * 1.4) * (1.0 - 0.6 * night);
             col = mix(col, froth, foam * 0.85);
+          }
         }
         case 16: {
             // warning lamp: a slow blink, a frantic strobe once armed (cine.z), always a dim glow

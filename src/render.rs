@@ -37,6 +37,8 @@ mod truck;
 mod supercar;
 #[path = "render/blast.rs"]
 pub mod blast;
+#[path = "render/ocean.rs"]
+pub mod ocean;
 
 use geom::{Instance, MeshBuilder, Vertex};
 
@@ -117,7 +119,13 @@ struct Globals {
     tint: [f32; 4],
     /// x: the picture drawn into the hole 0..1, y: ambient occlusion strength (0: off)
     warp_c: [f32; 4],
+    /// x: FFT water on (0/1), y: wave size (wind), z: lakes on this stage
+    water: [f32; 4],
+    /// the car's wake in the water: x, z, age (s), strength; strength 0 = unused
+    wake: [[f32; 4]; WAKES],
 }
+
+pub const WAKES: usize = 32;
 
 /// Decals drawn on one car at a time.
 pub const DECALS: usize = 8;
@@ -136,6 +144,9 @@ struct GlobalsRes {
     base_view: wgpu::TextureView,
     rut_view: wgpu::TextureView,
     decal_view: wgpu::TextureView,
+    ocean_disp: wgpu::TextureView,
+    ocean_deriv: wgpu::TextureView,
+    ocean_samp: wgpu::Sampler,
 }
 
 impl GlobalsRes {
@@ -154,6 +165,9 @@ impl GlobalsRes {
                 wgpu::BindGroupEntry { binding: 6, resource: Res::TextureView(&self.base_view) },
                 wgpu::BindGroupEntry { binding: 7, resource: Res::TextureView(&self.rut_view) },
                 wgpu::BindGroupEntry { binding: 8, resource: Res::TextureView(&self.decal_view) },
+                wgpu::BindGroupEntry { binding: 9, resource: Res::TextureView(&self.ocean_disp) },
+                wgpu::BindGroupEntry { binding: 10, resource: Res::TextureView(&self.ocean_deriv) },
+                wgpu::BindGroupEntry { binding: 11, resource: Res::Sampler(&self.ocean_samp) },
             ],
         })
     }
@@ -456,6 +470,13 @@ pub struct Renderer {
     snow: f32,
     /// 1 on a stage by the sea
     sea: f32,
+    ocean: ocean::Ocean,
+    /// this stage has water (sea, rivers or lakes) for the ocean to drive
+    has_water: bool,
+    /// the car's wake: (x, z, age s, strength)
+    wakes: Vec<[f32; 4]>,
+    wake_acc: f32,
+    ocean_t: f32,
     /// half the width of the map and its grid spacing, for the shaders
     grid: (f32, f32),
     rng: u32,
@@ -714,6 +735,9 @@ impl Renderer {
                 ent(6, vf, wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: false }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false }),
                 ent(7, vf, tex2d),
                 ent(8, fr, wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D2Array, multisampled: false }),
+                ent(9, fr, wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D2Array, multisampled: false }),
+                ent(10, fr, wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D2Array, multisampled: false }),
+                ent(11, fr, filt),
             ],
         });
         let tex = |label: &str, w: u32, h: u32, format: wgpu::TextureFormat, data: &[u8]| {
@@ -757,7 +781,9 @@ impl Renderer {
             view_formats: &[],
         });
         let decal_view = decal_tex.create_view(&wgpu::TextureViewDescriptor { dimension: Some(wgpu::TextureViewDimension::D2Array), ..Default::default() });
-        let globals_res = GlobalsRes { bgl, sky_view, sky_samp, cmp_samp, ground_view, base_view, rut_view, decal_view };
+        let ocean = ocean::Ocean::new(&device, &queue);
+        let ocean_samp = device.create_sampler(&wgpu::SamplerDescriptor { label: Some("ocean sampler"), address_mode_u: wgpu::AddressMode::Repeat, address_mode_v: wgpu::AddressMode::Repeat, mag_filter: wgpu::FilterMode::Linear, min_filter: wgpu::FilterMode::Linear, mipmap_filter: wgpu::FilterMode::Linear, anisotropy_clamp: 8, ..Default::default() });
+        let globals_res = GlobalsRes { bgl, sky_view, sky_samp, cmp_samp, ground_view, base_view, rut_view, decal_view, ocean_disp: ocean.read_v.clone(), ocean_deriv: ocean.deriv_v.clone(), ocean_samp };
         let bind_groups = vec![globals_res.bind_group(&device, &globals_buf, &shadow_all), globals_res.bind_group(&device, &globals_buf, &shadow_all2)];
         let bgl = &globals_res.bgl;
         let light_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("light bgl"), entries: &[ent(0, wgpu::ShaderStages::VERTEX, uni)] });
@@ -1119,6 +1145,11 @@ impl Renderer {
             car_mud: 0.0,
             snow: world.snow as u8 as f32,
             sea: world.coast.is_some() as u8 as f32,
+            ocean,
+            has_water: world.has_water(),
+            wakes: Vec::new(),
+            wake_acc: 0.0,
+            ocean_t: 0.0,
             grid: (world.half(), world.grid_cell()),
             stones: Vec::new(),
             stone,
@@ -1606,11 +1637,28 @@ impl Renderer {
         self.last_dt = dt;
         self.update_dust(s);
     }
+    /// A ring on the water at (x, z), `strength` 0..1; spaced out so the 32 slots cover a few seconds.
+    pub fn add_wake(&mut self, x: f32, z: f32, strength: f32, dt: f32) {
+        self.wake_acc += dt;
+        if self.wake_acc < 0.12 || strength < 0.05 {
+            return;
+        }
+        self.wake_acc = 0.0;
+        if self.wakes.len() >= WAKES {
+            self.wakes.remove(0);
+        }
+        self.wakes.push([x, z, 0.0, strength]);
+    }
+
     pub fn step_effects(&mut self, s: &VehicleState) {
         let now = Instant::now();
         let dt = (now - self.last_frame).as_secs_f32();
         self.last_frame = now;
         self.last_dt = dt.clamp(1e-4, 0.1);
+        for w in self.wakes.iter_mut() {
+            w[2] += self.last_dt;
+        }
+        self.wakes.retain(|w| w[2] < 6.0);
         if dt > 0.0 && dt < 1.0 {
             self.fps += (1.0 / dt - self.fps) * (1.0 - (-dt / 0.4).exp());
             if self.scaler.update(dt, &self.quality) {
@@ -2077,6 +2125,14 @@ impl Renderer {
             warp_b,
             tint: fx.nuke.tint.extend(fx.nuke.tint_k).to_array(),
             warp_c: [fx.nuke.consume, if self.quality.ssao { AO_STRENGTH } else { 0.0 }, 0.0, 0.0],
+            water: [(self.quality.water && self.has_water) as u8 as f32, 0.55 + 0.45 * fx.rain, 0.0, 0.0],
+            wake: {
+                let mut a = [[0.0f32; 4]; WAKES];
+                for (d, w) in a.iter_mut().zip(self.wakes.iter()) {
+                    *d = *w;
+                }
+                a
+            },
         };
         let globals = if in_garage {
             // indoors: no weather, no fog, no sky; even light from above and a dark floor below
@@ -2210,6 +2266,19 @@ impl Renderer {
         }
 
         let mut enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("frame") });
+        if self.has_water && self.quality.water {
+            let dt = self.last_dt.clamp(0.0, 0.1);
+            if self.ocean_t == 0.0 {
+                // first sight of the water: let the foam build up and settle before the first frame
+                for k in 0..24 {
+                    self.ocean.step(&mut enc, &self.queue, 30.0 + k as f32 * 0.1, 0.1);
+                }
+                self.ocean_t = 32.4;
+            }
+            self.ocean_t += dt;
+            self.ocean.step(&mut enc, &self.queue, self.ocean_t, dt);
+            self.ocean.publish(&mut enc);
+        }
         let draw = |pass: &mut wgpu::RenderPass<'_>, m: &GpuMesh, inst: &wgpu::Buffer, range: std::ops::Range<u32>| {
             if range.is_empty() || m.n == 0 {
                 return;

@@ -1081,11 +1081,31 @@ pub fn build_structures(w: &World) -> MeshBuilder {
     for t in &w.tunnels {
         build_tunnel(&mut mb, t, w.snow);
     }
+    // rivers: five verts across so the depth (col.r) follows the gorge's profile; col.gb is the way the water runs
     for run in &w.water {
         for pair in run.windows(2) {
             let ((a, sa), (c, sc)) = (pair[0], pair[1]);
-            mb.quad([a - sa, c - sc, c + sc, a + sa], [Vec3::Y; 4], [0.0; 3], M_WATER);
+            // where the river reaches the sea, the sea's own sheet takes over
+            if w.coast.is_some() && a.y < w.sea_level() + 0.5 && c.y < w.sea_level() + 0.5 {
+                continue;
+            }
+            let flow = (c - a).normalize_or_zero();
+            let vert = |p: Vec3, s: Vec3, t: f32| {
+                let q = p + s * t;
+                (q, [(p.y - w.height(q.x, q.z)).clamp(-1.0, 12.0), flow.x, flow.z])
+            };
+            for k in 0..4 {
+                let (t0, t1) = (k as f32 * 0.5 - 1.0, k as f32 * 0.5 - 0.5);
+                let (p0, c0) = vert(a, sa, t0);
+                let (p1, c1) = vert(c, sc, t0);
+                let (p2, c2) = vert(c, sc, t1);
+                let (p3, c3) = vert(a, sa, t1);
+                mb.quad_c([p0, p1, p2, p3], [Vec3::Y; 4], [c0, c1, c2, c3], M_WATER);
+            }
         }
+    }
+    for l in &w.lakes {
+        build_lake(&mut mb, w, l);
     }
     if w.coast.is_some() {
         build_sea(&mut mb, w);
@@ -1098,6 +1118,25 @@ pub fn build_structures(w: &World) -> MeshBuilder {
         mb.quad([Vec3::ZERO; 4], [Vec3::Y; 4], [0.0; 3], M_PROP);
     }
     mb
+}
+
+/// A still lake: a flat sheet at its level over the basin (col.r = depth, col.g = 1 for "closed water").
+fn build_lake(mb: &mut MeshBuilder, w: &World, l: &crate::world::Lake) {
+    let step = 3.0;
+    let reach = l.r * l.aspect.max(1.0) * 1.7;
+    let n = (reach * 2.0 / step).ceil() as i32;
+    let depth = |x: f32, z: f32| l.level - w.height(x, z);
+    for j in 0..n {
+        for i in 0..n {
+            let (x, z) = (l.c.x - reach + i as f32 * step, l.c.y - reach + j as f32 * step);
+            let c = [(x, z), (x + step, z), (x + step, z + step), (x, z + step)];
+            let d = c.map(|(a, b)| depth(a, b));
+            if d.iter().all(|&v| v < -0.4) || (Vec2::new(x + step * 0.5, z + step * 0.5) - l.c).length() > reach * 0.98 {
+                continue;
+            }
+            mb.quad_c(c.map(|(a, b)| Vec3::new(a, l.level, b)), [Vec3::Y; 4], d.map(|v| [v.clamp(-3.0, 40.0), 1.0, 0.0]), M_SEA);
+        }
+    }
 }
 
 /// The open sea: a flat sheet at sea level wherever the land dips below it, finely meshed over the

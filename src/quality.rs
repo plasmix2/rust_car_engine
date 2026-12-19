@@ -31,15 +31,15 @@ impl Preset {
     }
     pub fn settings(self) -> Quality {
         match self {
-            Preset::Potato => Quality { msaa: 1, shadow_px: 1024, shadows: false, far_shadow: false, wide_pcf: false, bloom_levels: 2, shafts: false, speed_blur: false, view: 0.35, min_scale: 0.35, max_scale: 0.7, auto_scale: true, ssaa: false, soft_shadows: false, grass: 0.5, bloom_boost: false, ssao: false },
-            Preset::Performance => Quality { msaa: 1, shadow_px: 1024, shadows: true, far_shadow: false, wide_pcf: false, bloom_levels: 3, shafts: false, speed_blur: false, view: 0.6, min_scale: 0.45, max_scale: 0.8, auto_scale: true, ssaa: false, soft_shadows: false, grass: 0.5, bloom_boost: false, ssao: false },
-            Preset::Balanced => Quality { msaa: 1, shadow_px: 1024, shadows: true, far_shadow: true, wide_pcf: false, bloom_levels: 4, shafts: false, speed_blur: false, view: 0.8, min_scale: 0.5, max_scale: 1.0, auto_scale: true, ssaa: false, soft_shadows: false, grass: 0.5, bloom_boost: false, ssao: true },
-            Preset::Quality => Quality { msaa: 4, shadow_px: 2048, shadows: true, far_shadow: true, wide_pcf: true, bloom_levels: 5, shafts: true, speed_blur: true, view: 1.0, min_scale: 0.5, max_scale: 1.0, auto_scale: true, ssaa: false, soft_shadows: false, grass: 0.5, bloom_boost: false, ssao: true },
+            Preset::Potato => Quality { msaa: 1, shadow_px: 1024, shadows: false, far_shadow: false, wide_pcf: false, bloom_levels: 2, shafts: false, speed_blur: false, view: 0.35, min_scale: 0.35, max_scale: 0.7, auto_scale: true, ssaa: false, soft_shadows: false, grass: 0.5, bloom_boost: false, ssao: false, water: false },
+            Preset::Performance => Quality { msaa: 1, shadow_px: 1024, shadows: true, far_shadow: false, wide_pcf: false, bloom_levels: 3, shafts: false, speed_blur: false, view: 0.6, min_scale: 0.45, max_scale: 0.8, auto_scale: true, ssaa: false, soft_shadows: false, grass: 0.5, bloom_boost: false, ssao: false, water: false },
+            Preset::Balanced => Quality { msaa: 1, shadow_px: 1024, shadows: true, far_shadow: true, wide_pcf: false, bloom_levels: 4, shafts: false, speed_blur: false, view: 0.8, min_scale: 0.5, max_scale: 1.0, auto_scale: true, ssaa: false, soft_shadows: false, grass: 0.5, bloom_boost: false, ssao: true, water: true },
+            Preset::Quality => Quality { msaa: 4, shadow_px: 2048, shadows: true, far_shadow: true, wide_pcf: true, bloom_levels: 5, shafts: true, speed_blur: true, view: 1.0, min_scale: 0.5, max_scale: 1.0, auto_scale: true, ssaa: false, soft_shadows: false, grass: 0.5, bloom_boost: false, ssao: true, water: true },
             // the real thing: supersampled on top of MSAA, 4K soft shadows, twice the grass, and the
             // forest drawn in full detail much further out. The supersampling is the costly part
             // (1.5x per side is 2.25x the pixels), so it eases off towards native resolution when
             // the frame rate falls below about 55 and comes back when there is room again.
-            Preset::Ultra => Quality { msaa: 4, shadow_px: 4096, shadows: true, far_shadow: true, wide_pcf: true, bloom_levels: 6, shafts: true, speed_blur: true, view: 1.5, min_scale: 1.0, max_scale: 1.5, auto_scale: true, ssaa: true, soft_shadows: true, grass: 1.0, bloom_boost: true, ssao: true },
+            Preset::Ultra => Quality { msaa: 4, shadow_px: 4096, shadows: true, far_shadow: true, wide_pcf: true, bloom_levels: 6, shafts: true, speed_blur: true, view: 1.5, min_scale: 1.0, max_scale: 1.5, auto_scale: true, ssaa: true, soft_shadows: true, grass: 1.0, bloom_boost: true, ssao: true, water: true },
         }
     }
 }
@@ -73,6 +73,8 @@ pub struct Quality {
     pub bloom_boost: bool,
     /// screen-space ambient occlusion: contact shade where things meet and in nooks
     pub ssao: bool,
+    /// the FFT ocean (waves, foam, deep colour) on the sea, rivers and lakes; off: the simple procedural water
+    pub water: bool,
 }
 
 /// Steps of render resolution (fraction of the window size per side).

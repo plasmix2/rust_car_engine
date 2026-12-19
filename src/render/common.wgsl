@@ -32,6 +32,8 @@ struct Globals {
     warp_b: vec4<f32>,  // the warp bubble's radius on screen, how hard it bends, twist (radians), smear inwards
     tint: vec4<f32>,    // the picture tinted: colour to multiply by, how much
     warp_c: vec4<f32>,  // x: the picture drawn into the black hole 0..1, y: ambient occlusion strength (0 off)
+    water: vec4<f32>,   // x: FFT water on, y: wave size (wind and rain)
+    wake: array<vec4<f32>, 32>, // the car's wake: x, z, age (s), strength (0: unused)
 };
 @group(0) @binding(0) var<uniform> g: Globals;
 @group(0) @binding(1) var sky_tex: texture_2d<f32>;
@@ -42,6 +44,9 @@ struct Globals {
 @group(0) @binding(6) var base_tex: texture_2d<f32>;    // terrain height, one texel per metre
 @group(0) @binding(7) var deform_tex: texture_2d<f32>;  // tyre ruts: height, swept
 @group(0) @binding(8) var decal_tex: texture_2d_array<f32>; // pictures the player stuck on the car
+@group(0) @binding(9) var ocean_disp: texture_2d_array<f32>;  // FFT ocean: displacement xyz, foam; 3 cascades
+@group(0) @binding(10) var ocean_deriv: texture_2d_array<f32>; // slopes xz, jacobian terms
+@group(0) @binding(11) var ocean_samp: sampler;
 
 const PI: f32 = 3.14159265;
 const FOG_DENSITY: f32 = 0.0009;
