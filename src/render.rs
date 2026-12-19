@@ -37,6 +37,8 @@ mod truck;
 mod supercar;
 #[path = "render/boat.rs"]
 mod boat;
+#[path = "render/van.rs"]
+mod van;
 #[path = "render/blast.rs"]
 pub mod blast;
 #[path = "render/ocean.rs"]
@@ -67,7 +69,7 @@ const HDR: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 const SHADOW_R: [f32; 2] = [26.0, 150.0];
 const MAX_BLOOM: usize = 6;
 const HUD_MSAA: u32 = 4;
-const MAX_DUST: usize = 700;
+const MAX_DUST: usize = 2600;
 /// Most puffs of a nuclear blast drawn at once.
 const MAX_BLAST: usize = 4200;
 
@@ -478,6 +480,8 @@ pub struct Renderer {
     /// the car's wake: (x, z, age s, strength)
     wakes: Vec<[f32; 4]>,
     wake_acc: f32,
+    /// water surface level under each wheel (NEG_INFINITY: dry), set by the game each frame
+    pub wheel_water: [f32; 4],
     ocean_t: f32,
     /// half the width of the map and its grid spacing, for the shaders
     grid: (f32, f32),
@@ -737,9 +741,9 @@ impl Renderer {
                 ent(6, vf, wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: false }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false }),
                 ent(7, vf, tex2d),
                 ent(8, fr, wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D2Array, multisampled: false }),
-                ent(9, fr, wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D2Array, multisampled: false }),
+                ent(9, vf, wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D2Array, multisampled: false }),
                 ent(10, fr, wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D2Array, multisampled: false }),
-                ent(11, fr, filt),
+                ent(11, vf, filt),
             ],
         });
         let tex = |label: &str, w: u32, h: u32, format: wgpu::TextureFormat, data: &[u8]| {
@@ -1151,6 +1155,7 @@ impl Renderer {
             has_water: world.has_water(),
             wakes: Vec::new(),
             wake_acc: 0.0,
+            wheel_water: [f32::NEG_INFINITY; 4],
             ocean_t: 0.0,
             grid: (world.half(), world.grid_cell()),
             stones: Vec::new(),
@@ -1737,6 +1742,20 @@ impl Renderer {
         }
         for d in &mut self.dust {
             d.age += dt;
+            if d.seed <= -3.0 && d.seed > -5.0 {
+                // a droplet: ballistic
+                d.vel.y -= 9.8 * dt;
+                d.vel *= (-0.35 * dt).exp();
+                d.pos += d.vel * dt;
+                continue;
+            }
+            if d.seed <= -5.0 {
+                // mist: drifts up and spreads
+                d.vel *= (-1.2 * dt).exp();
+                d.vel.y += 0.35 * dt;
+                d.pos += (d.vel + Vec3::new(0.5, 0.0, 0.2)) * dt;
+                continue;
+            }
             let flame = d.seed < -1.5;
             let smoke = d.seed < 0.0 && !flame;
             d.vel *= ((if smoke { -2.8 } else { -1.6 }) * dt).exp();
@@ -1778,6 +1797,28 @@ impl Renderer {
             let throw = back * (0.12 * v + 0.45 * w.slip_speed) * (0.4 + 0.8 * b);
             let vel = s.vel * 0.45 + throw + Vec3::new(a * 2.4, 1.2 + 2.6 * d * (0.4 + 0.05 * v.min(20.0)), c * 2.4);
             self.stones.push((w.pos - Vec3::Y * (self.tire_r * 0.9) + back * self.tire_r * 0.6, vel, 0.008 + 0.018 * b * b, 0.0));
+        }
+        // spray: droplets thrown up and a mist hanging over the wake, from every wheel in the water
+        if self.quality.water {
+            let speed = s.vel.length();
+            for i in 0..4 {
+                let level = self.wheel_water[i];
+                let w = &s.wheels[i];
+                if level == f32::NEG_INFINITY || speed < 1.5 || w.pos.y - self.tire_r * 0.9 > level + 0.05 {
+                    continue;
+                }
+                let n_drops = (speed * 14.0 * dt + self.rnd()) as usize;
+                for _ in 0..n_drops.min(40) {
+                    if self.dust.len() >= MAX_DUST { break; }
+                    let (a, b, c, e) = (self.rnd() - 0.5, self.rnd(), self.rnd() - 0.5, self.rnd());
+                    let out = s.rot * Vec3::new(if i % 2 == 0 { -1.0 } else { 1.0 }, 0.0, 0.0);
+                    self.dust.push(Dust { pos: Vec3::new(w.pos.x, level + 0.03, w.pos.z) + out * 0.35, vel: s.vel * 0.35 + out * (1.5 + 3.5 * b) * (0.4 + speed * 0.05).min(2.0) + Vec3::new(a * 2.0, 1.5 + 4.5 * c.abs() * (0.4 + speed * 0.04).min(1.8), c * 2.0), age: 0.0, life: 0.6 + 0.9 * e, size: 0.012 + 0.032 * b * b, alpha: 0.85, spin: 0.0, seed: -3.0 - e.max(0.01) });
+                }
+                if self.rnd() < speed * 1.6 * dt && self.dust.len() < MAX_DUST {
+                    let (a, c, e) = (self.rnd() - 0.5, self.rnd() - 0.5, self.rnd());
+                    self.dust.push(Dust { pos: Vec3::new(w.pos.x, level + 0.1, w.pos.z), vel: s.vel * 0.25 + Vec3::new(a * 1.5, 0.6 + e, c * 1.5), age: 0.0, life: 1.4 + 1.2 * e, size: 0.35 + 0.3 * e, alpha: 0.16 + 0.1 * (speed / 20.0).min(1.0), spin: e * 6.28, seed: -5.0 - e.max(0.01) });
+                }
+            }
         }
         self.dust_acc += dt * 45.0; // up to 45 emission slots per wheel per second
         let slots = (self.dust_acc as u32).min(6);
@@ -1963,10 +2004,11 @@ impl Renderer {
         let mut out = Vec::with_capacity(order.len() * 6);
         for d in order {
             let t = d.age / d.life;
-            let size = d.size + t.sqrt() * 2.0;
+            let drop = d.seed <= -3.0 && d.seed > -5.0;
+            let size = if drop { d.size } else if d.seed <= -5.0 { d.size + t.sqrt() * 0.9 } else { d.size + t.sqrt() * 2.0 };
             // fade in, fade out, and fade right in front of the lens
             let near = ((d.pos.distance(cam.eye) - 1.5) / 3.0).clamp(0.0, 1.0);
-            let alpha = d.alpha * (t * 8.0).min(1.0) * (1.0 - t) * (1.0 - t) * near;
+            let alpha = if drop { d.alpha * (1.0 - t * t) * near.max(0.3) } else { d.alpha * (t * 8.0).min(1.0) * (1.0 - t) * (1.0 - t) * near };
             // puffs faded out at the lens, or behind it, would still be drawn (and blended) over
             // much of the screen for nothing: that was where the big dips came from when driving
             // through dust
@@ -2127,7 +2169,7 @@ impl Renderer {
             warp_b,
             tint: fx.nuke.tint.extend(fx.nuke.tint_k).to_array(),
             warp_c: [fx.nuke.consume, if self.quality.ssao { AO_STRENGTH } else { 0.0 }, 0.0, 0.0],
-            water: [(self.quality.water && self.has_water) as u8 as f32, 0.55 + 0.45 * fx.rain, 0.0, 0.0],
+            water: [(self.quality.water && self.has_water) as u8 as f32, 1.6 + 0.9 * fx.rain, 0.0, 0.0],
             wake: {
                 let mut a = [[0.0f32; 4]; WAKES];
                 for (d, w) in a.iter_mut().zip(self.wakes.iter()) {

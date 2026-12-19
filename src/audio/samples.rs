@@ -38,8 +38,14 @@ pub enum Kind {
     Snow,
     /// loop: the hiss and creak of tyres rolling on snow, under the crunches
     SnowBed,
+    /// a splash: a wheel or the nose of the car hitting water
+    Splash,
+    /// loop: tyres ploughing through water, the rush and churn
+    WaterBed,
+    /// loop: surf breaking on a beach, heard near the sea
+    Surf,
 }
-pub const KINDS: [(Kind, &str); 16] = [
+pub const KINDS: [(Kind, &str); 19] = [
     (Kind::HitLight, "hit_light"),
     (Kind::HitHeavy, "hit_heavy"),
     (Kind::Glass, "glass"),
@@ -56,6 +62,9 @@ pub const KINDS: [(Kind, &str); 16] = [
     (Kind::RainRoof, "rain_roof"),
     (Kind::Snow, "snow"),
     (Kind::SnowBed, "snow_bed"),
+    (Kind::Splash, "splash"),
+    (Kind::WaterBed, "water_bed"),
+    (Kind::Surf, "surf"),
 ];
 /// Most takes of one kind that are looked for.
 pub const MAX_TAKES: u32 = 24;
@@ -71,8 +80,8 @@ enum Bus {
 }
 fn bus(k: Kind) -> Bus {
     match k {
-        Kind::Gravel | Kind::Snow | Kind::SnowBed => Bus::Tire,
-        Kind::Thunder | Kind::ThunderFar => Bus::Amb,
+        Kind::Gravel | Kind::Snow | Kind::SnowBed | Kind::WaterBed => Bus::Tire,
+        Kind::Thunder | Kind::ThunderFar | Kind::Surf => Bus::Amb,
         Kind::Rain => Bus::Rain,
         Kind::RainRoof => Bus::Roof,
         _ => Bus::Body,
@@ -171,8 +180,8 @@ pub struct Player {
 }
 
 const SHOTS: usize = 40;
-const LOOPS: usize = 5;
-const LOOP_KINDS: [Kind; LOOPS] = [Kind::Scrape, Kind::Gravel, Kind::Rain, Kind::RainRoof, Kind::SnowBed];
+const LOOPS: usize = 7;
+const LOOP_KINDS: [Kind; LOOPS] = [Kind::Scrape, Kind::Gravel, Kind::Rain, Kind::RainRoof, Kind::SnowBed, Kind::WaterBed, Kind::Surf];
 
 impl Player {
     pub fn new(bank: Bank, sr: f32) -> Self {

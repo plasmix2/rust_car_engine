@@ -515,6 +515,9 @@ pub fn build_body(def: &CarDef) -> MeshBuilder {
     if def.body.style == BodyStyle::Boat {
         return super::boat::build_body(def);
     }
+    if def.body.style == BodyStyle::Van {
+        return super::van::build_body(def);
+    }
     if def.body.style == BodyStyle::Super {
         return super::supercar::build_body(def);
     }
@@ -828,6 +831,9 @@ pub fn build_glass(def: &CarDef) -> MeshBuilder {
     if def.body.style == BodyStyle::Boat {
         return super::boat::build_glass(def);
     }
+    if def.body.style == BodyStyle::Van {
+        return super::van::build_glass(def);
+    }
     if def.body.style == BodyStyle::Super {
         return super::supercar::build_glass(def);
     }
@@ -927,6 +933,9 @@ pub fn build_shard() -> MeshBuilder {
 pub fn build_interior(def: &CarDef) -> MeshBuilder {
     if def.body.style == BodyStyle::Boat {
         return super::boat::build_interior(def, false);
+    }
+    if def.body.style == BodyStyle::Van {
+        return super::van::build_interior(def, false);
     }
     if def.body.style == BodyStyle::Super {
         return super::supercar::build_interior(def, false);
@@ -1108,6 +1117,9 @@ pub fn build_interior(def: &CarDef) -> MeshBuilder {
 pub fn build_interior_lite(def: &CarDef) -> MeshBuilder {
     if def.body.style == BodyStyle::Boat {
         return super::boat::build_interior(def, true);
+    }
+    if def.body.style == BodyStyle::Van {
+        return super::van::build_interior(def, true);
     }
     if def.body.style == BodyStyle::Super {
         return super::supercar::build_interior(def, true);
@@ -1338,6 +1350,9 @@ pub fn steering_wheel_mount(def: &CarDef) -> (Vec3, f32) {
     if def.body.style == BodyStyle::Boat {
         return super::boat::steering_wheel_mount(def);
     }
+    if def.body.style == BodyStyle::Van {
+        return super::van::steering_wheel_mount(def);
+    }
     if def.body.style == BodyStyle::Super {
         return super::supercar::steering_wheel_mount(def);
     }
@@ -1358,6 +1373,9 @@ pub fn driver_eye(def: &CarDef) -> Vec3 {
     if def.body.style == BodyStyle::Boat {
         return super::boat::driver_eye(def);
     }
+    if def.body.style == BodyStyle::Van {
+        return super::van::driver_eye(def);
+    }
     if def.body.style == BodyStyle::Super {
         return super::supercar::driver_eye(def);
     }
@@ -1371,6 +1389,9 @@ pub fn driver_eye(def: &CarDef) -> Vec3 {
 pub fn hood_eye(def: &CarDef) -> Vec3 {
     if def.body.style == BodyStyle::Boat {
         return super::boat::hood_eye(def);
+    }
+    if def.body.style == BodyStyle::Van {
+        return super::van::hood_eye(def);
     }
     if def.body.style == BodyStyle::Super {
         return super::supercar::hood_eye(def);
@@ -1412,7 +1433,7 @@ pub struct Flap {
 /// The mud flaps, in wheel order. Empty for cars without them.
 pub fn flap_hinges(def: &CarDef) -> Vec<Flap> {
     match def.body.style {
-        BodyStyle::Street | BodyStyle::Super | BodyStyle::Boat => Vec::new(),
+        BodyStyle::Street | BodyStyle::Super | BodyStyle::Boat | BodyStyle::Van => Vec::new(),
         BodyStyle::Pickup | BodyStyle::Raid | BodyStyle::Nuke => super::truck::flap_hinges(def),
         BodyStyle::Rally => {
             let wp = warp(def);

@@ -49,9 +49,9 @@ impl Float {
             let engine = iz == 0;
             for iy in 0..NY {
                 let cabin = iy < NY - 1;
-                let air = if boat { 0.90 } else if engine { 0.18 } else if cabin { 0.62 } else { 0.30 };
+                let air = if boat { 0.30 } else if engine { 0.18 } else if cabin { 0.62 } else { 0.30 };
                 let left = if engine && !boat { air * 0.7 } else if boat { air } else { air * (1.0 - self.flood) };
-                let solid = if boat { 0.06 } else if engine { 0.12 } else { 0.03 };
+                let solid = if boat { 0.02 } else if engine { 0.12 } else { 0.03 };
                 for ix in 0..NX {
                     let local = Vec3::new(-bw * 0.5 + (ix as f32 + 0.5) * cell.x, -low + (iy as f32 + 0.5) * cell.y, -bl * 0.5 + zf * bl);
                     let p = s.pos + s.rot * local;
@@ -68,7 +68,7 @@ impl Float {
                     let va = along * v.dot(along);
                     let vc = v - va;
                     let area = cell.x * cell.y;
-                    let (along_k, lin) = if boat { (0.03, 120.0) } else { (0.25, 450.0) };
+                    let (along_k, lin) = if boat { (0.01, 30.0) } else { (0.25, 450.0) };
                     let drag = -((vc * vc.length() + va * va.length() * along_k) * 0.5 * RHO + v * lin) * area * frac / NZ as f32;
                     veh.push_at((Vec3::Y * up + drag) * dt, p);
                     if cabin && !engine && !boat {
@@ -88,9 +88,9 @@ pub fn drive_boat(veh: &mut Vehicle, w: &World, input: &Input, dt: f32, size: [f
     let s = veh.state();
     let [_, _, bl] = size;
     // the propeller is at the stern, 0.6 m under the surface line of the hull
-    let stern = s.pos + s.rot * Vec3::new(0.0, -0.45, bl * 0.5);
+    let stern = s.pos + s.rot * Vec3::new(0.0, -0.62, bl * 0.5);
     let Some((level, _)) = w.still_water(stern.x, stern.z) else { return 0.0 };
-    let bite = ((level - stern.y + 0.1) / 0.3).clamp(0.0, 1.0);
+    let bite = ((level - stern.y + 0.1) / 0.25).clamp(0.0, 1.0);
     if bite <= 0.0 {
         return 0.0;
     }
@@ -112,4 +112,52 @@ pub fn drive_boat(veh: &mut Vehicle, w: &World, input: &Input, dt: f32, size: [f
         veh.push_at(-right * side * mass * 3.5 * dt, at);
     }
     bite
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::car_def::CarDef;
+
+    fn lake_world() -> (World, Vec3, glam::Quat) {
+        let st = crate::stages::STAGES.iter().find(|s| s.id == "bay").unwrap();
+        let w = World::generate_with(st.seed, st.layout());
+        let (p, r) = w.pose_at(0);
+        let (p, r) = w.boat_pose(p, r).expect("water to launch into");
+        (w, p, r)
+    }
+
+    fn run(secs: f32, throttle: f32, steer: f32) -> (Vehicle, f32, World) {
+        let def = CarDef::load("assets/cars/boat.toml").unwrap();
+        let (w, p, r) = lake_world();
+        let mut veh = Vehicle::new(&def, p);
+        veh.place(p, r);
+        let mut f = Float::default();
+        let input = Input { throttle, steer, ..Default::default() };
+        let mut top = 0.0f32;
+        for _ in 0..(secs * 1000.0) as usize {
+            veh.step(0.001, &input, &w);
+            f.step(&mut veh, &w, 0.001, def.body.size, 0.55, true);
+            drive_boat(&mut veh, &w, &input, 0.001, def.body.size);
+            top = top.max(veh.state().vel.length());
+        }
+        (veh, top, w)
+    }
+
+    /// A boat dropped on the water floats at its waterline, does not flood, and drives and turns.
+    #[test]
+    fn boat_floats_drives_and_turns() {
+        let (veh, _, w) = run(4.0, 0.0, 0.0);
+        let s = veh.state();
+        let (level, _) = w.still_water(s.pos.x, s.pos.z).expect("still over water");
+        assert!((s.pos.y - level).abs() < 0.9, "floating at {:.2} m vs the surface at {level:.2}", s.pos.y);
+        assert!((s.rot * Vec3::Y).y > 0.9, "upright");
+        let (veh, top, _) = run(6.0, 1.0, 0.0);
+        assert!(top > 8.0, "full throttle reaches {top:.1} m/s");
+        assert!((veh.state().rot * Vec3::Y).y > 0.7, "still upright at speed");
+        let (a, _, _) = run(1.0, 1.0, 0.0);
+        let (b, _, _) = run(5.0, 1.0, 1.0);
+        let yaw = |s: &crate::common::VehicleState| (s.rot * -Vec3::Z).x.atan2((s.rot * -Vec3::Z).z);
+        assert!((yaw(&b.state()) - yaw(&a.state())).abs() > 0.5, "the rudder turns the boat");
+    }
 }

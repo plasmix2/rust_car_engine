@@ -51,6 +51,23 @@ fn vs_mesh(i: MIn) -> MOut {
         let near = smoothstep(0.10, 0.0, wp.y - low);
         wp += vec4<f32>(i.m0.xyz * sign(i.pos.x) * near * i.tint.w * 0.55, 0.0);
     }
+    // the sea, lakes and rivers heave with the FFT ocean
+    if (g.water.x > 0.5 && (mid == 15 || mid == 11)) {
+        let open = select(0.0, 1.0 - i.col.g, mid == 15);
+        let amp = ocean_amp(open, max(i.col.r, 0.0));
+        let dist = length(g.eye.xyz - wp.xyz);
+        let sp = mix(4.0, 16.0, smoothstep(300.0, 700.0, dist));
+        let fade = 1.0 - smoothstep(900.0, 4000.0, dist);
+        var dd = vec3<f32>(0.0);
+        for (var c = 0; c < 3; c++) {
+            let a = amp[c];
+            if (a < 1e-4) { continue; }
+            let Lc = OCEAN_L[c];
+            let lod = max(log2(sp * 256.0 / Lc), 0.0);
+            dd += textureSampleLevel(ocean_disp, ocean_samp, wp.xz / Lc, c, lod).xyz * a;
+        }
+        wp += vec4<f32>(dd * fade, 0.0);
+    }
     let s2 = vec3<f32>(dot(m[0].xyz, m[0].xyz), dot(m[1].xyz, m[1].xyz), dot(m[2].xyz, m[2].xyz));
     let m3 = mat3x3<f32>(m[0].xyz, m[1].xyz, m[2].xyz);
     var o: MOut;
@@ -266,11 +283,33 @@ fn livery_super(rp: vec3<f32>, n: vec3<f32>, px: f32, paint: vec3<f32>) -> Skin 
     return o;
 }
 
+/// The minivan's paint: one plain coat with shut lines for the doors and the tailgate. rp = (x, height, metres behind the nose).
+fn livery_van(rp: vec3<f32>, n: vec3<f32>, px: f32, paint: vec3<f32>) -> Skin {
+    var gap = 10.0;
+    if (abs(n.x) > 0.35 && rp.y > 0.42 && rp.y < 1.75) {
+        gap = min(abs(rp.z - 1.38), min(abs(rp.z - 2.58), abs(rp.z - 3.92)));
+        gap = max(gap, 0.42 - rp.y);
+        gap = min(gap, abs(rp.y - 0.45) + select(0.0, 1.0, rp.z < 1.38 || rp.z > 3.92));
+    }
+    if (n.z > 0.4 && rp.z > 4.9) {
+        gap = min(abs(abs(rp.x) - 0.82), abs(rp.y - 0.84));
+    }
+    if (n.y > 0.6 && rp.z < 1.4) { gap = abs(abs(rp.x) - 0.78); }
+    var o: Skin;
+    o.base = paint;
+    o.dirt = grime(vec3<f32>(rp.x * 0.9, rp.y * 1.33 - 0.22, rp.z * 0.72));
+    o.seam = cov(gap - 0.004, px) * clamp(0.02 / px, 0.0, 1.0);
+    return o;
+}
+
 /// Colour of the painted shell. rp0: reference position (+100 z: street car, +200 z: truck),
 /// n: body-space normal, px: metres per pixel.
 fn livery(rp0: vec3<f32>, n: vec3<f32>, px: f32, paint: vec3<f32>) -> Skin {
     let kind = floor((rp0.z + 50.0) / 100.0);
     let rp = rp0 - vec3<f32>(0.0, 0.0, kind * 100.0);
+    if (kind > 4.5) {
+        return livery_van(rp, n, px, paint);
+    }
     if (kind > 3.5) {
         return livery_nuke(rp, n, px, paint);
     }
@@ -599,7 +638,7 @@ fn water_surface(wpos: vec3<f32>, depth: f32, open: f32, flow: vec2<f32>, V: vec
     let lace = vnoise(q * 1.7 + slope * 2.0 + vec2<f32>(t * 0.2, -t * 0.12)) * 0.55 + vnoise(q * 5.3 - slope + vec2<f32>(3.0, t * 0.3)) * 0.45;
     let caps = clamp((sea.foam * open * 1.25 - (1.0 - lace)) * 2.2, 0.0, 1.0) * smoothstep(0.02, 0.12, sea.foam * open);
     let br = sea.h / max(depth, 0.15);
-    let surf = smoothstep(0.22, 0.42, br) * smoothstep(0.08, 0.3, depth) * open * smoothstep(0.25, 0.6, lace + 0.2);
+    let surf = smoothstep(0.35, 0.8, br) * smoothstep(0.08, 0.3, depth) * open * smoothstep(0.4, 0.7, lace + 0.1) * 0.8;
     let lap = 0.5 + 0.5 * sin(t * 1.3 + depth * 4.0 + lace * 3.0);
     let shore = (1.0 - smoothstep(0.0, 0.10 + 0.40 * lap * (0.4 + open), depth)) * smoothstep(0.3, 0.65, lace);
     let rapids = smoothstep(1.2, 2.6, speed) * smoothstep(0.45, 0.75, lace);

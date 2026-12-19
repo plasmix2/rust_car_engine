@@ -1,4 +1,6 @@
 name = "Apex Marlin (speedboat, 1100 kg)"
+# bought in the garage with prize money
+price = 2500
 
 [body]
 mass = 1100.0

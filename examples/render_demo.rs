@@ -43,6 +43,8 @@ struct Args {
     bench: u32,
     /// all four wheels spinning, for the thickest dust cloud
     spin: bool,
+    /// pretend the wheels are in water (spray)
+    splash: bool,
     car: String,
     /// draw the driving HUD
     hud: bool,
@@ -185,6 +187,11 @@ impl ApplicationHandler for App {
             let mut s = fake_state(&self.def, &self.world, 0.0);
             for i in 0..=steps {
                 s = fake_state(&self.def, &self.world, i as f32 / 60.0);
+                if self.args.splash {
+                    r.wheel_water = s.wheels.map(|w| w.pos.y);
+                    r.step_effects_dt(&s, 1.0 / 60.0);
+                    continue;
+                }
                 if self.args.spin {
                     for w in &mut s.wheels {
                         w.slip_ratio = 0.8;
@@ -280,7 +287,7 @@ impl ApplicationHandler for App {
 
 fn main() {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
-    let mut a = Args { secs: None, shot: None, t: 6.0, debug: false, controls: true, view: "chase".into(), size: (1600, 900), preset: None, bench: 0, spin: false, car: "assets/cars/rally.toml".into(), stage: None, tod: None, wet: 0.0, mud: 0.0, crash: Vec::new(), hud: true, rain: false, eye: None };
+    let mut a = Args { secs: None, shot: None, t: 6.0, debug: false, controls: true, view: "chase".into(), size: (1600, 900), preset: None, bench: 0, spin: false, splash: false, car: "assets/cars/rally.toml".into(), stage: None, tod: None, wet: 0.0, mud: 0.0, crash: Vec::new(), hud: true, rain: false, eye: None };
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
         match arg.as_str() {
@@ -308,6 +315,7 @@ fn main() {
             "--view" => a.view = it.next().unwrap_or_default(),
             "--preset" => a.preset = it.next(),
             "--spin" => a.spin = true,
+            "--splash" => a.splash = true,
             "--bench" => a.bench = it.next().and_then(|v| v.parse().ok()).unwrap_or(20),
             "--size" => {
                 if let Some(v) = it.next() {
@@ -372,6 +380,14 @@ fn main() {
                 };
                 if let Some(i) = (0..n).max_by(|a, b| wet(*a).total_cmp(&wet(*b))) {
                     println!("sea beside the road at --t {:.1}", (i as f32 - 12.0) * w.length / n as f32 / 22.0);
+                    let (a, b) = (w.centerline[i], w.centerline[(i + 1) % n]);
+                    let d = (b - a).normalize();
+                    for sgn in [-1.0f32, 1.0] {
+                        let (x, z) = (a.x - d.z * 70.0 * sgn, a.z + d.x * 70.0 * sgn);
+                        if w.sea_depth(x, z) > 1.0 {
+                            println!("sea view: --eye {:.0},{:.1},{:.0},{:.0},{:.1},{:.0}", x, w.sea_level() + 2.2, z, x - d.z * 200.0 * sgn, w.sea_level() + 3.0, z + d.x * 200.0 * sgn);
+                        }
+                    }
                 }
             }
             for l in &w.lakes {
