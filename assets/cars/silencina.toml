@@ -1,0 +1,94 @@
+name = "Theoyota Silencina (FWD minivan, 1990 kg, ~150 hp on a good day)"
+# a 2009 sienna that has seen things. bought in the garage
+price = 400
+
+[body]
+mass = 1990.0
+inertia = [3200.0, 3900.0, 950.0]   # pitch(X), yaw(Y), roll(Z)
+cg_height = 0.70
+cg_to_front_axle = 1.47
+wheelbase = 3.03
+track_front = 1.725
+track_rear = 1.72
+size = [1.99, 1.75, 5.08]
+color = [0.10, 0.004, 0.004]
+style = "van"
+
+[engine]
+# 3.5 L V6, tired: soft on top, nothing underneath
+idle_rpm = 650.0
+redline_rpm = 5800.0
+limiter_rpm = 6000.0
+inertia = 0.34
+torque_curve = [[800,215],[1500,258],[2500,264],[3500,258],[4400,262],[5200,242],[5800,205],[6000,160]]
+friction_torque = 34.0
+friction_per_krpm = 9.0
+cylinders = 6
+
+[drivetrain]
+layout = "FWD"
+gear_ratios = [3.45, 2.05, 1.42, 1.00, 0.74, 0.60]
+reverse_ratio = 3.00
+final_drive = 3.70
+efficiency = 0.84
+# a lazy automatic
+shift_time = 0.42
+clutch_max_torque = 700.0
+diff_preload = 20.0
+diff_lock_ratio = 0.05
+
+[brakes]
+max_torque_front = 2300.0
+max_torque_rear = 1000.0
+handbrake_torque = 1400.0
+
+[suspension]
+# floaty family-bus springs, no real dampers and almost no anti-roll bar: it leans like a boat
+spring_front = 31000.0
+spring_rear = 28000.0
+damper_bump_front = 1300.0
+damper_rebound_front = 1900.0
+damper_bump_rear = 1200.0
+damper_rebound_rear = 1700.0
+rest_length = 0.42
+travel = 0.30
+anti_roll_front = 5000.0
+anti_roll_rear = 1500.0
+
+[tires]
+radius = 0.355
+width = 0.235
+wheel_inertia = 1.7
+rolling_resistance = 0.014
+lat_b = 8.0
+lat_c = 1.35
+lat_d = 0.92
+lat_e = -0.5
+long_b = 11.0
+long_c = 1.40
+long_d = 1.00
+long_e = -0.3
+load_sensitivity = 0.16
+nominal_load = 4800.0
+relaxation_length = 0.55
+
+[aero]
+drag_cd = 0.36
+frontal_area = 3.05
+lift_cl = 0.05
+air_density = 1.225
+
+[steering]
+max_angle_deg = 38.0
+speed_reduction = 0.6
+reduction_speed_kmh = 160.0
+ackermann = 0.7
+rate = 2.6
+
+[audio]
+sample_dir = "assets/audio"
+engine_gain = 0.8
+open_exhaust = false
+gear_whine = 0.5
+pops = 0.0
+wheeze = 1.0

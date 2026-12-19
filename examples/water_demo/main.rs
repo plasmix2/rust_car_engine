@@ -26,6 +26,8 @@ mod car;
 mod truck;
 #[path = "../../src/render/supercar.rs"]
 mod supercar;
+#[path = "../../src/render/van.rs"]
+mod van;
 mod gfx;
 mod terrain;
 #[cfg(target_arch = "wasm32")]
