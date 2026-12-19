@@ -721,7 +721,8 @@ fn fs_mesh(in: MOut) -> @location(0) vec4<f32> {
             } else {
                 let nvw = max(dot(Nw, V), 0.0);
                 let fr = clamp(0.05 + 0.75 * pow(1.0 - nvw, 4.0), 0.0, 1.0);
-                alpha = 0.58 + 0.42 * fr;
+                // col.b: privacy glass (a van's rear windows), much darker to look through
+                alpha = mix(0.58, 0.86, in.col.b) + (1.0 - mix(0.58, 0.86, in.col.b)) * fr;
                 col = (vec3<f32>(0.006, 0.008, 0.010) * (sun * nl + amb) + env(reflect(-V, Nw)) * fr + min(sun * ggx(Nw, V, L, 0.07, 0.04), vec3<f32>(10.0))) / alpha;
                 // cracks scatter light: pale, almost opaque lines that glint in the sun
                 col = mix(col, lit, crack * 0.9);

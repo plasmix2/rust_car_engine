@@ -176,7 +176,8 @@ pub fn build_glass(def: &CarDef) -> MeshBuilder {
         let mut n = (t[1] - t[0]).cross(t[2] - t[0]).normalize_or_zero();
         let mid = (t[0] + t[1] + t[2]) / 3.0;
         let (a, b, cc) = if n.dot(mid - centre) >= 0.0 { (t[0], t[1], t[2]) } else { n = -n; (t[0], t[2], t[1]) };
-        k.tri(a, b, cc, (M_GLASS, [kind, 0.0, 0.0]));
+        let privacy = if kind == PANE_REAR_SIDE || kind == PANE_REAR { 1.0 } else { 0.0 };
+        k.tri(a, b, cc, (M_GLASS, [kind, 0.0, privacy]));
         let s = -n * 0.003;
         k.tri(a + s, cc + s, b + s, (M_GLASS, [kind, 1.0, 0.0]));
     }

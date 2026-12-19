@@ -67,6 +67,33 @@ for i, (name, grp, v, f) in enumerate(parts):
     body.append((c, v, f))
 print('classes', dict(cc), 'total', sum(cc.values()))
 
+# Paint seen through the side windows (the inner skin of the pillars and sills) reads as red
+# bars across the glass: anything painted inboard of a side window becomes dark cabin trim.
+G = 0.02
+reach = {}
+for c, v, f in body:
+    if c < 20: continue
+    for tri in v[f]:
+        m = tri.mean(0)
+        if abs(m[2]) < 0.5: continue
+        lo, hi = tri.min(0), tri.max(0)
+        for gx in range(int(lo[0] // G), int(hi[0] // G) + 1):
+            for gy in range(int(lo[1] // G), int(hi[1] // G) + 1):
+                k = (gx, gy, m[2] > 0)
+                reach[k] = min(reach.get(k, 9.0), abs(m[2]))
+kept = []
+moved = 0
+for c, v, f in body:
+    if c != PAINT:
+        kept.append((c, v, f)); continue
+    mid = v[f].mean(1)
+    inner = np.array([abs(m[2]) < reach.get((int(m[0] // G), int(m[1] // G), m[2] > 0), 0.0) - 0.015 for m in mid], bool)
+    moved += int(inner.sum())
+    if inner.any(): kept.append((CABIN_DARK, v, f[inner]))
+    kept.append((c, v, f[~inner]))
+body = kept
+print('paint behind side glass made trim:', moved)
+
 X0 = min(p[1][:, 0].min() for p in body)
 def to_auth(v):  # model: x back (front = -x), y up, z left
     return np.stack([-v[:, 2], v[:, 1], v[:, 0] - X0], 1)
