@@ -639,7 +639,7 @@ impl World {
             guardrails: Vec::new(),
             rail_solid: Default::default(),
             stones: Default::default(),
-            water: Vec::new(),
+            water: Vec::new(), lakes: Vec::new(),
             jumps: Vec::new(),
             wet: 0.0,
             length,
