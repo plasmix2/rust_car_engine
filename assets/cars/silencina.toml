@@ -7,11 +7,11 @@ mass = 1990.0
 inertia = [3200.0, 3900.0, 950.0]   # pitch(X), yaw(Y), roll(Z)
 cg_height = 0.70
 cg_to_front_axle = 1.47
-wheelbase = 3.03
+wheelbase = 3.05
 track_front = 1.725
 track_rear = 1.72
-size = [1.99, 1.75, 5.08]
-color = [0.10, 0.004, 0.004]
+size = [2.00, 1.77, 5.17]
+color = [0.16, 0.012, 0.016]
 style = "van"
 
 [engine]

@@ -30,6 +30,8 @@ mod supercar;
 mod boat;
 #[path = "../../src/render/van.rs"]
 mod van;
+#[path = "../../src/render/van_shape.rs"]
+mod van_shape;
 mod gfx;
 #[path = "../../src/render/ocean.rs"]
 mod ocean;
