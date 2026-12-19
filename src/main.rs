@@ -1207,6 +1207,17 @@ impl Game {
         }
     }
 
+    /// The pose at stage waypoint `i`; a boat starts on the water instead.
+    fn pose_for(&self, i: usize) -> (Vec3, Quat) {
+        let (p, r) = self.world.pose_at(i);
+        if self.def.body.style == crate::car_def::BodyStyle::Boat {
+            if let Some(b) = self.world.boat_pose(p, r) {
+                return b;
+            }
+        }
+        (p, r)
+    }
+
     fn recover(&mut self) {
         self.float.reset();
         if self.void.as_ref().is_some_and(|v| v.phase == VoidPhase::Drive) {
@@ -1218,7 +1229,7 @@ impl Game {
             let st = self.vehicle.state();
             self.world.nearest_road_pose(st.pos, st.rot * -Vec3::Z)
         } else {
-            self.world.pose_at(self.stage.idx)
+            self.pose_for(self.stage.idx)
         };
         self.place(p, r);
         self.damage.stuck = 0.0;
@@ -1323,7 +1334,7 @@ impl Game {
             self.banner("FAST TRAVEL IS FOR FREE ROAM", 1.6, [1.0, 0.55, 0.2, 1.0]);
             return;
         }
-        let (p, r) = self.world.pose_at(wp);
+        let (p, r) = self.pose_for(wp);
         self.place(p, r);
         self.stage.warp(wp);
         self.map.waypoint = None;
@@ -2492,7 +2503,7 @@ impl Game {
             let st = self.vehicle.state();
             self.world.nearest_road_pose(st.pos, st.rot * -Vec3::Z)
         } else {
-            self.world.pose_at(self.stage.idx)
+            self.pose_for(self.stage.idx)
         }
     }
 
@@ -3312,7 +3323,11 @@ impl Game {
                     self.vehicle.step(PHYSICS_DT, &input, &self.world);
                     if !in_menu {
                         let sz = self.def.body.size;
-                        self.float.step(&mut self.vehicle, &self.world, PHYSICS_DT, sz, 0.45);
+                        let boat = self.def.body.style == crate::car_def::BodyStyle::Boat;
+                        self.float.step(&mut self.vehicle, &self.world, PHYSICS_DT, sz, if boat { 0.55 } else { 0.45 }, boat);
+                        if boat {
+                            float::drive_boat(&mut self.vehicle, &self.world, &input, PHYSICS_DT, sz);
+                        }
                     }
                 }
             }
@@ -4061,7 +4076,7 @@ impl Game {
         }
         if let Some(at) = d.at {
             let i = (at.clamp(0.0, 0.999) * self.world.centerline.len() as f32) as usize;
-            let (p, r) = self.world.pose_at(i);
+            let (p, r) = self.pose_for(i);
             self.place(p, r);
             self.stage.idx = i;
         }

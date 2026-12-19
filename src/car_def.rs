@@ -52,6 +52,8 @@ pub enum BodyStyle {
     Super,
     /// The Doomsday: the pickup in army drab with a warhead strapped in the bed.
     Nuke,
+    /// A speedboat: floats, planes on water, launched into lakes and the sea.
+    Boat,
 }
 impl BodyStyle {
     pub fn is_truck(self) -> bool { matches!(self, BodyStyle::Pickup | BodyStyle::Raid | BodyStyle::Nuke) }

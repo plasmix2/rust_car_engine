@@ -35,6 +35,8 @@ pub mod pics;
 mod truck;
 #[path = "render/supercar.rs"]
 mod supercar;
+#[path = "render/boat.rs"]
+mod boat;
 #[path = "render/blast.rs"]
 pub mod blast;
 #[path = "render/ocean.rs"]
@@ -2175,7 +2177,8 @@ impl Renderer {
             let wh = &s.wheels[i];
             // the tyre flattens under load, so the hub sits that much lower
             let squash = if wh.on_ground { (wh.load / 180_000.0).clamp(0.0, 0.05) } else { 0.0 };
-            let m = Mat4::from_translation(wh.pos - Vec3::Y * squash) * Mat4::from_quat(s.rot) * Mat4::from_rotation_y(-wh.steer_angle) * Mat4::from_rotation_x(-wh.spin_angle);
+            let hide = if self.car_def.body.style == crate::car_def::BodyStyle::Boat { 0.0 } else { 1.0 };
+            let m = Mat4::from_translation(wh.pos - Vec3::Y * squash) * Mat4::from_quat(s.rot) * Mat4::from_rotation_y(-wh.steer_angle) * Mat4::from_rotation_x(-wh.spin_angle) * Mat4::from_scale(Vec3::splat(hide));
             let heat = if self.car_def.body.style == crate::car_def::BodyStyle::Super { self.brake_heat } else { 0.0 };
             insts[i + 1] = Instance::new(m, [1.0, 1.0, heat, squash]);
         }
