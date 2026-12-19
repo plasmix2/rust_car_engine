@@ -3387,6 +3387,10 @@ impl Game {
         // driven into the sea: the car is fished out and put back on the road
         let swamped = self.float.flood > 0.97 || state.pos.y < self.world.sea_level() - 3.0 && self.world.coast.is_some();
         // the car's wake and splash in the water
+        if let Some(r) = self.renderer.as_mut() {
+            let ww = state.wheels.map(|w| self.world.still_water(w.pos.x, w.pos.z).map_or(f32::NEG_INFINITY, |(l, _)| l));
+            r.wheel_water = ww;
+        }
         if let Some((_, d)) = self.world.still_water(state.pos.x, state.pos.z) {
             if d > 0.08 && !in_menu {
                 self.renderer_wake(state.pos.x, state.pos.z, (state.vel.length() / 9.0).clamp(0.0, 1.0), dt);
@@ -3579,6 +3583,8 @@ impl Game {
             forest: self.world.forest(state.pos.x, state.pos.z),
             tunnel: tunnel as u8 as f32,
             bridge: bridge as u8 as f32,
+            water: state.wheels.iter().filter(|w| self.world.still_water(w.pos.x, w.pos.z).is_some_and(|(l, _)| w.pos.y - 0.3 < l)).count() as f32 / 4.0,
+            shore: if self.world.coast.is_some() { (1.0 - self.world.sea_dist(state.pos.x, state.pos.z) / 260.0).clamp(0.0, 1.0) } else { 0.0 },
         };
         if let Some(a) = self.audio.as_mut() {
             a.set_horn(horn);

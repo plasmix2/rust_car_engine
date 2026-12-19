@@ -239,6 +239,7 @@ pub struct Mixer {
     rec: samples::Player,
     /// recorded-sound bookkeeping: scraping now, and each wheel's run up to its next snow crunch
     scraping: bool,
+    was_water: f32,
     snow_run: [f32; 4],
     rng: Rng,
     /// the cutscene's music and effects
@@ -283,6 +284,7 @@ impl Mixer {
             voice: voice::Voice::new(clips, sr),
             rec: samples::Player::new(samples::Bank::default(), sr),
             scraping: false,
+            was_water: 0.0,
             snow_run: [0.0; 4],
             rng: Rng::new(0x51ed),
             cine: cine::Player::new(sr),
@@ -488,6 +490,13 @@ impl Mixer {
         let rain_rec = self.rec.has(samples::Kind::Rain);
         self.rec.set_loop(samples::Kind::Rain, 1.9 * p.rain, 1.0);
         self.rec.set_loop(samples::Kind::RainRoof, 1.3 * p.rain * wi, 1.0);
+        // water: the rush of tyres ploughing through it, a splash on the way in, surf near the sea
+        self.rec.set_loop(samples::Kind::WaterBed, 1.1 * p.water * smoothstep(0.5, 8.0, p.speed), 0.8 + 0.5 * fast);
+        self.rec.set_loop(samples::Kind::Surf, 1.0 * p.shore * (1.0 - 0.55 * p.inside), 1.0);
+        if p.water > 0.2 && self.was_water < 0.2 && p.speed > 2.0 && p.paused < 0.5 {
+            self.rec.play(samples::Kind::Splash, (0.5 + 0.9 * (p.speed / 25.0).min(1.0)) * (0.6 + 0.4 * p.water), 0.0, 0.0, self.sr);
+        }
+        self.was_water = p.water;
         // snow: a bed of hiss and creak, and a crunch every so often under each wheel on snow
         let on_snow = |i: usize| p.con4[i] * (p.surf4[i].round() == 4.0) as u8 as f32;
         let snow = (0..4).map(on_snow).sum::<f32>() / 4.0;

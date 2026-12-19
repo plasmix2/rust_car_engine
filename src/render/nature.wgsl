@@ -393,12 +393,14 @@ fn vs_dust(@location(0) pos: vec3<f32>, @location(1) uva: vec4<f32>) -> DOut {
     let fwd = pow(max(dot(V, -g.sun_dir.xyz), 0.0), 4.0);
     let sh = sun_shadow(pos, vec3<f32>(0.0, 1.0, 0.0)) * cloud_shadow(pos.xz);
     let lit = g.sun_color.rgb * sh * (0.45 + 0.9 * fwd + 0.25 * uva.y) + ambient(vec3<f32>(0.0, 1.0, 0.0)) + headlight(pos, V) * 0.6;
-    let fire = uva.w < -1.5;
-    let tire_smoke = uva.w < 0.0 && !fire;
+    let spray = uva.w <= -3.0;
+    let fire = uva.w < -1.5 && uva.w > -2.5;
+    let tire_smoke = uva.w < 0.0 && !fire && !spray;
     let earth = mix(vec3<f32>(0.36, 0.295, 0.225), vec3<f32>(0.30, 0.28, 0.26), g.wx.y);
     let rubber_smoke = vec3<f32>(0.33, 0.34, 0.36) * (0.78 + 0.22 * g.wx.y);
     let flame = vec3<f32>(1.0, 0.16, 0.018) * (2.0 + 4.0 * (1.0 - uva.y));
-    o.col = apply_fog(select(select(earth, rubber_smoke, tire_smoke), flame, fire) * lit, pos);
+    let water_white = vec3<f32>(0.92, 0.96, 1.0) * (lit * 0.8 + vec3<f32>(0.10));
+    o.col = apply_fog(select(select(select(earth, rubber_smoke, tire_smoke), flame, fire) * lit, water_white, spray), pos);
     return o;
 }
 
@@ -407,7 +409,8 @@ fn fs_dust(in: DOut) -> @location(0) vec4<f32> {
     let r = length(in.uva.xy);
     let q = in.uva.xy * 1.6 + vec2<f32>(min(abs(in.uva.w), 1.0) * 37.0, min(abs(in.uva.w), 1.0) * 11.0);
     let n = vnoise(q) * 0.62 + vnoise(q * 2.03 + vec2<f32>(17.1, 9.2)) * 0.38;
-    let body = smoothstep(1.0, 0.15, r + (n - 0.5) * 0.85);
+    var body = smoothstep(1.0, 0.15, r + (n - 0.5) * 0.85);
+    if (in.uva.w <= -3.0 && in.uva.w > -5.0) { body = smoothstep(1.0, 0.55, r); }
     return vec4<f32>(in.col, clamp(body * in.uva.z * (1.0 - 0.45 * g.wx.y), 0.0, 1.0));
 }
 

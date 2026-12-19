@@ -84,6 +84,8 @@ pub struct Env {
     pub forest: f32,  // 0..1 how dense the trees are around the car
     pub tunnel: f32,  // 1 = in a tunnel (echo, no rain)
     pub bridge: f32,  // 1 = on a bridge deck (plank rumble)
+    pub water: f32,   // 0..1 how many wheels are in water
+    pub shore: f32,   // 0..1 how close the open sea is (surf)
 }
 
 /// What the car struck, for `VehicleState::impact_with` (picks the crash sound).
