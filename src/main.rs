@@ -459,6 +459,7 @@ struct Game {
     world: World,
     vehicle: sim::Vehicle,
     float: float::Float,
+    sea: render::ocean::SeaCpu,
     /// the car standing in the garage, and the garage camera
     showroom: showroom::Showroom,
     /// the setup knob the garage camera was last framed for (None: free view)
@@ -793,6 +794,7 @@ impl Game {
             garage_drag: None,
             vehicle,
             float: float::Float::default(),
+            sea: render::ocean::SeaCpu::new(),
             stage,
             audio,
             window: None,
@@ -1207,6 +1209,17 @@ impl Game {
         }
     }
 
+    /// The pose at stage waypoint `i`; a boat starts on the water instead.
+    fn pose_for(&self, i: usize) -> (Vec3, Quat) {
+        let (p, r) = self.world.pose_at(i);
+        if self.def.body.style == crate::car_def::BodyStyle::Boat {
+            if let Some(b) = self.world.boat_pose(p, r) {
+                return b;
+            }
+        }
+        (p, r)
+    }
+
     fn recover(&mut self) {
         self.float.reset();
         if self.void.as_ref().is_some_and(|v| v.phase == VoidPhase::Drive) {
@@ -1218,7 +1231,7 @@ impl Game {
             let st = self.vehicle.state();
             self.world.nearest_road_pose(st.pos, st.rot * -Vec3::Z)
         } else {
-            self.world.pose_at(self.stage.idx)
+            self.pose_for(self.stage.idx)
         };
         self.place(p, r);
         self.damage.stuck = 0.0;
@@ -1323,7 +1336,7 @@ impl Game {
             self.banner("FAST TRAVEL IS FOR FREE ROAM", 1.6, [1.0, 0.55, 0.2, 1.0]);
             return;
         }
-        let (p, r) = self.world.pose_at(wp);
+        let (p, r) = self.pose_for(wp);
         self.place(p, r);
         self.stage.warp(wp);
         self.map.waypoint = None;
@@ -2492,7 +2505,7 @@ impl Game {
             let st = self.vehicle.state();
             self.world.nearest_road_pose(st.pos, st.rot * -Vec3::Z)
         } else {
-            self.world.pose_at(self.stage.idx)
+            self.pose_for(self.stage.idx)
         }
     }
 
@@ -3305,6 +3318,23 @@ impl Game {
         let mut bumps = Vec::new();
         self.acc += dt;
         let mut steps = 0;
+        // water level under (x, z) including the waves the GPU is drawing right now
+        let wave_t = self.renderer.as_ref().and_then(|r| r.wave_clock());
+        let wind = 1.6 + 0.9 * self.rain;
+        let (world_ref, sea_ref) = (&self.world, &self.sea);
+        let surface = move |x: f32, z: f32| {
+            world_ref.still_water(x, z).map(|(l, d)| {
+                let h = match wave_t {
+                    Some(t) => {
+                        let open = if l == crate::world::SEA_LEVEL && world_ref.coast.is_some() { 1.0 } else { 0.0 };
+                        let a = render::ocean::ocean_amp(open, d);
+                        sea_ref.height(Vec2::new(x, z), t, a) * wind
+                    }
+                    None => 0.0,
+                };
+                (l + h, d)
+            })
+        };
         while self.acc >= PHYSICS_DT && steps < 100 {
             match &self.void {
                 Some(v) => self.vehicle.step(PHYSICS_DT, &input, &v.course),
@@ -3312,7 +3342,11 @@ impl Game {
                     self.vehicle.step(PHYSICS_DT, &input, &self.world);
                     if !in_menu {
                         let sz = self.def.body.size;
-                        self.float.step(&mut self.vehicle, &self.world, PHYSICS_DT, sz, 0.45);
+                        let boat = self.def.body.style == crate::car_def::BodyStyle::Boat;
+                        self.float.step(&mut self.vehicle, &surface, PHYSICS_DT, sz, if boat { 0.55 } else { 0.45 }, boat);
+                        if boat {
+                            float::drive_boat(&mut self.vehicle, &surface, &input, PHYSICS_DT, sz);
+                        }
                     }
                 }
             }
@@ -3388,7 +3422,11 @@ impl Game {
         let swamped = self.float.flood > 0.97 || state.pos.y < self.world.sea_level() - 3.0 && self.world.coast.is_some();
         // the car's wake and splash in the water
         if let Some(r) = self.renderer.as_mut() {
-            let ww = state.wheels.map(|w| self.world.still_water(w.pos.x, w.pos.z).map_or(f32::NEG_INFINITY, |(l, _)| l));
+            let (wt, wd) = (r.wave_clock(), 1.6 + 0.9 * self.rain);
+            let ww = state.wheels.map(|w| self.world.still_water(w.pos.x, w.pos.z).map_or(f32::NEG_INFINITY, |(l, d)| match wt {
+                Some(t) => l + self.sea.height(Vec2::new(w.pos.x, w.pos.z), t, render::ocean::ocean_amp(if l == crate::world::SEA_LEVEL && self.world.coast.is_some() { 1.0 } else { 0.0 }, d)) * wd,
+                None => l,
+            }));
             r.wheel_water = ww;
         }
         if let Some((_, d)) = self.world.still_water(state.pos.x, state.pos.z) {
@@ -4067,7 +4105,7 @@ impl Game {
         }
         if let Some(at) = d.at {
             let i = (at.clamp(0.0, 0.999) * self.world.centerline.len() as f32) as usize;
-            let (p, r) = self.world.pose_at(i);
+            let (p, r) = self.pose_for(i);
             self.place(p, r);
             self.stage.idx = i;
         }

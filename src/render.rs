@@ -35,6 +35,8 @@ pub mod pics;
 mod truck;
 #[path = "render/supercar.rs"]
 mod supercar;
+#[path = "render/boat.rs"]
+mod boat;
 #[path = "render/van.rs"]
 mod van;
 #[path = "render/van_shape.rs"]
@@ -1645,6 +1647,11 @@ impl Renderer {
         self.update_dust(s);
     }
     /// A ring on the water at (x, z), `strength` 0..1; spaced out so the 32 slots cover a few seconds.
+    /// The wave clock the GPU ocean is running on (None while the FFT waves are off).
+    pub fn wave_clock(&self) -> Option<f32> {
+        (self.has_water && self.quality.water && self.ocean_t > 0.0).then_some(self.ocean_t)
+    }
+
     pub fn add_wake(&mut self, x: f32, z: f32, strength: f32, dt: f32) {
         self.wake_acc += dt;
         if self.wake_acc < 0.12 || strength < 0.05 {
@@ -2219,7 +2226,8 @@ impl Renderer {
             let wh = &s.wheels[i];
             // the tyre flattens under load, so the hub sits that much lower
             let squash = if wh.on_ground { (wh.load / 180_000.0).clamp(0.0, 0.05) } else { 0.0 };
-            let m = Mat4::from_translation(wh.pos - Vec3::Y * squash) * Mat4::from_quat(s.rot) * Mat4::from_rotation_y(-wh.steer_angle) * Mat4::from_rotation_x(-wh.spin_angle);
+            let hide = if self.car_def.body.style == crate::car_def::BodyStyle::Boat { 0.0 } else { 1.0 };
+            let m = Mat4::from_translation(wh.pos - Vec3::Y * squash) * Mat4::from_quat(s.rot) * Mat4::from_rotation_y(-wh.steer_angle) * Mat4::from_rotation_x(-wh.spin_angle) * Mat4::from_scale(Vec3::splat(hide));
             let heat = if self.car_def.body.style == crate::car_def::BodyStyle::Super { self.brake_heat } else { 0.0 };
             insts[i + 1] = Instance::new(m, [1.0, 1.0, heat, squash]);
         }

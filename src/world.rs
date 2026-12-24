@@ -1514,6 +1514,26 @@ impl World {
         None
     }
 
+    /// Where a boat starts, for a stage whose road start is at `p` facing `rot`: afloat on the sea
+    /// off the road, or else on the nearest lake. None when the stage has no water to launch into.
+    pub fn boat_pose(&self, p: Vec3, rot: Quat) -> Option<(Vec3, Quat)> {
+        if self.coast.is_some() {
+            let right = rot * Vec3::X;
+            for k in 1..60 {
+                for sgn in [1.0f32, -1.0] {
+                    let q = p + right * sgn * (k as f32 * 8.0);
+                    if let Some((l, d)) = self.still_water(q.x, q.z) {
+                        if d > 3.5 {
+                            return Some((Vec3::new(q.x, l + 0.5, q.z), rot));
+                        }
+                    }
+                }
+            }
+        }
+        let l = self.lakes.iter().min_by(|a, b| (a.c - Vec2::new(p.x, p.z)).length().total_cmp(&(b.c - Vec2::new(p.x, p.z)).length()))?;
+        Some((Vec3::new(l.c.x, l.level + 0.5, l.c.y), rot))
+    }
+
     /// Distance from the open sea (0 in it or at the shore; f32::MAX with no sea).
     pub fn sea_dist(&self, x: f32, z: f32) -> f32 {
         self.coast.as_ref().map_or(f32::MAX, |c| (-c.place(x, z).0).max(0.0))

@@ -52,6 +52,8 @@ pub enum BodyStyle {
     Super,
     /// The Doomsday: the pickup in army drab with a warhead strapped in the bed.
     Nuke,
+    /// A speedboat: floats, planes on water, launched into lakes and the sea.
+    Boat,
     /// Family minivan with a sliding door and three rows of seats (the Theoyota Silencina).
     Van,
 }
