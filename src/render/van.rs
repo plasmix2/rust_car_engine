@@ -34,6 +34,7 @@ const C_RUBBER: u8 = 8;
 const C_RIM: u8 = 9;
 const C_PLATE: u8 = 10;
 const C_AMBER: u8 = 11;
+const C_MIRROR: u8 = 12;
 const C_GLASS: u8 = 20;
 
 struct Model {
@@ -109,8 +110,10 @@ fn mat(c: u8) -> Mat {
         C_CHROME => (M_RIM, [0.62, 0.62, 0.64]),
         C_TRIM => BLACK,
         C_PLATE => WHITE,
-        C_CABIN => (M_CABIN, [0.10, 0.096, 0.09]),
-        C_CABIN_DARK => (M_CABIN, [0.03, 0.03, 0.032]),
+        // mirror glass: material 17 shows the live view behind the car (see the mirror pass)
+        C_MIRROR => (17.0, [0.78, 0.86, 0.92]),
+        C_CABIN => (M_CABIN, [0.17, 0.162, 0.15]),
+        C_CABIN_DARK => (M_CABIN, [0.05, 0.05, 0.052]),
         C_RUBBER => (M_TIRE, [0.020, 0.019, 0.018]),
         C_RIM => (M_RIM, [0.70, 0.70, 0.70]),
         _ => DARK,
@@ -198,6 +201,16 @@ pub fn build_interior(def: &CarDef, lite: bool) -> MeshBuilder {
             continue;
         }
         both(&mut k, t, mat(*c), Some(spine(t)), true);
+    }
+    if !lite {
+        // from the driver's seat the shell is seen from inside: the roof lining, pillars and door
+        // skins, as a pale trim face 4 mm in from the paint (the outside is drawn one-sided)
+        for (t, c) in &m.body {
+            if *c == C_PAINT {
+                let s = -(t[1] - t[0]).cross(t[2] - t[0]).normalize_or_zero() * 0.004;
+                k.tri(t[0] + s, t[2] + s, t[1] + s, (M_CABIN, [0.30, 0.29, 0.27]));
+            }
+        }
     }
     k.finish(&f.warp(), 35.0)
 }

@@ -851,10 +851,12 @@ fn fs_mesh(in: MOut) -> @location(0) vec4<f32> {
             let wet_v = max(dot(wet_n, V), 0.0);
             let wet_r = reflect(-V, wet_n);
             let fres = 0.06 + 0.90 * pow(1.0 - wet_v, 5.0);
-            let reflected = env(wet_r);
+            let reflected = mirror_view(in.wpos, wet_r, env(wet_r));
             let glass_tint = in.col.rgb;
             let highlight = min(sun * ggx(wet_n, V, L, 0.075, 0.92) * 1.2, vec3<f32>(8.0));
-            col = mix(glass_tint * (amb * 0.22 + vec3<f32>(0.025, 0.032, 0.040)), reflected * glass_tint, 0.28 + 0.70 * fres) + highlight;
+            // a silvered mirror reflects almost everything, whatever the angle
+            let silver = select(0.28 + 0.70 * fres, 0.9, g.mirror.x > 0.5);
+            col = mix(glass_tint * (amb * 0.22 + vec3<f32>(0.025, 0.032, 0.040)), reflected * glass_tint, silver) + highlight;
         }
         case 13: {
             // garage floor and walls: soft shade under the car, and a glossy floor that mirrors

@@ -11,13 +11,15 @@ import trimesh
 parts = pickle.load(open(sys.argv[1], 'rb'))
 out = sys.argv[2]
 
-PAINT, HEAD, TAIL, CHROME, TRIM, DARK, CABIN, CABIN_DARK, RUBBER, RIM, PLATE, AMBER = range(12)
+PAINT, HEAD, TAIL, CHROME, TRIM, DARK, CABIN, CABIN_DARK, RUBBER, RIM, PLATE, AMBER, MIRROR = range(13)
 GLASS = 20  # + kind: 0 screen, 1 front side, 2 rear side, 3 rear
 
 def cls(i, name, grp, v):
     lo, hi = v.min(0), v.max(0)
     p = name.split('_')
     part = p[1] if len(p) > 2 and p[0] == '' else ''
+    # mirror glass: the door mirrors' flat face (87940 ..._24_) and the rear-view mirror (87810)
+    if part == '87810' or (part == '87940' and p[3] == '24'): return MIRROR
     if grp in ('qiandadeng', 'deng2') or part in ('81110',) and grp != 'qianke.001': return HEAD
     if grp == 'buqiandeng' or part == '81210': return HEAD
     if grp in ('houchedeng', 'houdeng-bu') or part in ('81550', '81580'): return TAIL
@@ -45,7 +47,7 @@ def cls(i, name, grp, v):
 DROP = lambda name, v: v[:, 1].max() < 0.02  # shadow planes on the ground
 
 body, wheel = [], []
-budget = {PAINT: 0.5, HEAD: 0.6, TAIL: 0.2, CHROME: 0.2, TRIM: 1.0, DARK: 0.5, CABIN: 0.035, PLATE: 1.0, AMBER: 0.2}
+budget = {PAINT: 1.0, HEAD: 0.6, TAIL: 0.6, CHROME: 0.6, TRIM: 1.0, DARK: 0.5, CABIN: 0.5, MIRROR: 1.0, PLATE: 1.0, AMBER: 0.2}
 from collections import Counter
 cc = Counter()
 for i, (name, grp, v, f) in enumerate(parts):
@@ -92,6 +94,32 @@ for c, v, f in body:
     if inner.any(): kept.append((CABIN_DARK, v, f[inner]))
     kept.append((c, v, f[~inner]))
 body = kept
+
+# Side windows are modelled as thick panes (and some as two overlapping sheets): every layer
+# drawn as see-through glass stacks into bars. Keep only the outermost skin of each side window.
+outer = {}
+for c, v, f in body:
+    if c < 20: continue
+    for m in v[f].mean(1):
+        if abs(m[2]) < 0.5: continue
+        k = (int(m[0] // G), int(m[1] // G), m[2] > 0)
+        outer[k] = max(outer.get(k, 0.0), abs(m[2]))
+kept, dropped = [], 0
+for c, v, f in body:
+    if c < 20:
+        kept.append((c, v, f)); continue
+    mid = v[f].mean(1)
+    tri = v[f]
+    n = np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0])
+    n /= np.maximum(np.linalg.norm(n, axis=1, keepdims=True), 1e-12)
+    side = np.abs(mid[:, 2]) >= 0.5
+    deep = np.array([abs(m[2]) < outer.get((int(m[0] // G), int(m[1] // G), m[2] > 0), 0.0) - 0.006 for m in mid], bool)
+    edge = side & (np.abs(n[:, 2]) < 0.35)  # the pane's rim, seen edge-on
+    drop = side & (deep | edge)
+    dropped += int(drop.sum())
+    kept.append((c, v, f[~drop]))
+body = kept
+print('inner glass layers dropped:', dropped)
 print('paint behind side glass made trim:', moved)
 
 X0 = min(p[1][:, 0].min() for p in body)
