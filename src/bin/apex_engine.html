@@ -1,0 +1,77 @@
+<!doctype html><meta charset=utf-8><title>Apex Engine</title>
+<style>
+body{font:14px system-ui;margin:0;background:#15181d;color:#dde;display:flex;height:100vh}
+#side{width:200px;background:#1d2128;padding:10px;overflow:auto}
+#side button{display:block;width:100%;margin:3px 0;padding:6px;background:#2a303a;color:#dde;border:0;border-radius:4px;cursor:pointer;text-align:left}
+#side button.on{background:#c0392b}
+#main{flex:1;overflow:auto;padding:14px}
+#prev{position:sticky;top:0;background:#15181d;padding-bottom:8px;z-index:2;display:flex;gap:10px;flex-wrap:wrap}
+svg{background:#0e1014;border-radius:6px}
+fieldset{border:1px solid #333;margin:8px 0;border-radius:6px}
+legend{color:#f5a623}
+label{display:inline-block;width:260px;margin:3px 0}
+label span{display:inline-block;width:150px;color:#9ab}
+input{background:#0e1014;color:#dde;border:1px solid #444;padding:3px;border-radius:3px}
+input[type=number]{width:90px}input.w{width:340px}
+#save{position:fixed;right:16px;bottom:16px;padding:12px 22px;background:#27ae60;color:#fff;border:0;border-radius:6px;font-size:15px;cursor:pointer}
+#msg{position:fixed;right:16px;bottom:64px;color:#f5a623;max-width:400px}
+</style>
+<div id=side><b>APEX ENGINE</b><p style="color:#789;font-size:12px">Pick a car, change numbers, press Save. Restart the game to see it.</p><div id=list></div></div>
+<div id=main><div id=prev></div><div id=form></div></div>
+<div id=msg></div><button id=save>Save</button>
+<script>
+let cur=null,data=null,orig=null;
+const $=id=>document.getElementById(id);
+async function api(p,o){const r=await fetch(p,o);const t=await r.text();if(!r.ok)throw t;return JSON.parse(t)}
+async function init(){
+ const l=await api('/api/files');$('list').innerHTML='';
+ for(const f of l){const b=document.createElement('button');b.textContent=f.label;b.onclick=()=>open(f.id,b);$('list').append(b)}
+ $('list').firstChild.click()}
+async function open(id,b){
+ document.querySelectorAll('#list button').forEach(x=>x.className='');b.className='on';
+ cur=id;data=await api('/api/file/'+id);orig=JSON.parse(JSON.stringify(data));render();$('msg').textContent=''}
+function leaves(o,pre,out){for(const k in o){const v=o[k],p=pre?pre+'.'+k:k;
+ if(v&&typeof v=='object'&&!Array.isArray(v))leaves(v,p,out);else out.push([p,v])}return out}
+function get(p){return p.split('.').reduce((o,k)=>o[k],data)}
+function set(p,v){const ks=p.split('.');let o=data;for(const k of ks.slice(0,-1))o=o[k];o[ks.at(-1)]=v}
+function render(){
+ const groups={};for(const [p,v] of leaves(data,'',[])){const g=p.includes('.')?p.split('.')[0]:'general';(groups[g]=groups[g]||[]).push([p,v])}
+ $('form').innerHTML='';
+ for(const g in groups){const fs=document.createElement('fieldset');fs.innerHTML='<legend>'+g+'</legend>';
+  for(const [p,v] of groups[g]){const lab=document.createElement('label');const name=p.split('.').pop();
+   lab.innerHTML='<span>'+name+'</span>';const i=document.createElement('input');
+   if(typeof v=='number'){i.type='number';i.step='any';i.value=v;i.oninput=()=>{if(i.value!=='')set(p,+i.value);preview()}}
+   else if(typeof v=='boolean'){i.type='checkbox';i.checked=v;i.oninput=()=>{set(p,i.checked);preview()}}
+   else if(typeof v=='string'){i.value=v;i.oninput=()=>set(p,i.value)}
+   else{i.className='w';i.value=JSON.stringify(v);lab.style.width='520px';i.oninput=()=>{try{set(p,JSON.parse(i.value));i.style.borderColor='#444';preview()}catch(e){i.style.borderColor='red'}}}
+   lab.append(i);fs.append(lab)}
+  $('form').append(fs)}
+ preview()}
+function preview(){
+ const P=$('prev');if(!data.body){P.innerHTML='';return}
+ const b=data.body,[w,h,l]=b.size,s=60,R=data.tires?data.tires.radius:.33;
+ const fx=-b.cg_to_front_axle,rx=b.wheelbase-b.cg_to_front_axle;
+ const c=(b.color||[.5,.5,.5]).map(x=>Math.round(255*Math.pow(Math.max(0,Math.min(1,x)),1/2.2)));
+ const col=`rgb(${c})`;
+ // side: z forward is -z, so draw front on the left
+ let side=`<svg width=${l*s+80} height=${h*s+60}><g transform="translate(40,${h*s+20})">
+ <rect x=0 y=${-h*s*.75} width=${l*s} height=${h*s*.6} rx=8 fill="${col}"/>
+ <rect x=${l*s*.25} y=${-h*s} width=${l*s*.45} height=${h*s*.3} rx=6 fill="${col}" opacity=.8/>
+ ${[fx,rx].map(z=>`<circle cx=${(z+b.cg_to_front_axle+(l-b.wheelbase)/2)*s} cy=${-R*s} r=${R*s} fill=#222 stroke=#888 />`).join('')}
+ <line x1=-20 x2=${l*s+20} y1=0 y2=0 stroke=#555 /></g></svg>`;
+ let top=`<svg width=${w*s+60} height=${l*s+40}><g transform="translate(30,20)">
+ <rect width=${w*s} height=${l*s} rx=14 fill="${col}"/>
+ ${[[-1,fx],[1,fx],[-1,rx],[1,rx]].map(([sd,z],i)=>{const t=(i<2?b.track_front:b.track_rear)/2;
+  return `<rect x=${w*s/2+sd*t*s-data.tires.width*s/2} y=${(z+b.cg_to_front_axle+(l-b.wheelbase)/2)*s-R*s} width=${data.tires.width*s} height=${2*R*s} fill=#111 stroke=#888 />`}).join('')}</g></svg>`;
+ let curve='';if(data.engine&&data.engine.torque_curve){const pts=data.engine.torque_curve,mx=Math.max(...pts.map(p=>p[1])),mr=Math.max(...pts.map(p=>p[0]));
+  const path=pts.map(p=>(p[0]/mr*260+30)+','+(150-p[1]/mx*120)).join(' ');
+  const hp=pts.map(p=>p[1]*p[0]/7127);
+  curve=`<svg width=320 height=180><polyline fill=none stroke=#f5a623 stroke-width=2 points="${path}"/><text x=30 y=14 fill=#9ab font-size=12>Torque curve  peak ${mx} Nm, ~${Math.round(Math.max(...hp))} hp</text><text x=30 y=170 fill=#789 font-size=11>0 – ${mr} rpm</text></svg>`}
+ P.innerHTML=side+top+curve}
+$('save').onclick=async()=>{
+ const changes=[];const a=Object.fromEntries(leaves(orig,'',[])),n=Object.fromEntries(leaves(data,'',[]));
+ for(const p in n)if(JSON.stringify(a[p])!==JSON.stringify(n[p]))changes.push({path:p,value:n[p]});
+ try{await api('/api/file/'+cur,{method:'PUT',body:JSON.stringify({changes})});orig=JSON.parse(JSON.stringify(data));$('msg').textContent='Saved '+changes.length+' change(s). A backup of the old file is next to it as .bak.'}
+ catch(e){$('msg').textContent='Not saved: '+e}};
+init();
+</script>
