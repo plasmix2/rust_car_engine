@@ -1348,6 +1348,20 @@ pub fn build_steering_wheel(def: &CarDef) -> MeshBuilder {
     k.finish(&|p| p, 50.0)
 }
 
+/// A lighter copy of a car, for weak machines, shadows and long distances.
+pub struct CarLod {
+    pub body: MeshBuilder,
+    pub interior: MeshBuilder,
+    pub interior_lite: MeshBuilder,
+    pub steering: MeshBuilder,
+    pub wheel: MeshBuilder,
+}
+
+/// The lighter copies of a car, heaviest first. Empty for cars that are light as they are.
+pub fn build_lods(def: &CarDef) -> Vec<CarLod> {
+    if def.body.style == BodyStyle::Van { super::van::build_lods(def) } else { Vec::new() }
+}
+
 /// Where the steering wheel sits (body space) and how far its face tilts up, in radians.
 pub fn steering_wheel_mount(def: &CarDef) -> (Vec3, f32) {
     if def.body.style == BodyStyle::Boat {

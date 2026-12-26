@@ -62,6 +62,8 @@ const C_GLASS: u8 = 20;
 
 /// One mesh of the file, in authoring space.
 struct Part {
+    /// level of detail, 0 = full
+    lod: u16,
     layer: u8,
     class: u8,
     pos: Vec<Vec3>,
@@ -93,7 +95,8 @@ fn parse(b: &[u8]) -> Option<Model> {
         Some(s)
     };
     let u32_of = |s: &[u8]| u32::from_le_bytes([s[0], s[1], s[2], s[3]]);
-    if take(4)? != b"APXM" || u32_of(take(4)?) != 3 {
+    // version 3 is the same without the lighter copies
+    if take(4)? != b"APXM" || !(3..=4).contains(&u32_of(take(4)?)) {
         return None;
     }
     let unit = f32::from_bits(u32_of(take(4)?));
@@ -101,6 +104,7 @@ fn parse(b: &[u8]) -> Option<Model> {
     let mut parts = Vec::new();
     for _ in 0..n_parts {
         let h = take(12)?;
+        let lod = u16::from_le_bytes([h[2], h[3]]);
         let (layer, class, nv, nf) = (h[0], h[1], u32_of(&h[4..]) as usize, u32_of(&h[8..]) as usize);
         let q = |s: &[u8], i: usize| i16::from_le_bytes([s[i], s[i + 1]]) as f32 * unit;
         let pos = take(nv.checked_mul(6)?)?.chunks_exact(6).map(|s| vec3(q(s, 0), q(s, 2), q(s, 4))).collect();
@@ -109,7 +113,7 @@ fn parse(b: &[u8]) -> Option<Model> {
         if idx.iter().any(|&i| i as usize >= nv) {
             return None;
         }
-        parts.push(Part { layer, class, pos, nrm, idx });
+        parts.push(Part { lod, layer, class, pos, nrm, idx });
     }
     Some(parts)
 }
@@ -180,9 +184,9 @@ fn add_solid(mb: &mut MeshBuilder, p: &Part, warp: impl Fn(Vec3) -> Vec3, turn: 
     }
 }
 
-fn build_layer(m: &Model, layer: u8, f: &Frame) -> MeshBuilder {
+fn build_layer(m: &Model, layer: u8, lod: u16, f: &Frame) -> MeshBuilder {
     let mut mb = MeshBuilder::default();
-    for p in m.iter().filter(|p| p.layer == layer) {
+    for p in m.iter().filter(|p| p.layer == layer && p.lod == lod) {
         add_solid(&mut mb, p, f.warp(), Quat::IDENTITY);
         if p.class == C_LEATHER {
             // the covers have hairline gaps where their panels meet: the same leather on their
@@ -198,7 +202,7 @@ fn build_layer(m: &Model, layer: u8, f: &Frame) -> MeshBuilder {
 
 pub fn build_body(def: &CarDef) -> MeshBuilder {
     let Some(m) = model() else { return super::van_shape::build_body(def) };
-    build_layer(m, L_BODY, &Frame::new(def))
+    build_layer(m, L_BODY, 0, &Frame::new(def))
 }
 
 /// The windows: the outside face, and a slightly sunk inside face that only shows cracks (see
@@ -222,6 +226,7 @@ pub fn build_glass(def: &CarDef) -> MeshBuilder {
             continue;
         }
         let inner = Part {
+            lod: 0,
             layer: p.layer,
             class: p.class,
             pos: p.pos.iter().zip(&p.nrm).map(|(&v, &n)| v - n * 0.003).collect(),
@@ -240,15 +245,19 @@ const PANE_LENS: f32 = 5.0;
 pub fn build_interior(def: &CarDef, lite: bool) -> MeshBuilder {
     let Some(m) = model() else { return super::van_shape::build_interior(def, lite) };
     let f = Frame::new(def);
-    build_layer(m, if lite { L_CABIN_SEEN } else { L_CABIN }, &f)
+    build_layer(m, if lite { L_CABIN_SEEN } else { L_CABIN }, 0, &f)
 }
 
 /// The model's own wheel (tyre and alloy), scaled to the CarDef's tyre. Axle along x.
 pub fn build_wheel(def: &CarDef) -> MeshBuilder {
     let Some(m) = model() else { return super::car::build_wheel_generic(def) };
+    wheel_lod(m, def, 0)
+}
+
+fn wheel_lod(m: &Model, def: &CarDef, lod: u16) -> MeshBuilder {
     let s = def.tires.radius / TYRE_R;
     let mut mb = MeshBuilder::default();
-    for p in m.iter().filter(|p| p.layer == L_WHEEL) {
+    for p in m.iter().filter(|p| p.layer == L_WHEEL && p.lod == lod) {
         add_solid(&mut mb, p, |v| v * s, Quat::IDENTITY);
     }
     mb
@@ -259,12 +268,33 @@ pub fn build_steering_wheel(def: &CarDef) -> Option<MeshBuilder> {
     if def.body.style != crate::car_def::BodyStyle::Van {
         return None;
     }
+    Some(steering_lod(model()?, 0))
+}
+
+fn steering_lod(m: &Model, lod: u16) -> MeshBuilder {
     let turn = Quat::from_rotation_x(STEER_TILT);
     let mut mb = MeshBuilder::default();
-    for p in model()?.iter().filter(|p| p.layer == L_STEERING) {
+    for p in m.iter().filter(|p| p.layer == L_STEERING && p.lod == lod) {
         add_solid(&mut mb, p, |v| turn * (v - STEER_HUB), turn);
     }
-    Some(mb)
+    mb
+}
+
+/// The lighter copies of everything but the glass, heaviest first; none without the model (or with
+/// a file made before it had them).
+pub fn build_lods(def: &CarDef) -> Vec<super::car::CarLod> {
+    let Some(m) = model() else { return Vec::new() };
+    let f = Frame::new(def);
+    let most = m.iter().map(|p| p.lod).max().unwrap_or(0);
+    (1..=most)
+        .map(|lod| super::car::CarLod {
+            body: build_layer(m, L_BODY, lod, &f),
+            interior: build_layer(m, L_CABIN, lod, &f),
+            interior_lite: build_layer(m, L_CABIN_SEEN, lod, &f),
+            steering: steering_lod(m, lod),
+            wheel: wheel_lod(m, def, lod),
+        })
+        .collect()
 }
 
 pub fn steering_wheel_mount(def: &CarDef) -> (Vec3, f32) {
@@ -294,12 +324,18 @@ mod tests {
     fn model_file_parses() {
         // only where the personal model is installed
         let Some(m) = super::model() else { return };
-        let tris = |l: u8| m.iter().filter(|p| p.layer == l).map(|p| p.idx.len() / 3).sum::<usize>();
+        let tris = |l: u8| m.iter().filter(|p| p.layer == l && p.lod == 0).map(|p| p.idx.len() / 3).sum::<usize>();
         assert!(tris(super::L_BODY) > 50_000 && tris(super::L_WHEEL) > 1000 && tris(super::L_STEERING) > 1000);
         assert!(tris(super::L_WINDOWS) > 100);
         let def = crate::car_def::CarDef::load("assets/cars/silencina.toml").unwrap();
         let (full, lite) = (super::build_interior(&def, false), super::build_interior(&def, true));
         println!("interior {} lite {}", full.idx.len() / 3, lite.idx.len() / 3);
         assert!(lite.idx.len() < full.idx.len());
+        let mut last = super::build_body(&def).idx.len();
+        for l in super::build_lods(&def) {
+            println!("lod: body {} cabin {} seen {} steering {} wheel {}", l.body.idx.len() / 3, l.interior.idx.len() / 3, l.interior_lite.idx.len() / 3, l.steering.idx.len() / 3, l.wheel.idx.len() / 3);
+            assert!(l.body.idx.len() * 3 < last * 2 && !l.wheel.idx.is_empty() && !l.interior.idx.is_empty());
+            last = l.body.idx.len();
+        }
     }
 }

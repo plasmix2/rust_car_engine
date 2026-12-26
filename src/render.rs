@@ -433,6 +433,8 @@ pub struct Renderer {
     /// 0..1 how wet the car's paint is (rain, spray, puddles, mud)
     pub car_wet: f32,
     steering: GpuMesh,
+    /// lighter copies of the car, heaviest first (empty when the car is light as it is)
+    car_lods: Vec<CarLodGpu>,
     car_def: CarDef,
     p_sh_mesh: wgpu::RenderPipeline,
     p_sh_plant: wgpu::RenderPipeline,
@@ -669,6 +671,31 @@ fn mesh_to_gpu(device: &wgpu::Device, mb: &MeshBuilder, label: &str) -> GpuMesh 
         ib: device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some(label), contents: bytemuck::cast_slice(&mb.idx), usage: wgpu::BufferUsages::INDEX }),
         n: mb.idx.len() as u32,
     }
+}
+
+/// A lighter copy of the car on the GPU (see `car::build_lods`).
+struct CarLodGpu {
+    body: GpuMesh,
+    interior: GpuMesh,
+    interior_lite: GpuMesh,
+    steering: GpuMesh,
+    wheel: GpuMesh,
+}
+fn car_lods_to_gpu(device: &wgpu::Device, def: &CarDef) -> Vec<CarLodGpu> {
+    car::build_lods(def)
+        .iter()
+        .map(|l| CarLodGpu {
+            body: mesh_to_gpu(device, &l.body, "body lod"),
+            interior: mesh_to_gpu(device, &l.interior, "interior lod"),
+            interior_lite: mesh_to_gpu(device, &l.interior_lite, "interior lite lod"),
+            steering: mesh_to_gpu(device, &l.steering, "steering lod"),
+            wheel: mesh_to_gpu(device, &l.wheel, "wheel lod"),
+        })
+        .collect()
+}
+/// How much lighter than the full car (0) to draw one `dist` metres away.
+fn car_lod(preset_lod: usize, dist: f32) -> usize {
+    preset_lod.max(if dist > 30.0 { 2 } else if dist > 12.0 { 1 } else { 0 })
 }
 
 /// The painted triangles of a body mesh.
@@ -1046,6 +1073,7 @@ impl Renderer {
         let flap = mesh_to_gpu(&device, &car::build_flap(car), "flap");
         let steering = mesh_to_gpu(&device, &car::build_steering_wheel(car), "steering");
         let wheel = mesh_to_gpu(&device, &car::build_wheel(car), "wheel");
+        let car_lods = car_lods_to_gpu(&device, car);
         let stone = {
             let mut mb = geom::MeshBuilder::default();
             mb.add_box(Vec3::ZERO, Vec3::new(1.0, 0.7, 0.85), Quat::from_rotation_y(0.5), [0.20, 0.17, 0.14], 7.0);
@@ -1133,6 +1161,7 @@ impl Renderer {
             prev_vel: Vec3::ZERO,
             car_wet: 0.0,
             steering,
+            car_lods,
             car_def: car.clone(),
             p_sh_mesh,
             p_sh_plant,
@@ -1615,6 +1644,7 @@ impl Renderer {
         self.glass_state = Default::default();
         self.steering = mesh_to_gpu(d, &car::build_steering_wheel(car), "steering");
         self.wheel = mesh_to_gpu(d, &car::build_wheel(car), "wheel");
+        self.car_lods = car_lods_to_gpu(d, car);
         self.car_def = car.clone();
         self.front_z = -car.body.cg_to_front_axle + car.body.wheelbase * 0.5 - car.body.size[2] * 0.5;
         self.tire_r = car.tires.radius;
@@ -2402,6 +2432,17 @@ impl Renderer {
             pass.draw_indexed(0..m.n, 0, range);
         };
 
+        // which copy of the car to draw: lighter ones far away, in shadows and mirrors, and on the light presets
+        let full = [&self.body, &self.interior, &self.interior_lite, &self.steering, &self.wheel];
+        let car_set = |lod: usize| match self.car_lods.get(..lod.min(self.car_lods.len())).and_then(|l| l.last()) {
+            Some(l) => [&l.body, &l.interior, &l.interior_lite, &l.steering, &l.wheel],
+            None => full,
+        };
+        let [own_body, own_interior, own_interior_lite, own_steering, own_wheel] = car_set(if fx.inside { self.quality.car_lod } else { car_lod(self.quality.car_lod, cam.eye.distance(s.pos)) });
+        let nearest = self.players.iter().map(|p| p.pos.distance(cam.eye)).fold(f32::MAX, f32::min);
+        let [player_body, .., player_wheel] = car_set(car_lod(self.quality.car_lod, nearest));
+        let [far_body, .., far_wheel] = car_set(2);
+
         let view = self.quality.view;
         let grass = self.quality.grass.clamp(0.05, 1.0);
         let thin = |sp: &SpeciesGpu, r: &std::ops::Range<u32>| if sp.thin { r.start..r.start + ((r.end - r.start) as f32 * grass).ceil() as u32 } else { r.clone() };
@@ -2419,8 +2460,10 @@ impl Renderer {
             }
             pass.set_bind_group(0, &self.light_bgs[k], &[]);
             pass.set_pipeline(&self.p_sh_mesh);
-            draw(&mut pass, &self.body, &self.car_inst, 0..1);
-            draw(&mut pass, &self.wheel, &self.car_inst, 1..5);
+            // the near map shades the car itself, so its caster has to match what is drawn more closely
+            let [far_body, .., far_wheel] = car_set(if k == 0 { self.quality.car_lod.max(1) } else { 2 });
+            draw(&mut pass, far_body, &self.car_inst, 0..1);
+            draw(&mut pass, far_wheel, &self.car_inst, 1..5);
             draw(&mut pass, &self.flap, &self.car_inst, 6..n_flaps);
             if in_garage {
                 draw(&mut pass, &self.garage_props, &self.garage_inst, 0..1);
@@ -2430,8 +2473,8 @@ impl Renderer {
                 continue;
             }
             if np > 0 {
-                draw(&mut pass, &self.body, &self.player_inst, 0..np);
-                draw(&mut pass, &self.wheel, &self.player_inst, np..np * 5);
+                draw(&mut pass, far_body, &self.player_inst, 0..np);
+                draw(&mut pass, far_wheel, &self.player_inst, np..np * 5);
             }
             draw(&mut pass, &self.post, &self.posts.0, 0..self.posts.1);
             draw(&mut pass, &self.gate, &self.gates.0, 0..self.gates.1);
@@ -2467,8 +2510,8 @@ impl Renderer {
             let pp = self.pipes.iter().find(|p| p.samples == 1).expect("mirror pipelines");
             pass.set_pipeline(&pp.mesh);
             if np > 0 {
-                draw(&mut pass, &self.body, &self.player_inst, 0..np);
-                draw(&mut pass, &self.wheel, &self.player_inst, np..np * 5);
+                draw(&mut pass, far_body, &self.player_inst, 0..np);
+                draw(&mut pass, far_wheel, &self.player_inst, np..np * 5);
             }
             draw(&mut pass, &self.post, &self.posts.0, 0..self.posts.1);
             draw(&mut pass, &self.gate, &self.gates.0, 0..self.gates.1);
@@ -2525,19 +2568,19 @@ impl Renderer {
             let pp = self.pipes.iter().find(|p| p.samples == self.quality.msaa).expect("scene pipelines");
 
             pass.set_pipeline(&pp.mesh);
-            draw(&mut pass, &self.body, &self.car_inst, 0..1);
+            draw(&mut pass, own_body, &self.car_inst, 0..1);
             draw(&mut pass, &self.flap, &self.car_inst, 6..n_flaps);
             // the full cabin only from the driver's seat; from outside a cheap stand-in shows through the glass
             if fx.inside {
-                draw(&mut pass, &self.interior, &self.car_inst, 0..1);
+                draw(&mut pass, own_interior, &self.car_inst, 0..1);
             } else {
-                draw(&mut pass, &self.interior_lite, &self.car_inst, 0..1);
+                draw(&mut pass, own_interior_lite, &self.car_inst, 0..1);
             }
-            draw(&mut pass, &self.steering, &self.car_inst, 5..6);
+            draw(&mut pass, own_steering, &self.car_inst, 5..6);
             if self.night() > 0.3 && !in_garage && !in_void {
                 draw(&mut pass, &self.lightpod, &self.car_inst, 0..1);
             }
-            draw(&mut pass, &self.wheel, &self.car_inst, 1..5);
+            draw(&mut pass, own_wheel, &self.car_inst, 1..5);
             if in_garage {
                 draw(&mut pass, &self.garage_shell, &self.garage_inst, 0..1);
                 draw(&mut pass, &self.garage_props, &self.garage_inst, 0..1);
@@ -2545,8 +2588,8 @@ impl Renderer {
                 draw(&mut pass, &self.glass, &self.car_inst, 0..1);
             }
             if np > 0 && !in_garage {
-                draw(&mut pass, &self.body, &self.player_inst, 0..np);
-                draw(&mut pass, &self.wheel, &self.player_inst, np..np * 5);
+                draw(&mut pass, player_body, &self.player_inst, 0..np);
+                draw(&mut pass, player_wheel, &self.player_inst, np..np * 5);
                 if self.night() > 0.3 {
                     draw(&mut pass, &self.lightpod, &self.player_inst, 0..np);
                 }
@@ -2610,7 +2653,7 @@ impl Renderer {
             draw(&mut pass, &self.shard, &self.shard_inst, 0..shards.len() as u32);
             if !others.is_empty() {
                 pass.set_pipeline(&pp.ghost);
-                draw(&mut pass, &self.body, &self.car_inst, CAR_INSTS as u32..(CAR_INSTS + others.len()) as u32);
+                draw(&mut pass, far_body, &self.car_inst, CAR_INSTS as u32..(CAR_INSTS + others.len()) as u32);
             }
             if !dust.is_empty() {
                 pass.set_pipeline(&pp.dust);
