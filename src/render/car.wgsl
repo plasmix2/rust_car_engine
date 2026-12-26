@@ -1,6 +1,7 @@
 // ---------------------------------------------------------------- meshes: car, wheels, props
 // Material id in col.w: 0 livery paint (col.rgb = reference position), 1 glass, 2 headlamp, 3 tail lamp,
-// 4 tyre, 5 bare metal, 6 black trim, 7 props, 8 plain paint, 9 cabin, 10 caliper, 11 lettering.
+// 4 tyre, 5 bare metal, 6 black trim, 7 props, 8 plain paint, 9 cabin, 10 caliper, 11 lettering,
+// 20 dashboard screen, 21 leather.
 // Body instance tint: rgb = paint colour, w = lamps: brake(0..15) + 16 * reverse + 32 * night(0..15).
 struct MIn {
     @location(0) pos: vec3<f32>,
@@ -640,6 +641,99 @@ fn water_surface(wpos: vec3<f32>, depth: f32, open: f32, flow: vec2<f32>, V: vec
     return col;
 }
 
+/// Seven-segment digit in a 1 x 1 box: distance to its strokes, w = the box's width over its height.
+fn digit(n: i32, p: vec2<f32>, w: f32) -> f32 {
+    var on = array<i32, 10>(0x3F, 0x06, 0x5B, 0x4F, 0x66, 0x6D, 0x7D, 0x07, 0x7F, 0x6F);
+    let m = on[clamp(n, 0, 9)];
+    let v = p * vec2<f32>(w, 1.0);
+    var d = 9.0;
+    if ((m & 1) != 0) { d = min(d, seg(v, vec2<f32>(0.0, 1.0), vec2<f32>(w, 1.0))); }
+    if ((m & 2) != 0) { d = min(d, seg(v, vec2<f32>(w, 1.0), vec2<f32>(w, 0.5))); }
+    if ((m & 4) != 0) { d = min(d, seg(v, vec2<f32>(w, 0.5), vec2<f32>(w, 0.0))); }
+    if ((m & 8) != 0) { d = min(d, seg(v, vec2<f32>(0.0, 0.0), vec2<f32>(w, 0.0))); }
+    if ((m & 16) != 0) { d = min(d, seg(v, vec2<f32>(0.0, 0.5), vec2<f32>(0.0, 0.0))); }
+    if ((m & 32) != 0) { d = min(d, seg(v, vec2<f32>(0.0, 1.0), vec2<f32>(0.0, 0.5))); }
+    if ((m & 64) != 0) { d = min(d, seg(v, vec2<f32>(0.0, 0.5), vec2<f32>(w, 0.5))); }
+    return d;
+}
+/// Up to three digits centred on c, h tall.
+fn number(n: i32, p: vec2<f32>, c: vec2<f32>, h: f32) -> f32 {
+    let count = select(select(1, 2, n > 9), 3, n > 99);
+    var d = 9.0;
+    var rest = n;
+    for (var i = 0; i < count; i++) {
+        let x = (f32(count - 1) * 0.5 - f32(i)) * 0.78;
+        d = min(d, digit(rest % 10, ((p - c) / h - vec2<f32>(x - 0.27, -0.5)) / vec2<f32>(0.54, 1.0), 0.54));
+        rest = rest / 10;
+    }
+    return d * h;
+}
+/// A dial of radius r about c, lit up to `t` (0..1) with a needle there.
+fn dial(p: vec2<f32>, c: vec2<f32>, r: f32, t: f32, red: f32) -> vec3<f32> {
+    let q = p - c;
+    let l = length(q);
+    // 0 at the lower left, clockwise over 260 degrees
+    let a = (atan2(q.x, q.y) + 2.27) / 4.54;
+    let px = max(fwidth(p.y), 1e-4);
+    let inside = f32(a > 0.0 && a < 1.0);
+    let ring = cov(abs(l - r) - 0.012, px) * inside;
+    let tick = cov(abs(fract(a * 8.0 + 0.5) - 0.5) / 8.0 * 4.54 * l - 0.005, px) * f32(l < r - 0.02 && l > r - 0.07) * f32(a > -0.01 && a < 1.01);
+    let na = t * 4.54 - 2.27;
+    let dir = vec2<f32>(sin(na), cos(na));
+    let needle = cov(seg(q, dir * r * 0.62, dir * (r - 0.02)) - 0.008, px);
+    let hue = select(vec3<f32>(0.10, 0.42, 0.85), vec3<f32>(0.9, 0.06, 0.03), a > red);
+    var c0 = hue * ring * select(0.25, 1.0, a < t);
+    c0 += vec3<f32>(0.6) * tick;
+    return mix(c0, vec3<f32>(1.0, 0.22, 0.04), needle);
+}
+/// What the van's screens show; uv from the lower left.
+fn screen(uv: vec2<f32>, cluster: bool) -> vec3<f32> {
+    if (cluster) {
+        let p = vec2<f32>((uv.x - 0.5) * 2.1, uv.y);
+        let px = max(fwidth(p.y), 1e-4);
+        let kmh = g.dash.x;
+        var c = vec3<f32>(0.004, 0.006, 0.010);
+        c += dial(p, vec2<f32>(-0.56, 0.50), 0.34, clamp(kmh / 240.0, 0.0, 1.0), 2.0);
+        c += dial(p, vec2<f32>(0.56, 0.50), 0.34, clamp(g.dash.y * 0.85, 0.0, 1.0), 0.85);
+        c += vec3<f32>(0.9) * cov(number(i32(kmh + 0.5), p, vec2<f32>(0.0, 0.60), 0.20) - 0.013, px);
+        // the gear, or a bar for neutral and a red one for reverse
+        let gear = i32(round(g.dash.z));
+        if (gear > 0) {
+            c += vec3<f32>(0.25, 0.6, 0.9) * cov(number(gear, p, vec2<f32>(0.0, 0.32), 0.11) - 0.009, px);
+        } else {
+            c += select(vec3<f32>(0.25, 0.6, 0.9), vec3<f32>(0.9, 0.08, 0.04), gear < 0) * cov(seg(p, vec2<f32>(-0.05, 0.32), vec2<f32>(0.05, 0.32)) - 0.009, px);
+        }
+        return c * 0.9;
+    }
+    // the centre screen: a map with the van's arrow on the left, tiles on the right
+    let p = vec2<f32>(uv.x * 1.75, uv.y);
+    let px = max(fwidth(p.y), 1e-4);
+    var c = vec3<f32>(0.012, 0.018, 0.030);
+    if (p.x < 1.08) {
+        c = vec3<f32>(0.030, 0.050, 0.055);
+        c = mix(c, vec3<f32>(0.020, 0.075, 0.13), smoothstep(0.0, 0.01, p.y - 0.72 - 0.10 * sin(p.x * 4.0)));
+        for (var i = 0; i < 4; i++) {
+            let k = f32(i);
+            c = mix(c, vec3<f32>(0.12, 0.14, 0.15), cov(abs(p.y - 0.12 - 0.17 * k - 0.08 * sin(p.x * (1.5 + k) + k)) - 0.007, px));
+            c = mix(c, vec3<f32>(0.12, 0.14, 0.15), cov(abs(p.x - 0.14 - 0.27 * k - 0.05 * sin(p.y * 5.0 + k)) - 0.006, px) * f32(p.y < 0.68));
+        }
+        c = mix(c, vec3<f32>(0.10, 0.38, 0.95), cov(abs(p.x - 0.54 - 0.12 * sin((p.y - 0.42) * 5.0) * f32(p.y > 0.42)) - 0.014, px) * f32(p.y > 0.42));
+        let q = p - vec2<f32>(0.54, 0.40);
+        c = mix(c, vec3<f32>(0.95), cov(max(abs(q.x) * 1.8 + q.y - 0.06, -q.y - 0.035 + abs(q.x) * 0.5), px));
+    } else {
+        for (var i = 0; i < 3; i++) {
+            let q = abs(p - vec2<f32>(1.415, 0.20 + 0.30 * f32(i))) - vec2<f32>(0.275, 0.115);
+            let d = length(max(q, vec2<f32>(0.0))) + min(max(q.x, q.y), 0.0) - 0.02;
+            var tile = vec3<f32>(0.035, 0.050, 0.075);
+            let r = p - vec2<f32>(1.24, 0.20 + 0.30 * f32(i));
+            tile = mix(tile, vec3<f32>(0.12, 0.40, 0.85), cov(length(r) - 0.055, px));
+            tile = mix(tile, vec3<f32>(0.45), cov(min(seg(r, vec2<f32>(0.12, 0.03), vec2<f32>(0.38, 0.03)), seg(r, vec2<f32>(0.12, -0.03), vec2<f32>(0.30, -0.03))) - 0.008, px));
+            c = mix(c, tile, cov(d, px));
+        }
+    }
+    return c * 1.4;
+}
+
 @fragment
 fn fs_mesh(in: MOut) -> @location(0) vec4<f32> {
     // water on our own car (not ghosts: tint.w < 0); worked out before any branching so the
@@ -665,7 +759,12 @@ fn fs_mesh(in: MOut) -> @location(0) vec4<f32> {
     let mid = i32(in.col.w + 0.5);
     let up = in.wpos.y - g.shadow_b.z;
     let ao = select(mix(0.35, 1.0, smoothstep(0.0, 0.6, up)), 1.0, mid == 7 || mid == 11);
-    let amb = ambient(N) * ao;
+    var amb = ambient(N) * ao;
+    if (mid == 9 || mid == 21) {
+        // inside a cabin the light has bounced about: even, and no longer sky blue or ground brown
+        let even = (ambient(vec3<f32>(0.0, 1.0, 0.0)) + ambient(vec3<f32>(0.0, -1.0, 0.0))) * 0.5;
+        amb = mix(vec3<f32>(dot(even, vec3<f32>(0.25, 0.6, 0.15))), amb, 0.3) * ao;
+    }
     let lamp = lamps(in.tint.w);
     var col = vec3<f32>(0.0);
     var alpha = 1.0;
@@ -793,6 +892,19 @@ fn fs_mesh(in: MOut) -> @location(0) vec4<f32> {
             col = clearcoat(base, smoothstep(0.5, 0.1, up) * 0.4, Nw, V, sun, amb, ao);
         }
         case 9: { col = in.col.rgb * (sun * nl + amb * 1.1) + sun * ggx(N, V, L, 0.6, 0.04) * 0.1; }
+        case 20: {
+            // a glossy display: col.rg = position on it, col.b = 0 centre screen, 1 instruments
+            col = screen(in.col.rg, in.col.b > 0.5) + env(R) * (0.02 + 0.4 * pow(1.0 - nv, 5.0)) + 0.004 * (sun * nl + amb);
+        }
+        case 21: {
+            // leather: a fine pebbled grain that fades with distance, and a soft broad sheen
+            let q = (in.opos.xy + in.opos.zx * vec2<f32>(1.0, 0.7)) * 900.0;
+            let fade = 1.0 - smoothstep(0.0004, 0.0012, wpx);
+            let grain = (vnoise(q) - 0.5) * fade;
+            let Ng = normalize(N + vec3<f32>(grain, vnoise(q + 17.0) * fade - 0.5 * fade, -grain) * 0.18);
+            let base = in.col.rgb * (1.0 + 0.25 * grain);
+            col = base * (sun * max(dot(Ng, L), 0.0) + amb * 1.1) + sun * ggx(Ng, V, L, 0.48, 0.04) * 0.35 + amb * (0.02 + 0.15 * pow(1.0 - nv, 5.0));
+        }
         case 10: {
             let heat = clamp(in.tint.b, 0.0, 1.0);
             col = clearcoat(in.col.rgb, 0.35, N, V, sun, amb * 0.6, ao) + vec3<f32>(1.0, 0.11, 0.015) * heat * heat * 0.45;

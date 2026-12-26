@@ -59,6 +59,19 @@ struct Args {
     crash: Vec<(f32, String)>,
     /// a camera placed by hand: eye x,y,z then target x,y,z (overrides --view)
     eye: Option<[f32; 6]>,
+    /// the same, but in the car's own frame: right, up, back from its middle
+    around: bool,
+    /// frames drawn before the screenshot, for effects that build up over time
+    warm: u32,
+}
+
+impl Args {
+    /// The camera of `--eye` or `--around`.
+    fn placed(&self, s: &VehicleState) -> Option<Camera> {
+        let e = self.eye?;
+        let at = |p: Vec3| if self.around { s.pos + s.rot * p } else { p };
+        Some(Camera { eye: at(Vec3::new(e[0], e[1], e[2])), target: at(Vec3::new(e[3], e[4], e[5])), fov_y_deg: 55.0 })
+    }
 }
 
 /// `--road K`: on the open world, drive road K (1 = the first of `World::roads`) instead of the
@@ -229,8 +242,8 @@ impl ApplicationHandler for App {
                 }
             }
             let cam = camera(&self.args.view, &s, self.args.t, &self.def);
-            let cam = match self.args.eye { Some(e) => Camera { eye: Vec3::new(e[0], e[1], e[2]), target: Vec3::new(e[3], e[4], e[5]), fov_y_deg: 55.0 }, None => cam };
-            for _ in 0..40 {
+            let cam = self.args.placed(&s).unwrap_or(cam);
+            for _ in 0..self.args.warm {
                 let _ = r.capture(&s, &cam);
             }
             // --bench N: time N more frames of the same view (each waits for the GPU to finish)
@@ -271,7 +284,7 @@ impl ApplicationHandler for App {
                 }
                 let s = fake_state(&self.def, &self.world, t);
                 let cam = camera(&self.args.view, &s, t, &self.def);
-            let cam = match self.args.eye { Some(e) => Camera { eye: Vec3::new(e[0], e[1], e[2]), target: Vec3::new(e[3], e[4], e[5]), fov_y_deg: 55.0 }, None => cam };
+                let cam = self.args.placed(&s).unwrap_or(cam);
                 if let Some(r) = &mut self.renderer {
                     r.render(&s, &cam);
                 }
@@ -287,7 +300,7 @@ impl ApplicationHandler for App {
 
 fn main() {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
-    let mut a = Args { secs: None, shot: None, t: 6.0, debug: false, controls: true, view: "chase".into(), size: (1600, 900), preset: None, bench: 0, spin: false, splash: false, car: "assets/cars/silencina.toml".into(), stage: None, tod: None, wet: 0.0, mud: 0.0, crash: Vec::new(), hud: true, rain: false, eye: None };
+    let mut a = Args { secs: None, shot: None, t: 6.0, debug: false, controls: true, view: "chase".into(), size: (1600, 900), preset: None, bench: 0, spin: false, splash: false, car: "assets/cars/silencina.toml".into(), stage: None, tod: None, wet: 0.0, mud: 0.0, crash: Vec::new(), hud: true, rain: false, eye: None, around: false, warm: 40 };
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
         match arg.as_str() {
@@ -307,10 +320,12 @@ fn main() {
             "--mud" => a.mud = it.next().and_then(|v| v.parse().ok()).unwrap_or(0.6),
             "--stage" => a.stage = it.next(),
             "--road" => ROAD.store(it.next().and_then(|v| v.parse().ok()).unwrap_or(0), std::sync::atomic::Ordering::Relaxed),
-            "--eye" => {
+            "--eye" | "--around" => {
+                a.around = arg == "--around";
                 let v: Vec<f32> = it.next().unwrap_or_default().split(',').filter_map(|x| x.parse().ok()).collect();
                 a.eye = (v.len() == 6).then(|| [v[0], v[1], v[2], v[3], v[4], v[5]]);
             }
+            "--warm" => a.warm = it.next().and_then(|v| v.parse().ok()).unwrap_or(40),
             "--tod" => a.tod = it.next().and_then(|v| v.parse().ok()),
             "--view" => a.view = it.next().unwrap_or_default(),
             "--preset" => a.preset = it.next(),

@@ -1299,7 +1299,10 @@ pub fn build_lightpod(def: &CarDef) -> MeshBuilder {
 
 // ------------------------------------------------------------------ steering wheel and eyes
 /// Steering wheel centred on the origin; its axis is +Z, pointing at the driver.
-pub fn build_steering_wheel(_def: &CarDef) -> MeshBuilder {
+pub fn build_steering_wheel(def: &CarDef) -> MeshBuilder {
+    if let Some(mb) = super::van::build_steering_wheel(def) {
+        return mb;
+    }
     use std::f32::consts::{FRAC_PI_2, PI, TAU};
     let mut k = Kit::new(false);
     const N: usize = 28;

@@ -1,15 +1,15 @@
 //! The minivan ("van"): the Theoyota Silencina, a Toyota Sienna. When the real 3D model is installed
 //! at `assets/models/silencina.bin` (next to the game, or in the working directory) it is drawn
-//! from that: triangles each tagged with a material class, made by `tools/silencina_convert.py`.
-//! The model is a personal copy and is not in the repository (see .gitignore), so without it the
-//! van falls back to the shape built from code in van_shape.rs.
+//! from that: indexed meshes with their own normals, one per layer and material class, made by
+//! `tools/silencina_bake.py`. The model is a personal copy and is not in the repository (see
+//! .gitignore), so without it the van falls back to the shape built from code in van_shape.rs.
 //!
 //! The file is in authoring space: x = metres right of the centreline, h = metres above the road,
 //! d = metres behind the nose. `Frame` lines its axles up with the `CarDef`'s.
-use super::car::{BLACK, DARK, Kit, M_CABIN, Mat, PAINT, PANE_FRONT_SIDE, PANE_REAR, PANE_REAR_SIDE, PANE_SCREEN, WHITE};
-use super::geom::{M_GLASS, M_HEAD, M_RIM, M_TAIL, M_TIRE, MeshBuilder};
+use super::car::{M_CABIN, Mat, PANE_FRONT_SIDE, PANE_REAR, PANE_REAR_SIDE, PANE_SCREEN};
+use super::geom::{M_GLASS, M_HEAD, M_PAINT, M_RIM, M_TAIL, M_TIRE, M_TRIM, MeshBuilder, Vertex};
 use crate::car_def::CarDef;
-use glam::{Vec3, vec3};
+use glam::{Quat, Vec3, vec3};
 
 /// Added to the reference position that paint carries: the shader's van livery (plain paint).
 pub(super) const LIVERY_VAN: Vec3 = vec3(0.0, 0.0, 500.0);
@@ -20,6 +20,23 @@ const MODEL_PATH: &str = "assets/models/silencina.bin";
 const AXLE_F: f32 = 0.963;
 const AXLE_R: f32 = 4.013;
 const TYRE_R: f32 = 0.3605;
+/// The steering wheel: centre of its rim and how far its face tilts up.
+const STEER_HUB: Vec3 = vec3(-0.407, 1.115, 1.881);
+const STEER_TILT: f32 = 0.442;
+
+// materials of their own in car.wgsl
+const M_SCREEN: f32 = 20.0;
+const M_LEATHER: f32 = 21.0;
+const M_MIRROR: f32 = 17.0;
+
+// layers in the file
+const L_BODY: u8 = 0;
+const L_WINDOWS: u8 = 1;
+const L_CABIN: u8 = 2;
+const L_WHEEL: u8 = 3;
+const L_STEERING: u8 = 4;
+/// The part of the cabin that shows from outside.
+const L_CABIN_SEEN: u8 = 5;
 
 // material classes in the file
 const C_PAINT: u8 = 0;
@@ -27,20 +44,31 @@ const C_HEAD: u8 = 1;
 const C_TAIL: u8 = 2;
 const C_CHROME: u8 = 3;
 const C_TRIM: u8 = 4;
-const C_DARK: u8 = 5;
-const C_CABIN: u8 = 6;
-const C_CABIN_DARK: u8 = 7;
+const C_LINER: u8 = 6;
+const C_DASH: u8 = 7;
 const C_RUBBER: u8 = 8;
 const C_RIM: u8 = 9;
 const C_PLATE: u8 = 10;
 const C_AMBER: u8 = 11;
 const C_MIRROR: u8 = 12;
+const C_LEATHER: u8 = 13;
+const C_CARPET: u8 = 14;
+const C_PANEL: u8 = 15;
+const C_ACCENT: u8 = 16;
+const C_SCREEN: u8 = 18;
+const C_GAUGES: u8 = 19;
+/// Glass classes are this plus the pane: 0 screen, 1 front side, 2 rear side, 3 rear, 4 lamp lens, 5 roof.
 const C_GLASS: u8 = 20;
 
-struct Model {
-    body: Vec<([Vec3; 3], u8)>,
-    wheel: Vec<([Vec3; 3], u8)>,
+/// One mesh of the file, in authoring space.
+struct Part {
+    layer: u8,
+    class: u8,
+    pos: Vec<Vec3>,
+    nrm: Vec<Vec3>,
+    idx: Vec<u32>,
 }
+type Model = Vec<Part>;
 
 /// The installed model, if any: looked for in the working directory, beside the executable and
 /// in the source tree.
@@ -58,28 +86,32 @@ fn model() -> Option<&'static Model> {
 }
 
 fn parse(b: &[u8]) -> Option<Model> {
-    let u32_at = |o: usize| Some(u32::from_le_bytes(b.get(o..o + 4)?.try_into().ok()?));
-    if b.get(0..4)? != b"APXM" || u32_at(4)? != 2 {
+    let mut o = 0usize;
+    let mut take = |n: usize| -> Option<&[u8]> {
+        let s = b.get(o..o.checked_add(n)?)?;
+        o += n;
+        Some(s)
+    };
+    let u32_of = |s: &[u8]| u32::from_le_bytes([s[0], s[1], s[2], s[3]]);
+    if take(4)? != b"APXM" || u32_of(take(4)?) != 3 {
         return None;
     }
-    let scale = f32::from_le_bytes(b.get(8..12)?.try_into().ok()?);
-    let mut o = 12;
-    let mut read = |o: &mut usize| -> Option<Vec<([Vec3; 3], u8)>> {
-        let n = u32_at(*o)? as usize;
-        *o += 4;
-        let mut v = Vec::with_capacity(n);
-        for _ in 0..n {
-            let s = b.get(*o..*o + 19)?;
-            let q = |i: usize| i16::from_le_bytes([s[2 * i], s[2 * i + 1]]) as f32 * scale;
-            let p = |k: usize| vec3(q(3 * k), q(3 * k + 1), q(3 * k + 2));
-            v.push(([p(0), p(1), p(2)], s[18]));
-            *o += 19;
+    let unit = f32::from_bits(u32_of(take(4)?));
+    let n_parts = u32_of(take(4)?);
+    let mut parts = Vec::new();
+    for _ in 0..n_parts {
+        let h = take(12)?;
+        let (layer, class, nv, nf) = (h[0], h[1], u32_of(&h[4..]) as usize, u32_of(&h[8..]) as usize);
+        let q = |s: &[u8], i: usize| i16::from_le_bytes([s[i], s[i + 1]]) as f32 * unit;
+        let pos = take(nv.checked_mul(6)?)?.chunks_exact(6).map(|s| vec3(q(s, 0), q(s, 2), q(s, 4))).collect();
+        let nrm = take(nv.checked_mul(3)?)?.chunks_exact(3).map(|s| vec3(s[0] as i8 as f32, s[1] as i8 as f32, s[2] as i8 as f32).normalize_or(Vec3::Y)).collect();
+        let idx: Vec<u32> = take(nf.checked_mul(12)?)?.chunks_exact(4).map(u32_of).collect();
+        if idx.iter().any(|&i| i as usize >= nv) {
+            return None;
         }
-        Some(v)
-    };
-    let body = read(&mut o)?;
-    let wheel = read(&mut o)?;
-    Some(Model { body, wheel })
+        parts.push(Part { layer, class, pos, nrm, idx });
+    }
+    Some(parts)
 }
 
 /// Where the model sits in body space.
@@ -103,134 +135,143 @@ impl Frame {
 
 fn mat(c: u8) -> Mat {
     match c {
-        C_PAINT => PAINT,
         C_HEAD => (M_HEAD, [1.0, 0.0, 0.0]),
         C_TAIL => (M_TAIL, [1.0, 0.0, 0.0]),
         C_AMBER => (M_TAIL, [2.0, 0.0, 0.0]),
         C_CHROME => (M_RIM, [0.62, 0.62, 0.64]),
-        C_TRIM => BLACK,
-        C_PLATE => WHITE,
-        // mirror glass: material 17 shows the live view behind the car (see the mirror pass)
-        C_MIRROR => (17.0, [0.78, 0.86, 0.92]),
-        C_CABIN => (M_CABIN, [0.17, 0.162, 0.15]),
-        C_CABIN_DARK => (M_CABIN, [0.05, 0.05, 0.052]),
+        C_TRIM => (M_TRIM, [0.012, 0.012, 0.013]),
+        C_PLATE => (M_CABIN, [0.60, 0.60, 0.58]),
+        // mirror glass shows the live view behind the car (see the mirror pass)
+        C_MIRROR => (M_MIRROR, [0.78, 0.86, 0.92]),
         C_RUBBER => (M_TIRE, [0.020, 0.019, 0.018]),
-        C_RIM => (M_RIM, [0.70, 0.70, 0.70]),
-        _ => DARK,
+        C_RIM => (M_RIM, [0.52, 0.52, 0.53]),
+        C_LINER => (M_CABIN, [0.36, 0.34, 0.31]),
+        C_DASH => (M_LEATHER, [0.022, 0.022, 0.024]),
+        C_LEATHER => (M_LEATHER, [0.165, 0.085, 0.045]),
+        C_CARPET => (M_CABIN, [0.040, 0.037, 0.034]),
+        C_PANEL => (M_CABIN, [0.060, 0.057, 0.054]),
+        C_ACCENT => (M_RIM, [0.42, 0.33, 0.25]),
+        // wheel arches and the gaps between panels: no shine at all
+        _ => (M_CABIN, [0.008, 0.008, 0.008]),
     }
 }
 
-/// One face, and with `back` its back side too (only the cabin and wheel need that: a back copy
-/// on the shell pokes through neighbouring panels as dark speckles). The back copy sits 1.5 mm behind the front one, so the two
-/// never share vertices (shared ones would average their opposite normals to nothing) or z-fight.
-/// With `c` the front copy is turned to face away from it (the cabin's spine, the wheel's hub),
-/// so neighbouring faces agree; the shell's winding was already made consistent when baking.
-fn both(k: &mut Kit, t: &[Vec3; 3], m: Mat, c: Option<Vec3>, back: bool) {
-    let n = (t[1] - t[0]).cross(t[2] - t[0]).normalize_or_zero();
-    let mid = (t[0] + t[1] + t[2]) / 3.0;
-    let (a, b, cc, n) = if c.is_none_or(|c| n.dot(mid - c) >= 0.0) { (t[0], t[1], t[2], n) } else { (t[0], t[2], t[1], -n) };
-    let s = -n * 0.0015;
-    k.tri(a, b, cc, m);
-    if back {
-        k.tri(a + s, cc + s, b + s, m);
+/// Add a mesh of the file, its colour (material in w) worked out per vertex from the authoring position.
+fn add(mb: &mut MeshBuilder, p: &Part, warp: impl Fn(Vec3) -> Vec3, turn: Quat, col: impl Fn(Vec3) -> [f32; 4]) {
+    let base = mb.verts.len() as u32;
+    mb.verts.extend(p.pos.iter().zip(&p.nrm).map(|(&v, &n)| Vertex { pos: warp(v).to_array(), nrm: (turn * n).to_array(), col: col(v) }));
+    mb.idx.extend(p.idx.iter().map(|i| i + base));
+}
+
+/// Add a mesh with the material of its class.
+fn add_solid(mb: &mut MeshBuilder, p: &Part, warp: impl Fn(Vec3) -> Vec3, turn: Quat) {
+    let (id, c) = mat(p.class);
+    match p.class {
+        // paint carries where it is on the car instead of a colour (see `livery`)
+        C_PAINT => add(mb, p, warp, turn, |v| (v + LIVERY_VAN).extend(M_PAINT).to_array()),
+        C_SCREEN | C_GAUGES => {
+            // displays carry where on the display they are, from the lower left
+            let (lo, hi) = p.pos.iter().fold((Vec3::MAX, Vec3::MIN), |(l, h), &v| (l.min(v), h.max(v)));
+            let size = (hi - lo).max(Vec3::splat(1e-3));
+            let cluster = (p.class == C_GAUGES) as u8 as f32;
+            add(mb, p, warp, turn, |v| [(v.x - lo.x) / size.x, (v.y - lo.y) / size.y, cluster, M_SCREEN]);
+        }
+        _ => add(mb, p, warp, turn, |_| [c[0], c[1], c[2], id]),
     }
 }
 
-/// The body's spine below `p`: a line along the van at mid width, a little above the sills.
-fn spine(t: &[Vec3; 3]) -> Vec3 {
-    let z = (t[0].z + t[1].z + t[2].z) / 3.0;
-    vec3(0.0, 0.85, z.clamp(0.9, 4.2))
-}
-
-fn is_cabin(c: u8) -> bool {
-    c == C_CABIN || c == C_CABIN_DARK
+fn build_layer(m: &Model, layer: u8, f: &Frame) -> MeshBuilder {
+    let mut mb = MeshBuilder::default();
+    for p in m.iter().filter(|p| p.layer == layer) {
+        add_solid(&mut mb, p, f.warp(), Quat::IDENTITY);
+        if p.class == C_LEATHER {
+            // the covers have hairline gaps where their panels meet: the same leather on their
+            // inside, lit like the outside, closes them
+            let (id, c) = mat(p.class);
+            let base = mb.verts.len() as u32;
+            mb.verts.extend(p.pos.iter().zip(&p.nrm).map(|(&v, &n)| Vertex { pos: f.warp()(v).to_array(), nrm: n.to_array(), col: [c[0], c[1], c[2], id] }));
+            mb.idx.extend(p.idx.chunks_exact(3).flat_map(|t| [t[0], t[2], t[1]]).map(|i| i + base));
+        }
+    }
+    mb
 }
 
 pub fn build_body(def: &CarDef) -> MeshBuilder {
     let Some(m) = model() else { return super::van_shape::build_body(def) };
-    let f = Frame::new(def);
-    let mut k = Kit::new(false);
-    k.rp_shift = LIVERY_VAN;
-    for (t, c) in &m.body {
-        if *c < C_GLASS && !is_cabin(*c) {
-            both(&mut k, t, mat(*c), None, *c != C_PAINT);
-        }
-    }
-    k.finish(&f.warp(), 35.0)
+    build_layer(m, L_BODY, &Frame::new(def))
 }
 
-/// The windows: each triangle twice, the outside face and a slightly sunk inside face that only
-/// shows cracks (see `glass_pane` in car.rs).
+/// The windows: the outside face, and a slightly sunk inside face that only shows cracks (see
+/// `glass_pane` in car.rs).
 pub fn build_glass(def: &CarDef) -> MeshBuilder {
     let Some(m) = model() else { return super::van_shape::build_glass(def) };
     let f = Frame::new(def);
-    let mut k = Kit::new(false);
-    let centre = vec3(0.0, 1.0, 2.6);
-    for (t, c) in &m.body {
-        if *c < C_GLASS {
+    let mut mb = MeshBuilder::default();
+    for p in m.iter().filter(|p| p.layer == L_WINDOWS && p.class >= C_GLASS) {
+        // (pane, privacy tint: below 0 is clearer than a windscreen)
+        let (kind, privacy) = match p.class - C_GLASS {
+            0 => (PANE_SCREEN, 0.0),
+            1 => (PANE_FRONT_SIDE, 0.0),
+            2 => (PANE_REAR_SIDE, 1.0),
+            3 => (PANE_REAR, 1.0),
+            4 => (PANE_LENS, -1.6),
+            _ => (PANE_LENS, 1.0),
+        };
+        add(&mut mb, p, f.warp(), Quat::IDENTITY, |_| [kind, 0.0, privacy, M_GLASS]);
+        if kind == PANE_LENS {
             continue;
         }
-        let kind = match c - C_GLASS {
-            0 => PANE_SCREEN,
-            1 => PANE_FRONT_SIDE,
-            3 => PANE_REAR,
-            _ => PANE_REAR_SIDE,
+        let inner = Part {
+            layer: p.layer,
+            class: p.class,
+            pos: p.pos.iter().zip(&p.nrm).map(|(&v, &n)| v - n * 0.003).collect(),
+            nrm: p.nrm.iter().map(|&n| -n).collect(),
+            idx: p.idx.chunks_exact(3).flat_map(|t| [t[0], t[2], t[1]]).collect(),
         };
-        let mut n = (t[1] - t[0]).cross(t[2] - t[0]).normalize_or_zero();
-        let mid = (t[0] + t[1] + t[2]) / 3.0;
-        let (a, b, cc) = if n.dot(mid - centre) >= 0.0 { (t[0], t[1], t[2]) } else { n = -n; (t[0], t[2], t[1]) };
-        let privacy = if kind == PANE_REAR_SIDE || kind == PANE_REAR { 1.0 } else { 0.0 };
-        k.tri(a, b, cc, (M_GLASS, [kind, 0.0, privacy]));
-        let s = -n * 0.003;
-        k.tri(a + s, cc + s, b + s, (M_GLASS, [kind, 1.0, 0.0]));
+        add(&mut mb, &inner, f.warp(), Quat::IDENTITY, |_| [kind, 1.0, 0.0, M_GLASS]);
     }
-    k.finish(&f.warp(), 30.0)
+    mb
 }
+/// Lamp covers and the glass roof: no pane of the damage model.
+const PANE_LENS: f32 = 5.0;
 
-/// The cabin: dashboard, seats, door cards. `lite` (seen through the windows from outside) keeps
-/// only the bigger pieces.
+/// The cabin: dashboard, seats, door cards. `lite` is what shows through the windows from outside,
+/// where the steering wheel (drawn apart from the driver's seat) has to be part of it.
 pub fn build_interior(def: &CarDef, lite: bool) -> MeshBuilder {
     let Some(m) = model() else { return super::van_shape::build_interior(def, lite) };
     let f = Frame::new(def);
-    let mut k = Kit::new(false);
-    for (t, c) in &m.body {
-        if !is_cabin(*c) {
-            continue;
-        }
-        if lite && (t[1] - t[0]).cross(t[2] - t[0]).length() < 2e-3 {
-            continue;
-        }
-        both(&mut k, t, mat(*c), Some(spine(t)), true);
-    }
-    if !lite {
-        // from the driver's seat the shell is seen from inside: the roof lining, pillars and door
-        // skins, as a pale trim face 4 mm in from the paint (the outside is drawn one-sided)
-        for (t, c) in &m.body {
-            if *c == C_PAINT {
-                let s = -(t[1] - t[0]).cross(t[2] - t[0]).normalize_or_zero() * 0.004;
-                k.tri(t[0] + s, t[2] + s, t[1] + s, (M_CABIN, [0.30, 0.29, 0.27]));
-            }
-        }
-    }
-    k.finish(&f.warp(), 35.0)
+    build_layer(m, if lite { L_CABIN_SEEN } else { L_CABIN }, &f)
 }
 
-/// The model's own wheel (tyre and alloy), scaled to the CarDef's tyre. Axle along x, both faces dressed.
+/// The model's own wheel (tyre and alloy), scaled to the CarDef's tyre. Axle along x.
 pub fn build_wheel(def: &CarDef) -> MeshBuilder {
     let Some(m) = model() else { return super::car::build_wheel_generic(def) };
     let s = def.tires.radius / TYRE_R;
-    let mut k = Kit::new(false);
-    for (t, c) in &m.wheel {
-        both(&mut k, &[t[0] * s, t[1] * s, t[2] * s], mat(*c), Some(Vec3::ZERO), true);
+    let mut mb = MeshBuilder::default();
+    for p in m.iter().filter(|p| p.layer == L_WHEEL) {
+        add_solid(&mut mb, p, |v| v * s, Quat::IDENTITY);
     }
-    k.finish(&|p| p, 30.0)
+    mb
+}
+
+/// The model's own steering wheel, centred on the origin and facing +Z; None without the model.
+pub fn build_steering_wheel(def: &CarDef) -> Option<MeshBuilder> {
+    if def.body.style != crate::car_def::BodyStyle::Van {
+        return None;
+    }
+    let turn = Quat::from_rotation_x(STEER_TILT);
+    let mut mb = MeshBuilder::default();
+    for p in model()?.iter().filter(|p| p.layer == L_STEERING) {
+        add_solid(&mut mb, p, |v| turn * (v - STEER_HUB), turn);
+    }
+    Some(mb)
 }
 
 pub fn steering_wheel_mount(def: &CarDef) -> (Vec3, f32) {
     if model().is_none() {
         return super::van_shape::steering_wheel_mount(def);
     }
-    (Frame::new(def).to_body(-0.41, 1.02, 1.78), 0.42)
+    (Frame::new(def).to_body(STEER_HUB.x, STEER_HUB.y, STEER_HUB.z), STEER_TILT)
 }
 
 pub fn driver_eye(def: &CarDef) -> Vec3 {
@@ -253,12 +294,12 @@ mod tests {
     fn model_file_parses() {
         // only where the personal model is installed
         let Some(m) = super::model() else { return };
-        assert!(m.body.len() > 50_000 && m.wheel.len() > 1000);
-        let glass = m.body.iter().filter(|(_, c)| *c >= super::C_GLASS).count();
-        assert!(glass > 100, "glass tris {glass}");
+        let tris = |l: u8| m.iter().filter(|p| p.layer == l).map(|p| p.idx.len() / 3).sum::<usize>();
+        assert!(tris(super::L_BODY) > 50_000 && tris(super::L_WHEEL) > 1000 && tris(super::L_STEERING) > 1000);
+        assert!(tris(super::L_WINDOWS) > 100);
         let def = crate::car_def::CarDef::load("assets/cars/silencina.toml").unwrap();
         let (full, lite) = (super::build_interior(&def, false), super::build_interior(&def, true));
         println!("interior {} lite {}", full.idx.len() / 3, lite.idx.len() / 3);
-        assert!(lite.idx.len() * 3 < full.idx.len());
+        assert!(lite.idx.len() < full.idx.len());
     }
 }

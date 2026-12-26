@@ -36,6 +36,7 @@ struct Globals {
     wake: array<vec4<f32>, 32>, // the car's wake: x, z, age (s), strength (0: unused)
     mirror_vp: mat4x4<f32>,     // the rear-facing mirror camera
     mirror: vec4<f32>,          // x: live mirrors on, yzw: the mirror camera's eye
+    dash: vec4<f32>,            // the instrument panel: km/h, revs (0..1 of the red line), gear, unused
 };
 @group(0) @binding(0) var<uniform> g: Globals;
 @group(0) @binding(1) var sky_tex: texture_2d<f32>;
