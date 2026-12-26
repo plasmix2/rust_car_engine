@@ -773,6 +773,23 @@ fn fs_mesh(in: MOut) -> @location(0) vec4<f32> {
             let dust = smoothstep(0.55, 0.10, up) * 0.35;
             col = mix(in.col.rgb, vec3<f32>(0.16, 0.12, 0.08), dust) * (sun * nl + amb) + env(R) * fres * 0.6 * ao + min(sun * ggx(N, V, L, 0.45, 0.04) * 0.4, vec3<f32>(3.0));
         }
+        case 20: {
+            // Theo's flannel: col.xyz is where this thread sits on the standing figure
+            let q = in.col.rgb;
+            let across = q.x + q.z;
+            var base = vec3<f32>(0.048, 0.027, 0.022);
+            for (var k = 0; k < 2; k++) {
+                let f = fract(select(across, q.y, k == 1) / 0.09);
+                let aa = clamp(fwidth(select(across, q.y, k == 1) / 0.09), 0.001, 0.25);
+                let band = smoothstep(0.05 - aa, 0.05 + aa, f) - smoothstep(0.32 - aa, 0.32 + aa, f);
+                let dark = smoothstep(0.52 - aa, 0.52 + aa, f) - smoothstep(0.74 - aa, 0.74 + aa, f);
+                let line = smoothstep(0.84 - aa, 0.84 + aa, f) - smoothstep(0.88 - aa, 0.88 + aa, f);
+                base = mix(base, vec3<f32>(0.165, 0.115, 0.095), band * 0.5);
+                base = mix(base, vec3<f32>(0.008, 0.007, 0.008), dark * 0.65);
+                base = mix(base, vec3<f32>(0.27, 0.19, 0.155), line * 0.55);
+            }
+            col = base * (sun * nl + amb + hl) + env(R) * pow(1.0 - nv, 5.0) * 0.04;
+        }
         case 7: {
             let base = in.col.rgb * in.tint.rgb;
             let fres = 0.04 + 0.96 * pow(1.0 - nv, 5.0);

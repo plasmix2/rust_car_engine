@@ -24,6 +24,8 @@ const THIGH_R: usize = 16;
 const SHIN_R: usize = 17;
 const FOOT_R: usize = 18;
 pub const BONES: usize = 19;
+/// flannel, woven by the shader from the rest position the vertex carries in its colour
+const M_PLAID: f32 = 20.0;
 const PARENT: [usize; BONES] = [0, 0, 1, 2, 3, 2, 5, 6, 7, 2, 9, 10, 11, 0, 13, 14, 0, 16, 17];
 
 /// Where the figure stands and how it moves; the renderer turns it into a posed mesh.
@@ -44,7 +46,7 @@ pub struct Pose {
 struct SkinVert {
     pos: Vec3,
     nrm: Vec3,
-    col: [f32; 3],
+    col: [f32; 4],
     bone: [u8; 4],
     weight: [f32; 4],
 }
@@ -72,13 +74,13 @@ impl<'a> Reader<'a> {
         Vec3::from_array(std::array::from_fn(|i| f32::from_le_bytes(b[i * 4..i * 4 + 4].try_into().unwrap())))
     }
     /// position, normal, colour
-    fn vertex(&mut self) -> (Vec3, Vec3, [f32; 3]) {
+    fn vertex(&mut self) -> (Vec3, Vec3, [f32; 3], u8) {
         let p = self.vec3();
         let n = self.take(4);
         let c = self.take(4);
         let n = Vec3::new(n[0] as i8 as f32, n[1] as i8 as f32, n[2] as i8 as f32) / 127.0;
         // colours are stored square-root coded
-        (p, n, std::array::from_fn(|i| (c[i] as f32 / 255.0).powi(2)))
+        (p, n, std::array::from_fn(|i| (c[i] as f32 / 255.0).powi(2)), c[3])
     }
 }
 
@@ -91,7 +93,8 @@ impl Figure {
         let (nv, ni) = (r.u32(), r.u32());
         let skin = (0..nv)
             .map(|_| {
-                let (pos, nrm, col) = r.vertex();
+                let (pos, nrm, c, flag) = r.vertex();
+                let col = if flag == 0 { [pos.x, pos.y, pos.z, M_PLAID] } else { [c[0], c[1], c[2], M_PROP] };
                 let bone = r.take(4).try_into().unwrap();
                 let w = r.take(4);
                 SkinVert { pos, nrm, col, bone, weight: std::array::from_fn(|i| w[i] as f32 / 255.0) }
@@ -104,7 +107,7 @@ impl Figure {
                 let mut m = MeshBuilder::default();
                 m.verts = (0..nv)
                     .map(|_| {
-                        let (p, n, c) = r.vertex();
+                        let (p, n, c, _) = r.vertex();
                         Vertex { pos: p.to_array(), nrm: n.to_array(), col: [c[0], c[1], c[2], M_PROP] }
                     })
                     .collect();
@@ -157,15 +160,15 @@ impl Figure {
         // arms: bring them down from the rest pose, then swing against the legs
         for (upper, fore, hand, side, ph) in [(UPPER_L, FORE_L, HAND_L, -1.0f32, std::f32::consts::PI), (UPPER_R, FORE_R, HAND_R, 1.0, 0.0)] {
             let dir = (self.rest[fore] - self.rest[upper]).normalize();
-            let down = Quat::from_rotation_arc(dir, Vec3::new(side * 0.13, -1.0, 0.02).normalize());
+            let down = Quat::from_rotation_arc(dir, Vec3::new(side * 0.09, -1.0, 0.02).normalize());
             let swing = mix(0.40, 0.75) * (t + ph).sin() * moving;
             let flex = mix(0.28, 1.45) * moving + 0.12 + 0.2 * (t + ph).sin().max(0.0) * moving;
             let air = if p.grounded { 0.0 } else { 0.55 };
             q[upper] = rz(side * air) * rx(swing - run * 0.1) * down;
             q[fore] = rx(flex);
             if upper == UPPER_R && phone > 0.0 {
-                q[upper] = q[upper].slerp(rz(-0.04) * rx(0.34) * down, phone);
-                q[fore] = q[fore].slerp(ry(0.45) * rx(1.45), phone);
+                q[upper] = q[upper].slerp(rz(-0.04) * rx(0.22) * down, phone);
+                q[fore] = q[fore].slerp(ry(0.45) * rx(1.12), phone);
             }
             q[hand] = Quat::IDENTITY;
         }
@@ -197,7 +200,7 @@ impl Figure {
                     mat += m[v.bone[k] as usize] * v.weight[k];
                 }
             }
-            Vertex { pos: mat.transform_point3(v.pos).to_array(), nrm: mat.transform_vector3(v.nrm).normalize_or_zero().to_array(), col: [v.col[0], v.col[1], v.col[2], M_PROP] }
+            Vertex { pos: mat.transform_point3(v.pos).to_array(), nrm: mat.transform_vector3(v.nrm).normalize_or_zero().to_array(), col: v.col }
         }));
     }
 

@@ -11,6 +11,8 @@ import json, struct, sys
 import numpy as np
 
 SRC, OUT = sys.argv[1], sys.argv[2]
+# optional: a near-frontal photo of the face, to fit its shape and colour it from
+FACE = sys.argv[sys.argv.index("--face") + 1] if "--face" in sys.argv else None
 HEIGHT = 1.854  # 6 ft 1 in
 rng = np.random.default_rng(7)
 
@@ -45,11 +47,39 @@ for name, w in [
     ("mouth-lowerlip-volume-incr", 0.35),
     ("chin-height-incr", 0.15),
     ("chin-width-incr", 0.15),
+    ("l-eye-height2-incr", 0.4), ("r-eye-height2-incr", 0.4),
+    ("l-eye-scale-incr", 0.15), ("r-eye-scale-incr", 0.15),
 ]:
     try:
         target(name, w)
     except FileNotFoundError:
         print("no target", name)
+
+# the base mesh's fingers are straight and spread: curl them into a relaxed hand
+_sk = json.load(open(f"{SRC}/default.mhskel"))
+_w = json.load(open(f"{SRC}/default_weights.mhw"))["weights"]
+_J = lambda b, e="head": V[_sk["joints"][_sk["bones"][b][e]]].mean(axis=0)
+for side in "LR":
+    wrist = _J(f"wrist.{side}")
+    palm_n = np.cross(_J(f"finger2-1.{side}") - wrist, _J(f"finger5-1.{side}") - wrist)
+    palm_n /= np.linalg.norm(palm_n)
+    if palm_n[1] > 0:
+        palm_n = -palm_n  # palms face down in the base pose
+    for f in range(2, 6):
+        for seg, ang in ((3, 0.35), (2, 0.45), (1, 0.22)):
+            base = _J(f"finger{f}-{seg}.{side}")
+            d = _J(f"finger{f}-{seg}.{side}", "tail") - base
+            axis = np.cross(d / np.linalg.norm(d), palm_n)
+            axis /= np.linalg.norm(axis)
+            w = np.zeros(len(V))
+            for k in range(seg, 4):
+                for i, v in _w.get(f"finger{f}-{k}.{side}", []):
+                    w[i] += v
+            w = np.clip(w, 0, 1)
+            m = w > 0
+            th = (ang * w[m])[:, None]
+            r = V[m] - base
+            V[m] = base + r * np.cos(th) + np.cross(axis, r) * np.sin(th) + axis * (r @ axis)[:, None] * (1 - np.cos(th))
 
 # to the game's frame: metres, y up, facing -z (so the character's left is -x)
 V = V * np.array([-0.1, 0.1, -0.1])
@@ -138,6 +168,102 @@ remap[body_ids] = np.arange(len(body_ids))
 Q = remap[np.array(faces["body"])]
 P, A, Q = catmull(V[body_ids], W[body_ids], Q)
 
+# ---------------------------------------------------------------- fit the face to a photo
+# (mm right of centre towards his right, mm above (eyes - 30)) on the mesh  ->  pixel in the photo
+MARKS = [
+    ((43, 27), (221, 405)), ((20, 23.5), (289, 398)), ((30, 28), (261, 398)),
+    ((-20, 23.5), (393, 377)), ((-43, 27), (468, 354)), ((-30, 28), (431, 361)),
+    ((0, -12), (350, 503)), ((16, -13), (305, 513)), ((-16, -13), (410, 497)), ((0, -22), (363, 525)),
+    ((0, 27), (338, 370)), ((24, -42), (302, 592)), ((-24, -42), (450, 570)), ((0, -35), (370, 560)),
+    ((0, -40), (372, 582)), ((0, -52), (372, 616)), ((0, -92), (397, 685)),
+    ((64, -42), (238, 550)), ((-64, -42), (542, 560)), ((74, 27), (190, 403)), ((-74, 27), (558, 357)),
+    ((-12, 40), (373, 302)), ((-50, 40), (508, 305)),
+]
+EYE_Y = V[sorted({i for f in faces["helper-l-eye"] for i in f}), 1].mean()
+base_y = EYE_Y - 0.03
+
+def mark3(m):
+    x, y = m[0] / 1000, base_y + m[1] / 1000
+    head_v = P[(P[:, 1] > base_y - 0.12) & (P[:, 2] < 0.0)]
+    if abs(m[0]) >= 60:  # outline points: the widest skin at that height, ahead of the ear
+        q = head_v[(np.abs(head_v[:, 1] - y) < 0.004) & (head_v[:, 2] < -0.075)]
+        return q[(np.sign(x) * q[:, 0]).argmax()]
+    near = head_v[(np.abs(head_v[:, 0] - x) < 0.004) & (np.abs(head_v[:, 1] - y) < 0.004)]
+    return np.array([x, y, near[:, 2].min()])
+
+X3 = np.array([mark3(m) for m, _ in MARKS])
+UV = np.array([u for _, u in MARKS], float)
+CENTRE = np.array([0, base_y, X3[:, 2].mean()])
+DIST = 0.55  # arm's length
+
+def rot(r):
+    th = np.linalg.norm(r)
+    if th < 1e-9:
+        return np.eye(3)
+    k = r / th
+    K = np.array([[0, -k[2], k[1]], [k[2], 0, -k[0]], [-k[1], k[0], 0]])
+    return np.eye(3) + np.sin(th) * K + (1 - np.cos(th)) * K @ K
+
+def project(X, q):
+    """camera in front of the face looking +z; image x runs towards his left (-x)"""
+    c = (X - CENTRE) @ rot(q[:3]).T
+    c = c * [-1, -1, 1] + [q[3], q[4], DIST]
+    return q[5] * c[:, :2] / c[:, 2:3] + [368, 396]
+
+def fit(X):
+    q = np.array([0, 0, 0, 0, 0, 2000.0])
+    w = np.ones(len(X))
+    w[[17, 18, 19, 20]] = 0.4
+    res = lambda q: np.concatenate([((project(X, q) - UV) * w[:, None]).ravel(), q[:3] * 40])
+    lam = 1e-2
+    for _ in range(200):
+        r = res(q)
+        J = np.stack([(res(q + e) - r) / 1e-5 for e in np.eye(6) * 1e-5], 1)
+        step = np.linalg.solve(J.T @ J + lam * np.diag(np.diag(J.T @ J)), -J.T @ r)
+        if (res(q + step) ** 2).sum() < (r ** 2).sum():
+            q += step; lam *= 0.5
+        else:
+            lam *= 3
+    return q
+
+TEX = P.copy()  # where each skin vertex lands on the photo's face
+cam = None
+if FACE:
+    cam = fit(X3)
+    R = rot(cam[:3])
+    c = (X3 - CENTRE) @ R.T * [-1, -1, 1] + [cam[3], cam[4], DIST]
+    want = (UV - [368, 396]) / cam[5] * c[:, 2:3]
+    dc = np.zeros_like(c)
+    dc[:, :2] = want - c[:, :2]
+    D = (dc * [-1, -1, 1]) @ R
+    D[:, 2] = 0
+    # the geometry keeps a symmetrical version of the change; the colour is looked up exactly
+    Ds = D.copy()
+    for i, (m, _) in enumerate(MARKS):
+        j = [k for k, (n, _) in enumerate(MARKS) if n == (-m[0], m[1])]
+        if j:
+            Ds[i] = (D[i] + D[j[0]] * [-1, 1, 1]) / 2
+    anchors = np.array([[0, base_y + 0.03, 0.06], [0, base_y + 0.14, -0.05], [0.08, base_y + 0.03, 0.01],
+                        [-0.08, base_y + 0.03, 0.01], [0, base_y - 0.17, -0.06], [0.06, base_y - 0.12, 0.0],
+                        [-0.06, base_y - 0.12, 0.0], [0, base_y + 0.11, -0.12]])
+    K = np.vstack([X3, anchors])
+    kern = lambda a, b: np.exp(-((a[:, None] - b[None]) ** 2).sum(2) / (2 * 0.022 ** 2))
+    G = kern(K, K) + 0.03 * np.eye(len(K))
+    ws = np.linalg.solve(G, np.vstack([Ds, anchors * 0]))
+    we = np.linalg.solve(G, np.vstack([D, anchors * 0]))
+    def warp(X, w):
+        fade = np.clip((X[:, 1] - (base_y - 0.16)) / 0.05, 0, 1)[:, None]
+        out = X.copy()
+        m = X[:, 1] > base_y - 0.17
+        out[m] += (kern(X[m], K) @ w) * fade[m]
+        return out
+    TEX = warp(P, we)
+    P = warp(P, ws)
+    V = warp(V, ws)
+    print("fit error px", np.abs(project(warp(X3, we), cam) - UV).mean())
+    if "--cam" in sys.argv:
+        json.dump(dict(R=R.tolist(), eye_y=float(EYE_Y)), open(sys.argv[sys.argv.index("--cam") + 1], "w"))
+
 def normals(P, T):
     n = np.zeros_like(P)
     fn = np.cross(P[T[:, 1]] - P[T[:, 0]], P[T[:, 2]] - P[T[:, 0]])
@@ -210,14 +336,14 @@ C = blend(C, LIP, lip_w * 1.3)
 C = blend(C, LIP * 0.35, blob(0, mouth_y, lipz + 0.008, 0.024, 0.0022, 0.022) * face_front)
 # stubble over chin and jaw
 jaw = is_head & (y < mouth_y - 0.008) & (y > mouth_y - 0.075) & (z < EZ + 0.075)
-C = blend(C, STUBBLE, jaw * (0.25 + 0.55 * (noise(P, 0.0022) > 0.55)) * (lip_w < 0.2) * np.clip((z < EZ + 0.04) * 1.0 + 0.4, 0, 1))
+C = blend(C, STUBBLE, jaw * (0.55 + 0.15 * noise(P, 0.003)) * (lip_w < 0.2) * np.clip((z < EZ + 0.04) * 1.0 + 0.4, 0, 1))
 lipup = is_head & (np.abs(x) < 0.033) & (y > mouth_y + 0.008) & (y < nose[1] - 0.006) & (z < lipz + 0.03)
-C = blend(C, STUBBLE, lipup * 0.5)
+C = blend(C, STUBBLE, lipup * 0.6)
 
 # scalp: where hair grows. zr = behind the eyes, m
 zr = z - EZ
 def hairline(zr):
-    return EY + np.interp(zr, [-0.03, 0.02, 0.045, 0.065, 0.09, 0.13], [0.066, 0.062, 0.035, 0.022, -0.035, -0.055])
+    return EY + np.interp(zr, [-0.03, 0.02, 0.04, 0.055, 0.075, 0.09, 0.13], [0.052, 0.05, 0.03, -0.012, 0.012, -0.035, -0.055])
 ear = (np.abs(x) > 0.066) & (y < EY + 0.028) & (y > EY - 0.055) & (zr > 0.055) & (zr < 0.125)
 scalp = is_head & (y > hairline(zr)) & ~ear
 C[scalp] = SCALP
@@ -267,13 +393,26 @@ C[polo] = POLO * (0.9 + 0.2 * noise(P[polo], 0.004))[:, None]
 C[torso & (np.abs(np.abs(x) - open_w) < 0.012) & (z < fz - 0.02)] = lin(28, 24, 24)  # zip edge
 C[polo & (np.abs(x) < 0.006) & (y > neck_y - 0.2)] = POLO * 0.45                       # placket
 
+# cloth hangs over the muscles: relax it before pushing it off the skin
+edges = np.unique(np.sort(np.vstack([T[:, [0, 1]], T[:, [1, 2]], T[:, [2, 0]]]), axis=1), axis=0)
+def relax(mask, times):
+    for _ in range(times):
+        acc, cnt = np.zeros_like(P2), np.zeros(len(P2))
+        for a_, b_ in ((0, 1), (1, 0)):
+            np.add.at(acc, edges[:, a_], P2[edges[:, b_]])
+            np.add.at(cnt, edges[:, a_], 1)
+        P2[mask] += 0.6 * (acc[mask] / np.maximum(cnt[mask], 1)[:, None] - P2[mask])
+relax(torso & ~polo, 30)
+relax(sleeve, 8)
+N = normals(P2, T)
+
 # push the cloth off the skin
 off = np.zeros(len(P))
-off[torso] = 0.017
+off[torso] = 0.026
 off[polo] = 0.007
-off[sleeve] = 0.012
+off[sleeve] = 0.017
 hem = jacket & ~arm & (y < waist)
-off[hem] = 0.024
+off[hem] = 0.032
 P2[jacket | polo] += N[jacket | polo] * off[jacket | polo][:, None]
 
 # trousers: round each leg out into a loose tube
@@ -364,23 +503,26 @@ def unit(v):
 # eyes: white, blue-grey iris with a darker rim, pupil
 def eye_col(d):
     look = -d[:, 2]
-    c = np.tile(lin(214, 204, 198), (len(d), 1))
-    c[look > 0.855] = lin(58, 76, 92)
-    c[look > 0.885] = lin(128, 154, 170)
-    c[look > 0.975] = lin(14, 12, 12)
+    c = np.tile(lin(178, 160, 152), (len(d), 1))
+    c[look > 0.892] = lin(34, 40, 46)
+    c[look > 0.912] = lin(88, 100, 108)
+    c[look > 0.978] = lin(16, 14, 14)
     return c
 for e in eyes:
     head.ball(e + [0, 0, -0.0008], [eye_r * 0.98] * 3, eye_col, 30, 40)
 
 # eyelashes: MakeHuman's own lash strips, dark
 for g in faces:
-    if "eyelashes" in g:
+    if "eyelashes" in g and np.mean([V[i][1] for f in faces[g] for i in f]) > EY:
         ids = sorted({i for f in faces[g] for i in f})
         mp = {v: k for k, v in enumerate(ids)}
         q = np.array([[mp[i] for i in f] for f in faces[g]])
         t = tris(q)
-        head.add(V[ids], t, lin(28, 18, 14))
-        head.add(V[ids], t[:, ::-1], lin(28, 18, 14))
+        lv = V[ids]
+        lid = np.array([0, EY, lv[:, 2].max()])
+        lv = lv + (lv - [np.sign(lv[:, 0].mean()) * eyes[1][0], EY, lv[:, 2].max()]) * [0, -0.35, -0.35]
+        head.add(lv, t, lin(52, 36, 28))
+        head.add(lv, t[:, ::-1], lin(52, 36, 28))
 
 # nearest skin, for laying hairs onto the face
 face_pts = P2[is_head]
@@ -397,16 +539,16 @@ def on_skin(px, py, lift):
 
 # thick dark brows
 for s in (-1, 1):
-    for k in range(230):
+    for k in range(330):
         t = rng.random()
-        bx = s * (0.011 + 0.048 * t) + rng.normal(0, 0.001)
-        by = EY + 0.0215 + 0.006 * np.sin(np.pi * min(t * 1.15, 1)) - 0.004 * max(t - 0.75, 0) / 0.25 + rng.normal(0, 0.0022 * (1 - 0.5 * t))
-        a = on_skin(bx, by, 0.0006)
-        b = on_skin(bx + s * 0.007, by + 0.0025 * (1 - 1.8 * t), 0.0017)
-        head.strand([a, (a + b) / 2 + [0, 0, -0.0007], b], 0.00055, 0.00012, lin(32, 21, 15))
+        bx = s * (0.009 + 0.046 * t) + rng.normal(0, 0.001)
+        by = EY + 0.0178 + 0.0035 * min(t * 1.6, 1) - 0.004 * max(t - 0.7, 0) / 0.3 + rng.normal(0, 0.0024 * (1 - 0.55 * t))
+        a = on_skin(bx, by, 0.0004)
+        b = on_skin(bx + s * 0.0065, by + 0.0028 * (1 - 1.9 * t), 0.0012)
+        head.strand([a, (a + b) / 2 + [0, 0, -0.0005], b], 0.0004, 0.0001, lin(40, 26, 18) * rng.uniform(0.7, 1.3))
 
 # moustache: full, parted in the middle, drooping past the corners
-for k in range(550):
+for k in range(420 if FACE else 550):
     s = rng.choice([-1, 1])
     t = rng.random() ** 0.9
     bx = s * (0.001 + 0.029 * t)
@@ -415,6 +557,75 @@ for k in range(550):
     b = on_skin(bx + s * 0.006, by - 0.0045 - 0.004 * t + rng.normal(0, 0.001), 0.0030 * (1 - 0.6 * t) + 0.0008)
     col = lin(82, 55, 36) if rng.random() < 0.6 else lin(128, 90, 58)
     head.strand([a, (a + b) / 2 + [0, 0.0006, -0.0018], b], 0.0005, 0.0001, col * rng.uniform(0.7, 1.1))
+
+# the face gets its own, much finer mesh: it only turns with the head
+def linear_split(T, *attrs):
+    e = np.sort(np.stack([T, np.roll(T, -1, 1)], 2).reshape(-1, 2), 1)
+    E, inv = np.unique(e, axis=0, return_inverse=True)
+    inv = inv.reshape(-1, 3) + len(attrs[0])
+    attrs = [np.vstack([a, (a[E[:, 0]] + a[E[:, 1]]) / 2]) for a in attrs]
+    a, b, c = T.T
+    ab, bc, ca = inv.T
+    T = np.concatenate([np.stack(t, 1) for t in ((a, ab, ca), (ab, b, bc), (ca, bc, c), (ab, bc, ca))])
+    return (T, *attrs)
+
+rigid = A[:, B["head"]] > 0.93
+inface = rigid & (z < EZ + 0.05) & (np.abs(x) < 0.068) & (y < EY + 0.062) & (y > base_y - 0.115)
+ft = inface[T].all(1)
+ids, loc = np.unique(T[ft], return_inverse=True)
+T = T[~ft]
+FT, FP, FN, FC, FX = loc.reshape(-1, 3), P2[ids], N2[ids], C[ids], TEX[ids]
+for _ in range(2):
+    FT, FP, FN, FC, FX = linear_split(FT, FP, FN, FC, FX)
+FN /= np.linalg.norm(FN, axis=1, keepdims=True)
+
+if FACE:
+    from PIL import Image, ImageDraw, ImageFilter
+    img = Image.open(FACE).convert("RGB")
+    px = (np.asarray(img.filter(ImageFilter.GaussianBlur(0.5)), float) / 255) ** 2.2
+    H, Wd = px.shape[:2]
+    Z = lambda pts: [(150 + a / 3, 230 + b / 3) for a, b in pts]  # read off a 3x crop
+    def mask(pts, blur):
+        m = Image.new("L", (Wd, H), 0)
+        ImageDraw.Draw(m).polygon(Z(pts), fill=255)
+        return np.asarray(m.filter(ImageFilter.GaussianBlur(blur)), float) / 255
+    face_m = mask([(150, 470), (150, 640), (230, 850), (330, 990), (470, 1170), (600, 1290), (740, 1345), (890, 1270), (1040, 1120),
+                   (1140, 960), (1200, 740), (1200, 420), (1130, 190), (930, 115), (800, 140), (660, 200), (520, 310), (330, 330), (200, 420)], 7)
+    def look(q):
+        u = np.clip(q[:, 0], 0, Wd - 1.001); v = np.clip(q[:, 1], 0, H - 1.001)
+        i, j = v.astype(int), u.astype(int)
+        fv, fu = (v - i)[:, None], (u - j)[:, None]
+        rgb = (px[i, j] * (1 - fu) + px[i, j + 1] * fu) * (1 - fv) + (px[i + 1, j] * (1 - fu) + px[i + 1, j + 1] * fu) * fv
+        return rgb, face_m[i, j]
+    # the brow and forehead on his right are under hair in the photo: mirror the clear side
+    src = FX.copy()
+    hid = (src[:, 0] > -0.004) & (src[:, 1] > EY + 0.007)
+    src[hid, 0] = -np.abs(src[hid, 0]) - 0.004
+    rgb, m = look(project(src, cam))
+    cheek = np.median(look(np.array([[490, 455], [500, 470], [225, 470], [235, 485], [345, 340]], float))[0], axis=0)
+    gain = (SKIN / cheek) ** 0.75
+    rgb = np.clip(rgb * gain, 0, 1)
+    camdir = rot(cam[:3]).T @ np.array([0, 0, -1.0])
+    w = np.clip((FN @ camdir - 0.2) / 0.35, 0, 1) * np.clip((m - 0.15) / 0.7, 0, 1)
+    w *= np.clip((EY + 0.062 - FP[:, 1]) / 0.015, 0, 1)
+    # flat skin wherever the photo does not reach, so there is no seam of another colour
+    base = FC.copy()
+    stub = np.clip((mouth_y - 0.005 - FP[:, 1]) / 0.02, 0, 1)[:, None]
+    base = SKIN * (1 - 0.3 * stub) + STUBBLE * 0.3 * stub
+    FC = base * (1 - w[:, None]) + rgb * w[:, None]
+    seam = (np.abs(FP[:, 1] - mouth_y) < 0.004) & (np.abs(FP[:, 0]) < 0.026) & (FP[:, 2] < lipz + 0.03) & (np.abs(FN[:, 1]) > 0.55)
+    FC[seam] = lin(118, 60, 58)
+    speck = stub[:, 0] * (noise(FP, 0.0016) > 0.62) * (np.abs(FP[:, 1] - mouth_y) > 0.016)
+    FC *= (1 - 0.22 * speck)[:, None]
+    # whiskers take their colour from the photo too
+    for i, col in enumerate(head.c):
+        pts = head.p[i]
+        if len(pts) == 9 and abs(pts[:, 1].mean() - mouth_y - 0.012) < 0.012:
+            c_, m_ = look(project(pts.mean(0, keepdims=True), cam))
+            head.c[i] = np.broadcast_to(np.clip(c_[0] * gain * 0.3 + lin(72, 46, 30) * 0.55, 0, 1), col.shape).copy()
+
+head.add(FP, FT, FC, FN)
+N2 = np.where(np.isfinite(N2), N2, 0)
 
 # curls
 scalp_tris = T[scalp[T].all(1)]
@@ -457,49 +668,83 @@ def hair_col():
     return HAIR_D * (1 - k) + HAIR_L * k
 
 # clumps: a handful of hairs sharing one curl, so it reads as locks rather than fuzz
-pts, nrm = roots(560)
+def bumps(q, s_):
+    return (np.sin(q[:, 0] / s_ + 1.3 * np.sin(q[:, 2] / s_)) * np.sin(q[:, 1] / s_ + 2.1) * np.sin(q[:, 2] / s_ + np.sin(q[:, 0] / s_)))
+
+# the mass of the hair: the scalp puffed out, lumpy, so no skin shows between curls
+HT, HP, HN = scalp_tris, P2.copy(), N2.copy()
+ids, loc = np.unique(HT, return_inverse=True)
+HT, HP, HN = loc.reshape(-1, 3), HP[ids], HN[ids]
+HT, HP, HN = linear_split(HT, HP, HN)
+topn = np.clip((HP[:, 1] - (EY + 0.06)) / 0.05, 0, 1)
+edge = np.clip((HP[:, 1] - hairline(HP[:, 2] - EZ)) / 0.02, 0, 1)
+puff = edge * (0.008 + 0.017 * topn + 0.004 * topn * bumps(HP, 0.006) + 0.0012 * bumps(HP, 0.0028))
+HP = HP + HN * puff[:, None]
+tone = np.clip(0.5 + 0.6 * bumps(HP, 0.0045), 0, 1)
+head.add(HP, HT, HAIR_D * 0.75 + (HAIR_L * 0.45) * tone[:, None])
+
+def lock(p, n, length, rad, lift, flow, turns, col, strands, thick, seg=9):
+    """one curl: a few thick hairs wound together"""
+    flow = unit(flow - n * (flow @ n) * 0.6)
+    e1 = unit(np.cross(flow, n)); e2 = np.cross(flow, e1)
+    ph, hand = rng.uniform(0, 6.28), rng.choice([-1, 1])
+    for h in range(strands):
+        off = rng.normal(0, thick * 1.1, 3)
+        pts = []
+        for i in range(seg):
+            t = i / (seg - 1)
+            axis = p + n * (lift * np.sin(min(t * 1.3, 1) * np.pi / 2)) + flow * length * t + np.array([0, -length * 0.3 * t * t, 0])
+            r = rad * min(1, 0.25 + t * 2)
+            ang = ph + hand * turns * 2 * np.pi * t
+            q = axis + r * (np.cos(ang) * e1 + np.sin(ang) * e2) + off * (1 - 0.6 * t * t)
+            pts.append(keep_off(q, 0.004) if i else q)
+        head.strand(pts, thick * 1.25, thick * 0.3, col * (0.8 + 0.14 * h))
+
+# short, dense hair over the sides and back
+pts, nrm = roots(700)
 for p, n in zip(pts, nrm):
-    topness = np.clip((p[1] - (EY + 0.055)) / 0.05, 0, 1)
-    fr = p[2] - EZ
-    if topness > 0.3:
-        flow = np.array([np.sign(p[0]) * 0.35 + rng.normal(0, 0.45), 0.15, -1.0 + rng.normal(0, 0.5)])
-        length = rng.uniform(0.035, 0.065)
-        lift = rng.uniform(0.012, 0.042) * (1.0 if fr > 0.0 else 0.8)
-        rad = rng.uniform(0.006, 0.011)
-        if fr < 0.035:  # the fringe falls over the forehead
-            flow = np.array([rng.normal(0, 0.5), -0.55, -0.8])
-            length = rng.uniform(0.03, 0.05)
-            lift = rng.uniform(0.012, 0.028)
-    else:  # shorter at the sides and back
+    if p[1] < EY + 0.065:
         flow = np.array([rng.normal(0, 0.3), -1.0, rng.normal(0.2, 0.3)])
-        length = rng.uniform(0.014, 0.028)
-        lift = rng.uniform(0.003, 0.010)
-        rad = rng.uniform(0.0025, 0.005)
-    col = hair_col()
-    turns = rng.uniform(1.0, 1.9)
-    state = rng.bit_generator.state
-    for h in range(3):
-        rng.bit_generator.state = state
-        jitter = np.random.default_rng(int(abs(p[0] * 1e6) + h * 977)).normal(0, 0.0028, 3)
-        curl(p + jitter * [1, 0.4, 1], n, length * (1 - 0.07 * h), rad, lift + 0.0015 * h, flow, turns, 0.0011, col * (0.85 + 0.12 * h))
-    rng.random(5)
-# loose single hairs to soften the outline
-pts, nrm = roots(400)
+        lock(p, n, rng.uniform(0.01, 0.018), rng.uniform(0.0012, 0.0025), rng.uniform(0.001, 0.004), flow, rng.uniform(0.5, 1.0), hair_col() * 0.7, 2, 0.0009, 6)
+
+pts, nrm = roots(460)
 for p, n in zip(pts, nrm):
-    t = np.clip((p[1] - (EY + 0.055)) / 0.05, 0, 1)
-    flow = np.array([rng.normal(0, 0.6), -0.4 + 0.5 * t, -0.6 * t + rng.normal(0, 0.4)])
-    curl(p, n, rng.uniform(0.012, 0.02) + 0.035 * t * rng.random(), rng.uniform(0.003, 0.009), 0.004 + 0.035 * t * rng.random(), flow, rng.uniform(1, 2.2), 0.0006, hair_col() * 1.15, 9)
+    topness = np.clip((p[1] - (EY + 0.06)) / 0.05, 0, 1)
+    fr = p[2] - EZ
+    p = p + n * (0.012 * topness)
+    if topness > 0.25:
+        flow = np.array([rng.normal(0.1, 0.7), rng.normal(0.0, 0.4), -0.7 + rng.normal(0, 0.6)])
+        if fr < 0.045:  # the fringe tumbles onto the forehead
+            flow = np.array([rng.normal(0.3, 0.5), -0.8, -0.4])
+            drop = rng.uniform(0.032, 0.052) if p[0] > -0.015 else rng.uniform(0.014, 0.028)
+            lock(p, n, drop, rng.uniform(0.0065, 0.0105), rng.uniform(0.006, 0.014), flow, rng.uniform(1.5, 2.1), hair_col(), 5, 0.001)
+        else:
+            lock(p, n, rng.uniform(0.02, 0.038), rng.uniform(0.008, 0.012), rng.uniform(0.006, 0.02), flow, rng.uniform(1.5, 2.2), hair_col(), 5, 0.001)
+    else:  # short at the sides and back
+        flow = np.array([rng.normal(0, 0.3), -1.0, rng.normal(0.2, 0.3)])
+        lock(p, n, rng.uniform(0.016, 0.03), rng.uniform(0.0025, 0.0045), rng.uniform(0.003, 0.009), flow, rng.uniform(0.7, 1.3), hair_col() * 0.85, 3, 0.0008, 7)
+
+# the fringe: fat curls tumbling over the front hairline, further down on his right
+for k in range(70):
+    px_ = rng.uniform(-0.052, 0.062)
+    m = scalp & (np.abs(x - px_) < 0.006) & (y < EY + 0.085) & (z < EZ + 0.04)
+    if not m.any():
+        continue
+    i = rng.choice(np.where(m)[0])
+    p, n = P2[i] + N2[i] * rng.uniform(0.006, 0.014), N2[i]
+    drop = rng.uniform(0.028, 0.044) if px_ > -0.012 else rng.uniform(0.012, 0.024)
+    lock(p, n, drop, rng.uniform(0.0055, 0.0085), rng.uniform(0.002, 0.008), np.array([rng.normal(0.45, 0.35), -0.9, -0.15]), rng.uniform(1.2, 1.8), hair_col(), 6, 0.0012)
 
 # Galaxy Buds: silver bud in the ear with its flat stem pointing down and forward
-silver = lin(188, 190, 196)
+silver = lin(150, 153, 160)
 for s in (-1, 1):
     m = is_head & (s * x > 0.05) & (np.abs(y - (EY - 0.022)) < 0.008) & (zr > 0.05) & (zr < 0.11)
     pt = P[m]
     out = (s * pt[:, 0]).max()
     ez_ = pt[pt[:, 2].argmin(), 2]
     bud = np.array([s * (out - 0.006), EY - 0.022, ez_ + 0.018])
-    head.ball(bud, [0.0065, 0.0075, 0.0085], silver, 10, 14)
-    head.strand([bud + [s * 0.004, 0, -0.002], bud + [s * 0.006, -0.015, -0.007], bud + [s * 0.006, -0.029, -0.013]], 0.0033, 0.0027, silver, 6)
+    head.ball(bud, [0.0048, 0.0055, 0.0065], silver, 10, 14)
+    head.strand([bud + [s * 0.003, 0, -0.002], bud + [s * 0.0045, -0.01, -0.005], bud + [s * 0.0045, -0.019, -0.009]], 0.0025, 0.0022, silver, 6)
 
 # the hoodie under the jacket: a thick fold round the back of the neck and down the back
 chest = parts["chest"]
@@ -611,10 +856,12 @@ out = bytearray(b"THEO1\0\0\0")
 out += struct.pack("<I", len(BONES)) + REST.astype("<f4").tobytes()
 
 # compact the skin and keep the four strongest bones per vertex
-used = np.unique(T)
-rm = -np.ones(len(P2), int)
-rm[used] = np.arange(len(used))
-Tc = rm[T]
+# (vertices on the seam are doubled so a triangle never blends two materials)
+cloth = jacket[T].sum(1) >= 2
+key = T * 2 + cloth[:, None]
+keys, Tc = np.unique(key, return_inverse=True)
+Tc = Tc.reshape(T.shape)
+used, woven = keys // 2, keys % 2
 Au = A[used]
 top = np.argsort(-Au, axis=1)[:, :4]
 tw = np.take_along_axis(Au, top, 1)
@@ -625,6 +872,7 @@ rec = np.zeros(len(used), dtype=[("p", "<f4", 3), ("n", "i1", 4), ("c", "u1", 4)
 rec["p"] = P2[used]
 rec["n"][:, :3] = np.round(N2[used] * 127)
 rec["c"] = rgba(C[used])
+rec["c"][:, 3] = np.where(woven, 0, 255)
 rec["j"] = top
 rec["w"] = twi
 out += struct.pack("<II", len(used), Tc.size) + rec.tobytes() + Tc.astype("<u4").tobytes()
