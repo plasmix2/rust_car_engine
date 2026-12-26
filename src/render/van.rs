@@ -324,7 +324,7 @@ pub fn hood_eye(def: &CarDef) -> Vec3 {
     if model().is_none() {
         return super::van_shape::hood_eye(def);
     }
-    Frame::new(def).to_body(0.0, 1.20, 1.10)
+    Frame::new(def).to_body(0.0, 1.45, 1.10)
 }
 
 #[cfg(test)]
