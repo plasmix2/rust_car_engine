@@ -513,6 +513,8 @@ pub struct Renderer {
     pub car_mud: f32,
     /// 1 when the stage is under snow
     snow: f32,
+    /// 1 on the grey test plate
+    plain: f32,
     /// 1 on a stage by the sea
     sea: f32,
     ocean: ocean::Ocean,
@@ -1270,6 +1272,7 @@ impl Renderer {
             brake_heat: 0.0,
             car_mud: 0.0,
             snow: world.snow as u8 as f32,
+            plain: world.plain as u8 as f32,
             sea: world.coast.is_some() as u8 as f32,
             ocean,
             has_water: world.has_water(),
@@ -2322,7 +2325,7 @@ impl Renderer {
             },
             mirror_vp: mirror_vp.to_cols_array_2d(),
             mirror: [mirrors_on as u8 as f32, mirror_eye.x, mirror_eye.y, mirror_eye.z],
-            dash: [s.vel.length() * 3.6, s.rpm / self.hud.car.redline.max(1.0), s.gear as f32, 0.0],
+            dash: [s.vel.length() * 3.6, s.rpm / self.hud.car.redline.max(1.0), s.gear as f32, self.plain],
         };
         let globals = if in_garage {
             // indoors: no weather, no fog, no sky; even light from above and a dark floor below

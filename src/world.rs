@@ -79,6 +79,8 @@ impl Default for Land {
 pub mod island;
 #[path = "coastal.rs"]
 pub mod coastal;
+#[path = "baseplate.rs"]
+pub mod baseplate;
 
 /// Height of the sea's surface.
 pub const SEA_LEVEL: f32 = 2.0;
@@ -565,6 +567,8 @@ pub struct Tree {
 }
 
 pub struct World {
+    /// the bare grey test plate: no scenery, drawn plain
+    pub plain: bool,
     heights: Vec<f32>,
     surf: Vec<u8>,
     /// 0..1 tarmac on the road surface (blends at the ends of each section)
@@ -1247,7 +1251,7 @@ impl World {
         }
 
         // ---- 4. trees -----------------------------------------------------------------------------
-        let mut w = World { heights, surf, asphalt, mud, snow: layout.snow, grip, road_dist: dist.clone(), road_phase, centerline, closed, trees: Vec::new(), rocks: Vec::new(), solid: Default::default(), stones: Default::default(), deform: crate::deform::Deform::new(), rivers: rivers.clone(), bridges: Vec::new(), tunnels: Vec::new(), guardrails: Vec::new(), rail_solid: Default::default(), water: Vec::new(), lakes: lakes.clone(), jumps, wet: 0.0, length, coast: coast.clone(), n: gn, half: hx, cell: CELL, roads: Vec::new(), towns: Vec::new(), buildings: Vec::new() };
+        let mut w = World { plain: false, heights, surf, asphalt, mud, snow: layout.snow, grip, road_dist: dist.clone(), road_phase, centerline, closed, trees: Vec::new(), rocks: Vec::new(), solid: Default::default(), stones: Default::default(), deform: crate::deform::Deform::new(), rivers: rivers.clone(), bridges: Vec::new(), tunnels: Vec::new(), guardrails: Vec::new(), rail_solid: Default::default(), water: Vec::new(), lakes: lakes.clone(), jumps, wet: 0.0, length, coast: coast.clone(), n: gn, half: hx, cell: CELL, roads: Vec::new(), towns: Vec::new(), buildings: Vec::new() };
         w.roads = spurs.into_iter().map(|s| Road { pts: s.pts, half: coastal::SPUR_HALF, kind: RoadKind::Dirt, closed: false }).collect();
         // bridge decks follow the road over the gorge, a little past each bank
         for &(st, len) in &spans {
@@ -1627,7 +1631,7 @@ impl World {
     }
     /// Is this the open world rather than a stage?
     pub fn open(&self) -> bool {
-        !self.towns.is_empty()
+        self.plain || !self.towns.is_empty()
     }
 
     /// Raw grids for the renderer. Index = j * grid_n() + i (j along z, i along x).

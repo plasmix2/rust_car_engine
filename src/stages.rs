@@ -32,15 +32,16 @@ pub struct StageDef {
 }
 
 use crate::world::{BridgeKind, Land, Shape};
+#[cfg(test)]
 use BridgeKind::*;
 
 const ROUND: Shape = Shape { stretch: 1.0, lobe: 0.0, switchbacks: 0.0, twist: 1.0, bend: 0.0, snake: 0.0 };
 const ROLLING: Land = Land { hills: 1.0, ridged: 0.0, sea: 0.0, rough: 0.0, lakes: 0 };
 
-/// The one stage: the island. The old loop and coast stages are gone from the menu; their
+/// The one stage: a bare test plate (the island is kept for the open world). The old loop and coast stages are gone from the menu; their
 /// generators stay for now and are exercised by tests through [`OLD`].
 pub const STAGES: [StageDef; 1] = [
-    StageDef { id: "openworld", name: "TEST ISLAND", blurb: "The one test map: highway, town,\nmountain and trails, for checking feel.", seed: 211, tod: 1, rain: false, asphalt: &[(0.0, 1.0)], mud: &[], snow: false, shape: ROUND, land: Land { hills: 1.0, ridged: 0.3, sea: 1.0, rough: 0.0, lakes: 0 }, rivers: 0, tunnels: 0, bridges: &[], open: true, point: false },
+    StageDef { id: "openworld", name: "BASEPLATE", blurb: "A bare grey plate under the sky,\nfor tuning graphics and feel.", seed: 211, tod: 1, rain: false, asphalt: &[(0.0, 1.0)], mud: &[], snow: false, shape: ROUND, land: Land { hills: 1.0, ridged: 0.3, sea: 1.0, rough: 0.0, lakes: 0 }, rivers: 0, tunnels: 0, bridges: &[], open: true, point: false },
 ];
 
 #[cfg(test)]
@@ -74,7 +75,7 @@ impl StageDef {
     /// Build this stage's world.
     pub fn world(&self) -> crate::world::World {
         if self.open {
-            crate::world::World::generate_island(self.seed)
+            crate::world::World::generate_baseplate()
         } else {
             crate::world::World::generate_with(self.seed, self.layout())
         }
@@ -84,7 +85,7 @@ impl StageDef {
     /// finish) and its length.
     pub fn outline(&self, n: usize) -> (Vec<glam::Vec2>, f32) {
         if self.open {
-            crate::world::island::ring_outline(self.seed, n)
+            crate::world::baseplate::outline(n)
         } else if self.point {
             crate::world::coastal::outline(self.seed, self.shape, n)
         } else {
