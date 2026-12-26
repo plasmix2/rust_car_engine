@@ -1,0 +1,22 @@
+name: Playtest build
+
+# A Windows build of the test branch, made the same way as a release, that goes to no players:
+# no APEX_BUILD (so it never updates itself) and no GitHub release.
+on:
+  push:
+    branches: [claude/playtest]
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release
+      - uses: actions/upload-artifact@v4
+        with:
+          name: apex-exe
+          path: target/release/apex.exe

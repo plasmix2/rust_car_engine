@@ -730,6 +730,13 @@ impl Renderer {
         .expect("no suitable GPU adapter");
         let info = adapter.get_info();
         eprintln!("[apex] GPU: {} ({:?}, {:?})", info.name, info.backend, info.device_type);
+        #[cfg(not(test))]
+        if let Ok(exe) = std::env::current_exe() {
+            use std::io::Write;
+            if let Ok(mut f) = std::fs::OpenOptions::new().append(true).open(exe.with_file_name("apex_log.txt")) {
+                let _ = writeln!(f, "GPU: {} ({:?}, {:?}), driver {} {}", info.name, info.backend, info.device_type, info.driver, info.driver_info);
+            }
+        }
         GPU_CLASS.store(match info.device_type { wgpu::DeviceType::DiscreteGpu => 2, wgpu::DeviceType::Cpu => 0, _ => 1 }, std::sync::atomic::Ordering::Relaxed);
         // older GPUs (OpenGL 3.3 / GLES 3) cannot meet the default limits; ask for what they have
         let limits = if adapter.get_downlevel_capabilities().is_webgpu_compliant() {

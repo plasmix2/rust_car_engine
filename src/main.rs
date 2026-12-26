@@ -2,6 +2,7 @@
 mod audio;
 mod career;
 mod delivery;
+mod startlog;
 mod car_def;
 mod common;
 mod deform;
@@ -4446,7 +4447,9 @@ impl ApplicationHandler for Game {
         };
         let window = Arc::new(el.create_window(attrs).expect("create window"));
         self.window = Some(window);
+        startlog::line("window open, starting graphics");
         self.build_renderer();
+        startlog::line("graphics ready");
         if let Some(d) = self.demo.clone() {
             self.run_demo(d);
             el.exit();
@@ -4712,6 +4715,7 @@ fn find_car_path(arg: Option<String>) -> String {
 }
 
 fn main() {
+    startlog::init();
     env_logger::init();
     if std::env::args().nth(1).as_deref() == Some("--update") {
         return update::update_now();
@@ -4797,17 +4801,15 @@ fn main() {
         if let Some(h) = home() {
             let _ = std::fs::write(h.join("apex_error.txt"), msg);
         }
+        startlog::show(&format!("Failed to load car {path}: {e}"));
         std::process::exit(1);
     });
-    std::panic::set_hook(Box::new(|info| {
-        eprintln!("{info}");
-        if let Some(h) = home() {
-            let _ = std::fs::write(h.join("apex_error.txt"), format!("{info}\n{}", std::backtrace::Backtrace::force_capture()));
-        }
-    }));
+    startlog::line("car loaded");
     let el = EventLoop::new().expect("event loop");
     el.set_control_flow(ControlFlow::Poll);
+    startlog::line("building the world");
     let mut game = Game::new(def, &path, chosen, demo);
+    startlog::line("world built, opening the window");
     el.run_app(&mut game).expect("run");
 }
 
