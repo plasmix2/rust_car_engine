@@ -1299,7 +1299,10 @@ pub fn build_lightpod(def: &CarDef) -> MeshBuilder {
 
 // ------------------------------------------------------------------ steering wheel and eyes
 /// Steering wheel centred on the origin; its axis is +Z, pointing at the driver.
-pub fn build_steering_wheel(_def: &CarDef) -> MeshBuilder {
+pub fn build_steering_wheel(def: &CarDef) -> MeshBuilder {
+    if let Some(mb) = super::van::build_steering_wheel(def) {
+        return mb;
+    }
     use std::f32::consts::{FRAC_PI_2, PI, TAU};
     let mut k = Kit::new(false);
     const N: usize = 28;
@@ -1343,6 +1346,20 @@ pub fn build_steering_wheel(_def: &CarDef) -> MeshBuilder {
     let b = vec3(0.0, 0.0, -0.005);
     k.cyl(b, b + Vec3::Z * 0.006, [0.026, 0.024], 10, 2, false, (M_CABIN, [0.45, 0.09, 0.008]));
     k.finish(&|p| p, 50.0)
+}
+
+/// A lighter copy of a car, for weak machines, shadows and long distances.
+pub struct CarLod {
+    pub body: MeshBuilder,
+    pub interior: MeshBuilder,
+    pub interior_lite: MeshBuilder,
+    pub steering: MeshBuilder,
+    pub wheel: MeshBuilder,
+}
+
+/// The lighter copies of a car, heaviest first. Empty for cars that are light as they are.
+pub fn build_lods(def: &CarDef) -> Vec<CarLod> {
+    if def.body.style == BodyStyle::Van { super::van::build_lods(def) } else { Vec::new() }
 }
 
 /// Where the steering wheel sits (body space) and how far its face tilts up, in radians.
@@ -1457,6 +1474,14 @@ const TREAD_FLOOR: f32 = 0.978;
 const TREAD_SWEEP: f32 = 5.0;
 /// Gravel tyre, eight-spoke rim, brake disc and caliper. Axle along X, both faces finished.
 pub fn build_wheel(def: &CarDef) -> MeshBuilder {
+    if def.body.style == BodyStyle::Van {
+        return super::van::build_wheel(def);
+    }
+    build_wheel_generic(def)
+}
+
+/// The wheel built from code, for every car without a model of its own.
+pub(super) fn build_wheel_generic(def: &CarDef) -> MeshBuilder {
     use std::f32::consts::TAU;
     let (r, w) = (def.tires.radius, def.tires.width);
     let mut k = Kit::new(false);
