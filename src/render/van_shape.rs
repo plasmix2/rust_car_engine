@@ -135,6 +135,11 @@ fn in_run(d: f32, r: (f32, f32)) -> bool {
     d > r.0 - 1e-3 && d < r.1 + 1e-3
 }
 
+pub fn door_place(def: &CarDef) -> super::door::Place {
+    let f = Frame::new(def);
+    super::door::Place { z0: f.z0, cg: f.cg }
+}
+
 pub fn build_body(def: &CarDef) -> MeshBuilder {
     let f = Frame::new(def);
     let mut k = Kit::new(true);

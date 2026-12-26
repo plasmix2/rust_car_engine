@@ -297,6 +297,15 @@ pub fn build_lods(def: &CarDef) -> Vec<super::car::CarLod> {
         .collect()
 }
 
+/// Where the model (or the built shape) sits in body space, for cutting the driver door.
+pub fn door_place(def: &CarDef) -> super::door::Place {
+    if model().is_none() {
+        return super::van_shape::door_place(def);
+    }
+    let f = Frame::new(def);
+    super::door::Place { z0: f.z0, cg: f.cg }
+}
+
 pub fn steering_wheel_mount(def: &CarDef) -> (Vec3, f32) {
     if model().is_none() {
         return super::van_shape::steering_wheel_mount(def);

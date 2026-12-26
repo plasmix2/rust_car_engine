@@ -26,6 +26,7 @@ mod decals;
 mod showroom;
 mod void;
 mod walker;
+mod doors;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -54,7 +55,7 @@ const CONTROLS: [(&str, &str); 20] = [
     ("Space", "Handbrake"),
     ("In the air", "W / S tip the nose, A / D turn, Space + A / D roll"),
     ("Hold mouse", "Look around (springs back)"),
-    ("G", "Get out of the car / back in"),
+    ("G", "Get out / back in; behind the van: trunk"),
     ("On foot", "W A S D walk, Shift run, Space jump, mouse looks"),
     ("C", "Change camera"),
     ("R", "Back onto the road"),
@@ -301,6 +302,10 @@ struct Demo {
     free: bool,
     /// start on foot and walk (screenshots of the character)
     walk: bool,
+    /// open the liftgate (screenshots)
+    trunk: bool,
+    /// swing the driver door (screenshots: it is wide open 0.35 s in)
+    door: bool,
     screen: Option<Screen>,
     stage: Option<usize>,
     car: Option<usize>,
@@ -519,6 +524,7 @@ struct Game {
     shake: f32,
     /// the person on foot (None while driving)
     walker: Option<walker::Walker>,
+    doors: doors::Doors,
     /// the mouse is captured for walking around
     walk_grab: bool,
     // scene
@@ -838,6 +844,7 @@ impl Game {
             since_drag: 10.0,
             shake: 0.0,
             walker: None,
+            doors: Default::default(),
             walk_grab: false,
             tod: 0,
             rain_on: false,
@@ -1031,17 +1038,21 @@ impl Game {
         }
     }
 
-    /// G: step out of the car, or back into it when standing close by.
+    /// G: step out of the car or back into it (the driver door swings first), or, on foot behind
+    /// the van, open and close the liftgate.
     fn toggle_walk(&mut self) {
+        if self.doors.swinging() {
+            return;
+        }
         let s = self.vehicle.state();
         let half = Vec2::new(self.def.body.size[0], self.def.body.size[2]) * 0.5;
         if let Some(w) = &self.walker {
             let hull = walker::Hull { pos: s.pos, rot: s.rot, half };
-            if hull.gap(w.pos) < walker::ENTER_REACH {
-                self.walker = None;
-                self.cam_init = true;
-                self.keys = Keys::default();
-                self.banner("BACK IN THE CAR", 1.2, [0.9, 0.8, 0.5, 1.0]);
+            if self.at_trunk(w.pos) {
+                let open = !self.doors.gate_wanted();
+                self.set_trunk(open);
+            } else if hull.gap(w.pos) < walker::ENTER_REACH {
+                self.doors.swing();
             } else {
                 self.banner("TOO FAR FROM THE CAR", 1.4, [1.0, 0.45, 0.3, 1.0]);
             }
@@ -1054,8 +1065,34 @@ impl Game {
             self.banner("STOP THE CAR FIRST", 1.4, [1.0, 0.45, 0.3, 1.0]);
             return;
         }
+        self.doors.swing();
+    }
+
+    /// Open or close the van's liftgate.
+    fn set_trunk(&mut self, open: bool) {
+        self.doors.set_gate(open);
+    }
+
+    /// Whether someone standing at `p` can reach the liftgate.
+    fn at_trunk(&self, p: Vec3) -> bool {
+        let s = self.vehicle.state();
+        let half = Vec2::new(self.def.body.size[0], self.def.body.size[2]) * 0.5;
+        doors::behind(s.pos, s.rot, half, p)
+    }
+
+    /// The door is open: out of the seat, or back into it.
+    fn change_seat(&mut self) {
+        if self.walker.take().is_some() {
+            self.set_trunk(false);
+            self.cam_init = true;
+            self.keys = Keys::default();
+            self.banner("BACK IN THE CAR", 1.2, [0.9, 0.8, 0.5, 1.0]);
+            return;
+        }
+        let s = self.vehicle.state();
+        let half = self.def.body.size[0] * 0.5;
         let seat = render::driver_eye(&self.def);
-        let spot = walker::door_spot(s.pos, s.rot, half.x, seat.z);
+        let spot = walker::door_spot(s.pos, s.rot, half, seat.z);
         let y = self.world.ground_y(spot.x, spot.z);
         let face = heading(s.rot);
         self.walker = Some(walker::Walker::new(Vec3::new(spot.x, y, spot.z), face + std::f32::consts::FRAC_PI_2));
@@ -1063,7 +1100,7 @@ impl Game {
             w.cam_yaw = face;
         }
         self.keys = Keys::default();
-        self.banner("ON FOOT  \u{00b7}  G TO GET BACK IN", 2.0, [0.9, 0.8, 0.5, 1.0]);
+        self.banner("ON FOOT  \u{00b7}  G: GET IN / TRUNK", 2.6, [0.9, 0.8, 0.5, 1.0]);
     }
 
     /// Capture the mouse while walking, let it go in menus.
@@ -3467,7 +3504,8 @@ impl Game {
             input = Input::default();
         }
         // on foot the car stands with its handbrake on
-        if self.walker.is_some() {
+        // and it stays put while the door is swinging
+        if self.walker.is_some() || self.doors.swinging() {
             input = Input { handbrake: 1.0, ..Default::default() };
         }
         self.sync_walk_cursor();
@@ -3552,6 +3590,13 @@ impl Game {
         }
         let state = self.vehicle.state();
         self.vehicle.clear_events();
+        if self.doors.step(dt) {
+            self.change_seat();
+        }
+        // driving off slams the liftgate
+        if self.walker.is_none() && state.vel.length() > 1.0 {
+            self.set_trunk(false);
+        }
         if let Some(w) = self.walker.as_mut() {
             let k = &self.keys;
             let mv = walker::Move { fwd: k.throttle as i32 as f32 - k.brake as i32 as f32, side: k.right as i32 as f32 - k.left as i32 as f32, run: self.mods.shift_key(), jump: k.handbrake };
@@ -4137,6 +4182,7 @@ impl Game {
             r.hud_mut().cine = cine_hud.clone();
             // the ghost and other players go down the same path
             r.others.clear();
+            r.set_doors(self.doors.door_open(), self.doors.gate_open());
             r.walker = self.walker.as_ref().map(|w| render::figure::Pose { pos: w.pos, yaw: w.yaw, stride: w.stride, speed: w.speed, grounded: w.grounded, idle: w.idle });
             if let Some(g) = self.stage.ghost().filter(|_| !free) {
                 r.others.push(g);
@@ -4298,7 +4344,7 @@ impl Game {
             self.stage.idx = i;
         }
         if d.walk {
-            self.toggle_walk();
+            self.change_seat();
             // --speed 0 stands still; --look swings the camera round; --wander sets its distance
             self.keys.throttle = d.speed > 0.0;
             if let Some(w) = self.walker.as_mut() {
@@ -4308,6 +4354,12 @@ impl Game {
                     w.cam_dist = d.wander;
                 }
             }
+        }
+        if d.trunk {
+            self.set_trunk(true);
+        }
+        if d.door {
+            self.doors.hold_open();
         }
         // online: get into the room and give the other cars a few seconds to show up
         let online = d.net.is_some();
@@ -4747,7 +4799,7 @@ fn main() {
             car = Some(a);
             continue;
         }
-        let d = demo.get_or_insert(Demo { updates: false, money: 0, console: None, nuke: None, void: None, void_at: None, void_leave: false, clip: None, clip_fps: 12.0, secs: 12.0, shot: "shot.png".into(), tod: 0, rain: false, camera: 0, speed: 24.0, weave: 0.0, look: Vec2::ZERO, menu: false, wander: 0.0, quality: None, hud: None, free: false, walk: false, screen: None, at: None, stage: None, car: None, paint: None, mouse: None, damage: None, tune: None, setting: None, decal: None, detail: None, map: None, waypoint: None, music: false, net: None, server: None });
+        let d = demo.get_or_insert(Demo { updates: false, money: 0, console: None, nuke: None, void: None, void_at: None, void_leave: false, clip: None, clip_fps: 12.0, secs: 12.0, shot: "shot.png".into(), tod: 0, rain: false, camera: 0, speed: 24.0, weave: 0.0, look: Vec2::ZERO, menu: false, wander: 0.0, quality: None, hud: None, free: false, walk: false, trunk: false, door: false, screen: None, at: None, stage: None, car: None, paint: None, mouse: None, damage: None, tune: None, setting: None, decal: None, detail: None, map: None, waypoint: None, music: false, net: None, server: None });
         let mut num = || it.next().and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.0);
         match a.as_str() {
             "--secs" => d.secs = num(),
@@ -4764,6 +4816,8 @@ fn main() {
             "--hud" => d.hud = it.next().and_then(|v| [HudMode::Full, HudMode::Minimal, HudMode::Off].into_iter().find(|m| m.name().eq_ignore_ascii_case(&v))),
             "--free" => d.free = true,
             "--walk" => d.walk = true,
+            "--trunk" => d.trunk = true,
+            "--door" => d.door = true,
             "--at" => d.at = Some(num()),
             "--title" => d.screen = Some(Screen::Title),
             "--home" => d.screen = Some(Screen::Home),

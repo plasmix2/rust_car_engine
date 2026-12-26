@@ -41,6 +41,8 @@ mod supercar;
 mod boat;
 #[path = "render/van.rs"]
 mod van;
+#[path = "render/door.rs"]
+mod door;
 #[path = "render/figure.rs"]
 pub mod figure;
 #[path = "render/van_shape.rs"]
@@ -266,6 +268,8 @@ struct Targets {
 }
 
 struct GpuMesh {
+    /// the parts of it that are the van's driver door and liftgate
+    panels: Vec<door::PanelVerts>,
     vb: wgpu::Buffer,
     ib: wgpu::Buffer,
     n: u32,
@@ -474,6 +478,7 @@ pub struct Renderer {
     fig_verts: Vec<Vertex>,
     /// set to draw the walking character
     pub walker: Option<figure::Pose>,
+    doors_open: (f32, f32),
     gate: GpuMesh,
     /// bridges and rivers, in world space
     structures: GpuMesh,
@@ -681,8 +686,21 @@ fn sky_basis(cam: &Camera, aspect: f32) -> Mat4 {
     Mat4::from_cols((r * t * aspect).extend(0.0), (u * t).extend(0.0), f.extend(0.0), glam::Vec4::ZERO)
 }
 
+/// A mesh of the player's own car: on the van, with the driver door cut out so that it can swing.
+fn car_mesh(device: &wgpu::Device, def: &CarDef, mut mb: MeshBuilder, label: &str) -> GpuMesh {
+    let mut panels = Vec::new();
+    if def.body.style == crate::car_def::BodyStyle::Van {
+        let at = van::door_place(def);
+        panels.extend([door::Panel::Door, door::Panel::Gate].into_iter().filter_map(|p| door::cut(&mut mb, p, at)));
+    }
+    let usage = wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST;
+    let vb = device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some(label), contents: bytemuck::cast_slice(&mb.verts), usage });
+    GpuMesh { vb, panels, ..mesh_to_gpu(device, &MeshBuilder { verts: Vec::new(), idx: mb.idx }, label) }
+}
+
 fn mesh_to_gpu(device: &wgpu::Device, mb: &MeshBuilder, label: &str) -> GpuMesh {
     GpuMesh {
+        panels: Vec::new(),
         vb: device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some(label), contents: bytemuck::cast_slice(&mb.verts), usage: wgpu::BufferUsages::VERTEX }),
         ib: device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some(label), contents: bytemuck::cast_slice(&mb.idx), usage: wgpu::BufferUsages::INDEX }),
         n: mb.idx.len() as u32,
@@ -699,11 +717,11 @@ struct CarLodGpu {
 }
 fn car_lods_to_gpu(device: &wgpu::Device, def: &CarDef) -> Vec<CarLodGpu> {
     car::build_lods(def)
-        .iter()
+        .into_iter()
         .map(|l| CarLodGpu {
-            body: mesh_to_gpu(device, &l.body, "body lod"),
-            interior: mesh_to_gpu(device, &l.interior, "interior lod"),
-            interior_lite: mesh_to_gpu(device, &l.interior_lite, "interior lite lod"),
+            body: car_mesh(device, def, l.body, "body lod"),
+            interior: car_mesh(device, def, l.interior, "interior lod"),
+            interior_lite: car_mesh(device, def, l.interior_lite, "interior lite lod"),
             steering: mesh_to_gpu(device, &l.steering, "steering lod"),
             wheel: mesh_to_gpu(device, &l.wheel, "wheel lod"),
         })
@@ -1103,11 +1121,11 @@ impl Renderer {
         loading("BUILDING THE CAR", 0.52);
         let body_mb = car::build_body(car);
         let body_tris = paint_tris(&body_mb);
-        let body = mesh_to_gpu(&device, &body_mb, "body");
-        let glass = mesh_to_gpu(&device, &car::build_glass(car), "glass");
-        let interior = mesh_to_gpu(&device, &car::build_interior(car), "interior");
+        let body = car_mesh(&device, car, body_mb, "body");
+        let glass = car_mesh(&device, car, car::build_glass(car), "glass");
+        let interior = car_mesh(&device, car, car::build_interior(car), "interior");
         let lightpod = mesh_to_gpu(&device, &car::build_lightpod(car), "lightpod");
-        let interior_lite = mesh_to_gpu(&device, &car::build_interior_lite(car), "interior lite");
+        let interior_lite = car_mesh(&device, car, car::build_interior_lite(car), "interior lite");
         let flap = mesh_to_gpu(&device, &car::build_flap(car), "flap");
         let steering = mesh_to_gpu(&device, &car::build_steering_wheel(car), "steering");
         let wheel = mesh_to_gpu(&device, &car::build_wheel(car), "wheel");
@@ -1123,6 +1141,7 @@ impl Renderer {
         let post = mesh_to_gpu(&device, &geom::build_post(), "post");
         let figure = figure::Figure::load();
         let fig_skin = GpuMesh {
+            panels: Vec::new(),
             vb: device.create_buffer(&wgpu::BufferDescriptor { label: Some("figure skin"), size: (figure.vertex_count() * std::mem::size_of::<Vertex>()) as u64, usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false }),
             ib: device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("figure skin"), contents: bytemuck::cast_slice(&figure.indices), usage: wgpu::BufferUsages::INDEX }),
             n: figure.indices.len() as u32,
@@ -1142,6 +1161,7 @@ impl Renderer {
         loading("SHAPING THE TERRAIN", 0.60);
         let ter = nature::build_terrain(world);
         let terrain = GpuMesh {
+            panels: Vec::new(),
             vb: device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("terrain vb"), contents: bytemuck::cast_slice(&ter.verts), usage: wgpu::BufferUsages::VERTEX }),
             ib: device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("terrain ib"), contents: bytemuck::cast_slice(&ter.idx), usage: wgpu::BufferUsages::INDEX }),
             n: ter.idx.len() as u32,
@@ -1171,6 +1191,7 @@ impl Renderer {
 
         let (pv, pi) = nature::build_patch();
         let patch = GpuMesh {
+            panels: Vec::new(),
             vb: device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("patch vb"), contents: bytemuck::cast_slice(&pv), usage: wgpu::BufferUsages::VERTEX }),
             ib: device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("patch ib"), contents: bytemuck::cast_slice(&pi), usage: wgpu::BufferUsages::INDEX }),
             n: pi.len() as u32,
@@ -1244,6 +1265,7 @@ impl Renderer {
             fig_verts: Vec::new(),
             fig_inst,
             walker: None,
+            doors_open: (0.0, 0.0),
             gate,
             structures,
             world_inst,
@@ -1685,16 +1707,32 @@ impl Renderer {
         frame.present();
     }
 
+    /// Swing the van's driver door and liftgate: 0 shut, 1 wide open. Cheap when nothing changes.
+    pub fn set_doors(&mut self, door: f32, gate: f32) {
+        if (door, gate) == self.doors_open {
+            return;
+        }
+        self.doors_open = (door, gate);
+        let lods = self.car_lods.iter().flat_map(|l| [&l.body, &l.interior, &l.interior_lite]);
+        for mesh in [&self.body, &self.glass, &self.interior, &self.interior_lite].into_iter().chain(lods) {
+            for p in &mesh.panels {
+                let open = if p.panel == door::Panel::Door { door } else { gate };
+                let at = (p.first * std::mem::size_of::<Vertex>()) as u64;
+                self.queue.write_buffer(&mesh.vb, at, bytemuck::cast_slice(&p.swung(open)));
+            }
+        }
+    }
+
     /// Swap in a different car: its meshes, proportions and HUD details.
     pub fn set_car(&mut self, car: &CarDef) {
         let d = &self.device;
         let body_mb = car::build_body(car);
         self.body_tris = paint_tris(&body_mb);
-        self.body = mesh_to_gpu(d, &body_mb, "body");
-        self.glass = mesh_to_gpu(d, &car::build_glass(car), "glass");
-        self.interior = mesh_to_gpu(d, &car::build_interior(car), "interior");
+        self.body = car_mesh(d, car, body_mb, "body");
+        self.glass = car_mesh(d, car, car::build_glass(car), "glass");
+        self.interior = car_mesh(d, car, car::build_interior(car), "interior");
         self.lightpod = mesh_to_gpu(d, &car::build_lightpod(car), "lightpod");
-        self.interior_lite = mesh_to_gpu(d, &car::build_interior_lite(car), "interior lite");
+        self.interior_lite = car_mesh(d, car, car::build_interior_lite(car), "interior lite");
         self.flap = mesh_to_gpu(d, &car::build_flap(car), "flap");
         self.flaps = car::flap_hinges(car);
         self.panes = car::glass_panes(car);
@@ -1703,6 +1741,7 @@ impl Renderer {
         self.wheel = mesh_to_gpu(d, &car::build_wheel(car), "wheel");
         self.car_lods = car_lods_to_gpu(d, car);
         self.car_def = car.clone();
+        self.doors_open = (0.0, 0.0);
         self.front_z = -car.body.cg_to_front_axle + car.body.wheelbase * 0.5 - car.body.size[2] * 0.5;
         self.tire_r = car.tires.radius;
         self.tire_w = car.tires.width;
