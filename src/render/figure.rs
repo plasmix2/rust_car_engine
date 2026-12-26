@@ -48,6 +48,32 @@ pub struct Pose {
     pub carrying: bool,
 }
 
+/// Theo at the wheel. Everything is in the car's own frame (which faces -z like the figure).
+#[derive(Clone, Copy, Debug)]
+pub struct Drive {
+    /// where his hips rest on the seat
+    pub hips: Vec3,
+    /// the steering wheel as it is turned now, and its radius
+    pub wheel: Mat4,
+    pub radius: f32,
+    /// how far the wheel is turned, radians, positive = right
+    pub turn: f32,
+    /// top of the gear selector
+    pub shifter: Vec3,
+    /// right hand on the selector: 0 on the wheel .. 1 there
+    pub reach: f32,
+}
+
+/// Elbow position for an arm from `from` to `to` with bone lengths `a` and `b`, bent towards `pole`.
+fn elbow(from: Vec3, to: Vec3, a: f32, b: f32, pole: Vec3) -> Vec3 {
+    let d = to - from;
+    let len = d.length().clamp((a - b).abs() + 1e-3, a + b - 1e-3);
+    let dir = d.normalize_or(Vec3::NEG_Z);
+    let along = (a * a - b * b + len * len) / (2.0 * len);
+    let out = (a * a - along * along).max(0.0).sqrt();
+    from + dir * along + (pole - dir * pole.dot(dir)).normalize_or(Vec3::NEG_Y) * out
+}
+
 struct SkinVert {
     pos: Vec3,
     nrm: Vec3,
@@ -292,18 +318,122 @@ impl Figure {
         m
     }
 
-    /// The posed skin, in the figure's own space.
-    pub fn skin(&self, m: &[Mat4; BONES], out: &mut Vec<Vertex>) {
+    /// Bone matrices for sitting at the wheel, taking rest positions to the car's frame.
+    pub fn drive(&self, d: &Drive) -> [Mat4; BONES] {
+        let rx = Quat::from_rotation_x;
+        let ry = Quat::from_rotation_y;
+        let mut q = [Quat::IDENTITY; BONES];
+        // lean back into the seat, legs out to the pedals, head up and into the corner
+        q[HIPS] = rx(0.16);
+        q[SPINE] = rx(0.02);
+        q[CHEST] = rx(-0.05);
+        q[NECK] = rx(-0.08);
+        q[HEAD] = rx(-0.05) * ry(-0.12 * d.turn.clamp(-2.0, 2.0));
+        for (thigh, shin, foot) in [(THIGH_L, SHIN_L, FOOT_L), (THIGH_R, SHIN_R, FOOT_R)] {
+            q[thigh] = rx(1.22);
+            q[shin] = rx(-0.95);
+            q[foot] = rx(-0.32);
+        }
+        let mut world = [Mat4::IDENTITY; BONES];
+        let place = |b: usize, q: &[Quat; BONES], world: &mut [Mat4; BONES]| {
+            let at = if b == 0 { d.hips } else { self.rest[b] - self.rest[PARENT[b]] };
+            let local = Mat4::from_rotation_translation(q[b], at);
+            world[b] = if b == 0 { local } else { world[PARENT[b]] * local };
+        };
+        for b in 0..BONES {
+            place(b, &q, &mut world);
+        }
+        for (upper, fore, hand, side) in [(UPPER_L, FORE_L, HAND_L, -1.0f32), (UPPER_R, FORE_R, HAND_R, 1.0)] {
+            // ten and two, going round with the wheel but never so far that the arms cross
+            let clock = side * 1.15 + 0.7 * (d.turn / 1.0).tanh();
+            let rim = d.wheel.transform_point3(Vec3::new(clock.sin(), clock.cos(), 0.0) * d.radius);
+            let centre = d.wheel.transform_point3(Vec3::ZERO);
+            let mut grip = rim;
+            let mut palm = (centre - rim).normalize_or(Vec3::X);
+            if upper == UPPER_R && d.reach > 0.0 {
+                grip = grip.lerp(d.shifter, d.reach) + Vec3::Y * 0.05 * (d.reach * std::f32::consts::PI).sin();
+                palm = palm.lerp(Vec3::NEG_Y, d.reach).normalize_or(Vec3::NEG_Y);
+            }
+            let shoulder = world[upper].w_axis.truncate();
+            // the wrist sits a palm's length short of what the fingers hold
+            let wrist = grip + (shoulder - grip).normalize_or_zero() * 0.075 - palm * 0.02;
+            let (ua, fa) = (self.rest[fore] - self.rest[upper], self.rest[hand] - self.rest[fore]);
+            let bend = elbow(shoulder, wrist, ua.length(), fa.length(), Vec3::new(side * 0.55, -1.0, 0.15));
+            let parent = Quat::from_mat4(&world[PARENT[upper]]);
+            // upper arm: bring it down from the rest pose first, so the shoulder is not wrung
+            let down = Quat::from_rotation_arc(ua.normalize(), Vec3::NEG_Y);
+            let r_up = Quat::from_rotation_arc(Vec3::NEG_Y, (bend - shoulder).normalize()) * down;
+            let have = r_up * fa.normalize();
+            let want = (wrist - bend).normalize_or(have);
+            let r_fore = Quat::from_rotation_arc(have, want) * r_up;
+            // turn the forearm so the palm faces what it holds (palms face down at rest)
+            let flat = |v: Vec3| (v - want * v.dot(want)).normalize_or_zero();
+            let (now, to) = (flat(r_fore * Vec3::NEG_Y), flat(palm));
+            let angle = now.cross(to).dot(want).atan2(now.dot(to));
+            let half = Quat::from_axis_angle(fa.normalize(), 0.5 * angle);
+            q[upper] = parent.inverse() * r_up;
+            q[fore] = r_up.inverse() * r_fore * half;
+            q[hand] = half;
+            for b in [upper, fore, hand] {
+                place(b, &q, &mut world);
+            }
+        }
+        std::array::from_fn(|b| world[b] * Mat4::from_translation(-self.rest[b]))
+    }
+
+    /// Instances for the driver. From his own eyes the head and everything on it is left out.
+    pub fn driver_instances(&self, car: Mat4, m: &[Mat4; BONES], own_eyes: bool) -> Vec<Instance> {
+        let tint = [1.0, 1.0, 1.0, -1.0];
+        let gone = Instance::new(Mat4::from_scale(Vec3::ZERO), tint);
+        let parcel = self.parts.len() - 1;
+        std::iter::once(Instance::new(car, tint))
+            .chain(self.parts.iter().enumerate().map(|(i, (b, _))| {
+                // the phone stays in his pocket, and there is no parcel on his lap
+                let hidden = i == parcel || *b == HAND_R || (own_eyes && (*b == HEAD || *b == CHEST));
+                if hidden { gone } else { Instance::new(car * m[*b], tint) }
+            }))
+            .collect()
+    }
+
+    /// A vertex of the hand with the fingers closed round something: everything past the
+    /// knuckles is rolled towards the palm.
+    fn closed(&self, v: &SkinVert) -> (Vec3, Vec3) {
+        const KNUCKLES: f32 = 0.08;
+        let k = (0..4).filter(|&k| [HAND_L, HAND_R].contains(&(v.bone[k] as usize))).map(|k| (v.bone[k] as usize, v.weight[k])).find(|&(_, w)| w > 0.5);
+        let Some((hand, _)) = k else { return (v.pos, v.nrm) };
+        let fore = if hand == HAND_L { FORE_L } else { FORE_R };
+        let along = (self.rest[hand] - self.rest[fore]).normalize();
+        let s = (v.pos - self.rest[hand]).dot(along) - KNUCKLES;
+        if s <= 0.0 {
+            return (v.pos, v.nrm);
+        }
+        let palm = (Vec3::NEG_Y - along * along.dot(Vec3::NEG_Y)).normalize();
+        let axis = along.cross(palm).normalize();
+        // an arc: the further past the knuckle, the further round
+        const RADIUS: f32 = 0.032;
+        let turn = Quat::from_axis_angle(axis, (s / RADIUS).min(2.4));
+        let centre = v.pos - along * s + palm * (RADIUS - (v.pos - self.rest[hand]).dot(palm));
+        let flat = v.pos - along * s;
+        (centre + turn * (flat - centre), turn * v.nrm)
+    }
+
+    /// The posed skin, in the figure's own space. `grip` closes both hands.
+    pub fn skin(&self, m: &[Mat4; BONES], grip: bool, out: &mut Vec<Vertex>) {
         out.clear();
         out.extend(self.skin.iter().map(|v| {
+            let (pos, nrm) = if grip { self.closed(v) } else { (v.pos, v.nrm) };
             let mut mat = m[v.bone[0] as usize] * v.weight[0];
             for k in 1..4 {
                 if v.weight[k] > 0.0 {
                     mat += m[v.bone[k] as usize] * v.weight[k];
                 }
             }
-            Vertex { pos: mat.transform_point3(v.pos).to_array(), nrm: mat.transform_vector3(v.nrm).normalize_or_zero().to_array(), col: v.col }
+            Vertex { pos: mat.transform_point3(pos).to_array(), nrm: mat.transform_vector3(nrm).normalize_or_zero().to_array(), col: v.col }
         }));
+    }
+
+    pub fn hips_rest(&self) -> Vec3 {
+        self.rest[HIPS]
     }
 
     pub fn vertex_count(&self) -> usize {
@@ -337,12 +467,30 @@ mod tests {
     }
 
     #[test]
+    fn hands_reach_the_wheel_and_the_selector() {
+        let f = Figure::load();
+        let wheel = Mat4::from_translation(Vec3::new(-0.4, 0.45, -0.3)) * Mat4::from_rotation_x(-0.44);
+        let mut d = Drive { hips: Vec3::new(-0.4, -0.05, 0.22), wheel, radius: 0.18, turn: 0.0, shifter: Vec3::new(-0.08, 0.3, -0.25), reach: 0.0 };
+        for (turn, reach) in [(0.0, 0.0), (2.5, 0.0), (-2.5, 1.0)] {
+            d.turn = turn;
+            d.reach = reach;
+            d.wheel = wheel * Mat4::from_rotation_z(-turn);
+            let m = f.drive(&d);
+            for hand in [HAND_L, HAND_R] {
+                let at = m[hand].transform_point3(f.rest[hand]);
+                let near = if hand == HAND_R && reach == 1.0 { at.distance(d.shifter) } else { (at.distance(d.wheel.transform_point3(Vec3::ZERO)) - d.radius).abs() };
+                assert!(near < 0.2, "{hand} {turn} {reach}: {near}");
+            }
+        }
+    }
+
+    #[test]
     fn theo_stands_six_foot_one_on_the_ground() {
         let f = Figure::load();
         let pose = Pose { pos: Vec3::ZERO, yaw: 0.0, stride: 0.0, speed: 0.0, grounded: true, idle: 0.0, carrying: false };
         let m = f.pose(&pose);
         let mut v = Vec::new();
-        f.skin(&m, &mut v);
+        f.skin(&m, false, &mut v);
         let mut top = v.iter().map(|v| v.pos[1]).fold(0.0, f32::max);
         for (b, part) in &f.parts {
             top = part.verts.iter().map(|v| m[*b].transform_point3(Vec3::from(v.pos)).y).fold(top, f32::max);

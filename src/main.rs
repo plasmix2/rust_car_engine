@@ -506,6 +506,11 @@ struct Game {
     cam_yaw: f32,
     cam_y: f32,
     cam_init: bool,
+    /// the driver's weight against the car's pushes (car frame, m), and last frame's speed
+    view_sway: Vec3,
+    view_vel: Vec3,
+    /// the steering, smoothed, for views that look into the corner (radians, positive = right)
+    view_turn: f32,
     /// looking around: (yaw, pitch) offset
     look: Vec2,
     dragging: bool,
@@ -803,6 +808,9 @@ impl Game {
             cam_yaw: heading(spawn_rot),
             cam_y: 0.0,
             cam_init: true,
+            view_sway: Vec3::ZERO,
+            view_vel: Vec3::ZERO,
+            view_turn: 0.0,
             look: Vec2::ZERO,
             dragging: false,
             since_drag: 10.0,
@@ -4099,10 +4107,26 @@ impl Game {
         let t = self.clock;
         let jolt = Vec3::new((t * 47.0).sin() + (t * 31.0).sin(), (t * 53.0).sin() + (t * 37.0).sin(), 0.0) * self.shake * 0.5;
 
+        // pushed back by the throttle, forward by the brakes, outwards by a corner
+        if self.cam_init {
+            (self.view_sway, self.view_vel, self.view_turn) = (Vec3::ZERO, s.vel, 0.0);
+        }
+        let push = if dt > 0.0 { (s.rot.inverse() * (s.vel - self.view_vel) / dt).clamp(Vec3::splat(-12.0), Vec3::splat(12.0)) } else { Vec3::ZERO };
+        self.view_vel = s.vel;
+        self.view_sway += (-push * 0.006 - self.view_sway) * (1.0 - (-5.0 * dt).exp());
+        let steer = (s.wheels[0].steer_angle + s.wheels[1].steer_angle) * 0.5;
+        self.view_turn += (steer * (speed / 8.0).min(1.0) - self.view_turn) * (1.0 - (-4.0 * dt).exp());
+
         if self.camera >= 2 {
             let eye_b = if self.camera == 2 { render::hood_eye(&self.def) } else { render::driver_eye(&self.def) };
-            let dir = Quat::from_rotation_y(-self.look.x) * Quat::from_rotation_x((self.look.y - 0.03).clamp(-0.9, 0.9)) * Vec3::NEG_Z;
-            let eye = s.pos + s.rot * (eye_b + jolt * 0.06);
+            let cockpit = self.camera == 3;
+            // from the seat he turns his head into the corner and sways with the van
+            let turn = self.view_turn * if cockpit { 0.55 } else { 0.2 };
+            let sway = if cockpit { Vec3::new(self.view_sway.x, 0.0, self.view_sway.z).clamp_length_max(0.06) } else { Vec3::ZERO };
+            let pitch = self.look.y - if cockpit { 0.07 } else { 0.03 } + if cockpit { sway.z * 0.4 } else { 0.0 };
+            let dir = Quat::from_rotation_y(-self.look.x - turn) * Quat::from_rotation_x(pitch.clamp(-0.9, 0.9)) * Vec3::NEG_Z;
+            self.cam_init = false;
+            let eye = s.pos + s.rot * (eye_b + sway + jolt * 0.06);
             return Camera { eye, target: eye + s.rot * (dir + jolt * 0.02) * 10.0, fov_y_deg: 64.0 + (speed * 0.12).min(10.0) };
         }
 
@@ -4121,7 +4145,8 @@ impl Game {
         let yaw = self.cam_yaw - self.look.x;
         let pitch = (if far { 0.24 } else { 0.22 } - self.look.y).clamp(-0.05, 1.3);
         let back = Vec3::new(yaw.sin() * pitch.cos(), pitch.sin(), yaw.cos() * pitch.cos());
-        let dist = if far { 9.5 } else { 5.9 } + (speed * 0.03).min(1.6);
+        // it falls back a little as the van pulls away and closes up under braking
+        let dist = if far { 9.5 } else { 5.9 } + (speed * 0.03).min(1.6) + (self.view_sway.z * 9.0).clamp(-0.5, 0.6);
         // ride the terrain gently instead of copying every bounce
         if self.cam_init {
             self.cam_y = s.pos.y;
@@ -4145,7 +4170,9 @@ impl Game {
         }
         eye.y = eye.y.max(self.world.height(eye.x, eye.z) + 0.6);
         let ahead = Vec3::new(-yaw.sin(), 0.0, -yaw.cos());
-        Camera { eye: eye + jolt * 0.35, target: focus + ahead * 3.0 + Vec3::Y * 0.25 + jolt * 0.2, fov_y_deg: 58.0 + (speed * 0.22).min(16.0) }
+        // and looks a little way into the corner
+        let into = Vec3::new(yaw.cos(), 0.0, -yaw.sin()) * self.view_turn * 2.2;
+        Camera { eye: eye + jolt * 0.35, target: focus + into + ahead * 3.0 + Vec3::Y * 0.25 + jolt * 0.2, fov_y_deg: 58.0 + (speed * 0.22).min(16.0) }
     }
 
     /// Run the demo drive and save the picture.
