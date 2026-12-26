@@ -31,7 +31,7 @@ struct Globals {
     warp_a: vec4<f32>,  // the warp's middle on screen (uv), the black hole's radius (fraction of screen height), light bent 0..1
     warp_b: vec4<f32>,  // the warp bubble's radius on screen, how hard it bends, twist (radians), smear inwards
     tint: vec4<f32>,    // the picture tinted: colour to multiply by, how much
-    warp_c: vec4<f32>,  // x: the picture drawn into the black hole 0..1, y: ambient occlusion strength (0 off)
+    warp_c: vec4<f32>,  // x: the picture drawn into the black hole 0..1, y: ambient occlusion strength (0 off), z: check engine lamp
     water: vec4<f32>,   // x: FFT water on, y: wave size (wind and rain)
     wake: array<vec4<f32>, 32>, // the car's wake: x, z, age (s), strength (0: unused)
     mirror_vp: mat4x4<f32>,     // the rear-facing mirror camera

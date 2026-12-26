@@ -28,6 +28,7 @@ mod void;
 mod walker;
 mod doors;
 mod prompts;
+mod checkengine;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -310,6 +311,8 @@ struct Demo {
     trunk: bool,
     /// swing the driver door (screenshots: it is wide open 0.35 s in)
     door: bool,
+    /// light the check engine lamp (screenshots)
+    check: bool,
     screen: Option<Screen>,
     stage: Option<usize>,
     car: Option<usize>,
@@ -529,6 +532,8 @@ struct Game {
     /// the person on foot (None while driving)
     walker: Option<walker::Walker>,
     doors: doors::Doors,
+    check: checkengine::CheckEngine,
+    check_remark: &'static str,
     /// the gamepad was the last thing touched, and what kind it is: for the button on a prompt
     pad_cap: Option<render::hud::prompt::Cap>,
     /// the mouse is captured for walking around
@@ -859,6 +864,8 @@ impl Game {
             shake: 0.0,
             walker: None,
             doors: Default::default(),
+            check: checkengine::CheckEngine::new(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.subsec_nanos())),
+            check_remark: "",
             pad_cap: None,
             walk_grab: false,
             tod: 0,
@@ -3682,6 +3689,11 @@ impl Game {
         }
         let state = self.vehicle.state();
         self.vehicle.clear_events();
+        let driving = self.screen == Screen::Playing && !self.paused && self.walker.is_none() && self.void.is_none() && state.vel.length() > 1.0;
+        if let Some(remark) = self.check.step(if self.paused { 0.0 } else { dt }, driving, state.impact) {
+            self.check_remark = remark;
+            self.sfx(Sfx::UiTick);
+        }
         if self.doors.step(dt) {
             self.change_seat();
         }
@@ -4283,7 +4295,7 @@ impl Game {
         };
         let offer = self.focus().filter(|_| self.screen == Screen::Playing && !self.paused && !self.map.open && !self.doors.swinging());
         if let Some(r) = self.renderer.as_mut() {
-            r.fx = render::SceneFx { rain: if self.void.is_some() { 0.0 } else { self.rain }, wet: self.wet, flash: self.flash, lights, inside: inside && cine.is_none(), cam_vel: if self.paused || self.screen != Screen::Playing || cine.is_some() || vv.as_ref().is_some_and(|v| v.lock) { Vec3::ZERO } else { state.vel }, nuke: nuke_fx };
+            r.fx = render::SceneFx { rain: if self.void.is_some() { 0.0 } else { self.rain }, wet: self.wet, flash: self.flash, lights, inside: inside && cine.is_none(), cam_vel: if self.paused || self.screen != Screen::Playing || cine.is_some() || vv.as_ref().is_some_and(|v| v.lock) { Vec3::ZERO } else { state.vel }, nuke: nuke_fx, check_engine: if self.walker.is_none() { self.check.glow() } else { 0.0 } };
             std::mem::swap(&mut r.blast, &mut self.nuke_puffs);
             r.hud_mut().cine = cine_hud.clone();
             // the ghost and other players go down the same path
@@ -4338,6 +4350,7 @@ impl Game {
             hd.route = route_pts;
             hd.waypoint = waypoint;
             hd.objective = objective;
+            hd.check_engine = if self.check.is_on() && self.walker.is_none() { (self.check.glow(), self.check_remark) } else { (0.0, "") };
             let h = r.stage_hud();
             h.time = self.stage.time;
             h.best = self.stage.best_time();
@@ -4485,6 +4498,9 @@ impl Game {
                     w.cam_dist = d.wander;
                 }
             }
+        }
+        if d.check {
+            self.check_remark = self.check.light();
         }
         if d.trunk {
             self.set_trunk(true);
@@ -4939,7 +4955,7 @@ fn main() {
             car = Some(a);
             continue;
         }
-        let d = demo.get_or_insert(Demo { updates: false, money: 0, console: None, nuke: None, void: None, void_at: None, void_leave: false, clip: None, clip_fps: 12.0, secs: 12.0, shot: "shot.png".into(), tod: 0, rain: false, camera: 0, speed: 24.0, weave: 0.0, look: Vec2::ZERO, menu: false, wander: 0.0, quality: None, hud: None, free: false, walk: false, trunk: false, door: false, screen: None, at: None, stage: None, car: None, paint: None, mouse: None, damage: None, tune: None, setting: None, decal: None, detail: None, map: None, waypoint: None, music: false, net: None, server: None });
+        let d = demo.get_or_insert(Demo { updates: false, money: 0, console: None, nuke: None, void: None, void_at: None, void_leave: false, clip: None, clip_fps: 12.0, secs: 12.0, shot: "shot.png".into(), tod: 0, rain: false, camera: 0, speed: 24.0, weave: 0.0, look: Vec2::ZERO, menu: false, wander: 0.0, quality: None, hud: None, free: false, walk: false, trunk: false, door: false, check: false, screen: None, at: None, stage: None, car: None, paint: None, mouse: None, damage: None, tune: None, setting: None, decal: None, detail: None, map: None, waypoint: None, music: false, net: None, server: None });
         let mut num = || it.next().and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.0);
         match a.as_str() {
             "--secs" => d.secs = num(),
@@ -4958,6 +4974,7 @@ fn main() {
             "--walk" => d.walk = true,
             "--trunk" => d.trunk = true,
             "--door" => d.door = true,
+            "--check-engine" => d.check = true,
             "--at" => d.at = Some(num()),
             "--title" => d.screen = Some(Screen::Title),
             "--home" => d.screen = Some(Screen::Home),

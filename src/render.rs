@@ -288,6 +288,8 @@ pub struct SceneFx {
     pub inside: bool,
     pub cam_vel: Vec3,
     pub nuke: NukeFx,
+    /// the check engine lamp on the dash, 0..1
+    pub check_engine: f32,
 }
 
 /// A nuclear blast and its cutscene, for one frame. All zero = none.
@@ -2363,7 +2365,7 @@ impl Renderer {
             warp_a,
             warp_b,
             tint: fx.nuke.tint.extend(fx.nuke.tint_k).to_array(),
-            warp_c: [fx.nuke.consume, if self.quality.ssao { AO_STRENGTH } else { 0.0 }, 0.0, 0.0],
+            warp_c: [fx.nuke.consume, if self.quality.ssao { AO_STRENGTH } else { 0.0 }, fx.check_engine, 0.0],
             water: [(self.quality.water && self.has_water) as u8 as f32, 1.6 + 0.9 * fx.rain, 0.0, 0.0],
             wake: {
                 let mut a = [[0.0f32; 4]; WAKES];

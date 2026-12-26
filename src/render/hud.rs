@@ -663,6 +663,8 @@ pub struct Hud {
     pub free_roam: bool,
     /// what to do next, shown at the top of the screen (empty: nothing)
     pub objective: String,
+    /// the check engine lamp, 0..1, and what is said about it (empty: it is off)
+    pub check_engine: (f32, &'static str),
     /// walking about: the driving read-outs are put away
     pub on_foot: bool,
     /// the proximity prompt in reach, if any
@@ -735,6 +737,7 @@ impl Hud {
             void: None,
             free_roam: false,
             objective: String::new(),
+            check_engine: (0.0, ""),
             on_foot: false,
             prompt: None,
             track: Vec::new(),
@@ -868,7 +871,7 @@ impl Hud {
         let u = (h / 1080.0).max(0.5);
         let m = 30.0 * u;
         let (disp_rpm, gear_flash, time, steer, throttle, brake, g_head, g_trail, g_s, debug, controls_visible) = (self.disp_rpm, self.gear_flash, self.time, self.steer, self.throttle, self.brake, self.g_head, self.g_trail, self.g_s, self.debug, self.controls_visible);
-        let Hud { front_key, front_t, menu_t, b, car, scratch, controls, stage, mode, free_roam, track, car_xz, fwd, quality, hits, hover, wheel, music, anim, clocks, tab_slide, tags, map, route, waypoint, mini, cine, void, objective, on_foot, prompt: near, perf: readout, .. } = &mut *self;
+        let Hud { front_key, front_t, menu_t, b, car, scratch, controls, stage, mode, free_roam, track, car_xz, fwd, quality, hits, hover, wheel, music, anim, clocks, tab_slide, tags, map, route, waypoint, mini, cine, void, objective, on_foot, check_engine, prompt: near, perf: readout, .. } = &mut *self;
         let on_foot = *on_foot;
         let void = *void;
         b.clear();
@@ -929,6 +932,22 @@ impl Hud {
             let fr = (car.redline / tmax).clamp(0.0, 1.0);
             let limit = s.on_limiter || disp_rpm >= car.limiter - 120.0;
             let flash = limit && ((time * 10.0) as i32 % 2 == 0);
+            // the check engine lamp, above the dial
+            let (glow, remark) = *check_engine;
+            if !remark.is_empty() {
+                let amber = [1.0, 0.62, 0.05, 0.25 + 0.75 * glow];
+                let (ex, ey) = (cx + 62.0 * u, cy - r * 1.14 - 34.0 * u);
+                b.rrect(ex - 196.0 * u, ey - 28.0 * u, 232.0 * u, 56.0 * u, 12.0 * u, [0.02, 0.02, 0.04, 0.72]);
+                // the engine block symbol
+                b.rect(ex - 14.0 * u, ey - 10.0 * u, 30.0 * u, 20.0 * u, amber);
+                b.rect(ex - 6.0 * u, ey - 18.0 * u, 16.0 * u, 4.0 * u, amber);
+                b.rect(ex, ey - 15.0 * u, 4.0 * u, 6.0 * u, amber);
+                b.rect(ex - 25.0 * u, ey - 8.0 * u, 4.0 * u, 16.0 * u, amber);
+                b.rect(ex - 22.0 * u, ey - 2.0 * u, 9.0 * u, 4.0 * u, amber);
+                b.rect(ex + 16.0 * u, ey - 5.0 * u, 8.0 * u, 18.0 * u, amber);
+                b.text(ex - 36.0 * u, ey - 9.0 * u, 20.0 * u, "CHECK ENGINE", amber, Align::Right, false, 0.08);
+                b.text(ex - 36.0 * u, ey + 13.0 * u, 15.0 * u, remark, [0.85, 0.85, 0.9, 0.9], Align::Right, false, 0.0);
+            }
             b.disc_g(cx, cy, r * 1.14, [0.01, 0.012, 0.03, 0.80], [0.01, 0.012, 0.03, 0.0]);
             // the empty track, its red zone, and the lit part on top
             let ri = r - 16.0 * u;
