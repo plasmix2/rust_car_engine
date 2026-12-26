@@ -117,6 +117,23 @@ fn split(poly: &[Vertex], side: &dyn Fn(&Vertex) -> f32) -> (Vec<Vertex>, Vec<Ve
     (inside, outside)
 }
 
+/// The outline of a panel's outer face in body space, `open` of the way, for highlighting it.
+pub fn outline(panel: Panel, at: Place, open: f32) -> Vec<Vec3> {
+    let p = |x: f32, h: f32, d: f32| Vec3::new(x, h - at.cg, d + at.z0);
+    let shut: Vec<Vec3> = match panel {
+        Panel::Door => DOOR.iter().map(|&(d, h)| p(-0.99, h, d)).collect(),
+        // round the back of the van, following the curve of the liftgate
+        Panel::Gate => {
+            let side = [(0.62, 5.05), (1.05, 5.10), (1.55, 4.93), (1.68, 4.68)];
+            let left = side.iter().map(|&(h, d)| p(-GATE_HALF, h, d));
+            left.chain(side.iter().rev().map(|&(h, d)| p(GATE_HALF, h, d))).collect()
+        }
+    };
+    let verts = shut.iter().map(|q| Vertex { pos: q.to_array(), nrm: [0.0, 1.0, 0.0], col: [0.0; 4] }).collect();
+    let part = PanelVerts { panel, first: 0, shut: verts, hinge: hinge(panel, at) };
+    part.swung(open).iter().map(|v| Vec3::from_array(v.pos)).collect()
+}
+
 /// Cut a panel out of `mb`. None if the mesh has nothing in it.
 pub fn cut(mb: &mut MeshBuilder, panel: Panel, at: Place) -> Option<PanelVerts> {
     let planes = planes(panel, at);

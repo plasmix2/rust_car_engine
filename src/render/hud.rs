@@ -14,6 +14,8 @@ use crate::common::VehicleState;
 #[path = "hud/menus.rs"]
 mod menus;
 pub use menus::{CarCard, DecalHud, Hit, MusicHud, Paint, StageCard};
+#[path = "hud/prompt.rs"]
+pub mod prompt;
 #[path = "hud/icons.rs"]
 mod icons;
 #[path = "hud/map.rs"]
@@ -663,6 +665,8 @@ pub struct Hud {
     pub objective: String,
     /// walking about: the driving read-outs are put away
     pub on_foot: bool,
+    /// the proximity prompt in reach, if any
+    pub prompt: Option<prompt::Prompt>,
     /// out in the void: metres left to the core (no minimap, timer or pace notes)
     pub void: Option<f32>,
     /// road centreline (x, z) for the minimap
@@ -732,6 +736,7 @@ impl Hud {
             free_roam: false,
             objective: String::new(),
             on_foot: false,
+            prompt: None,
             track: Vec::new(),
             mini: None,
             car_xz: [0.0; 2],
@@ -863,7 +868,7 @@ impl Hud {
         let u = (h / 1080.0).max(0.5);
         let m = 30.0 * u;
         let (disp_rpm, gear_flash, time, steer, throttle, brake, g_head, g_trail, g_s, debug, controls_visible) = (self.disp_rpm, self.gear_flash, self.time, self.steer, self.throttle, self.brake, self.g_head, self.g_trail, self.g_s, self.debug, self.controls_visible);
-        let Hud { front_key, front_t, menu_t, b, car, scratch, controls, stage, mode, free_roam, track, car_xz, fwd, quality, hits, hover, wheel, music, anim, clocks, tab_slide, tags, map, route, waypoint, mini, cine, void, objective, on_foot, perf: readout, .. } = &mut *self;
+        let Hud { front_key, front_t, menu_t, b, car, scratch, controls, stage, mode, free_roam, track, car_xz, fwd, quality, hits, hover, wheel, music, anim, clocks, tab_slide, tags, map, route, waypoint, mini, cine, void, objective, on_foot, prompt: near, perf: readout, .. } = &mut *self;
         let on_foot = *on_foot;
         let void = *void;
         b.clear();
@@ -1331,6 +1336,11 @@ impl Hud {
                     ly += 18.0 * u;
                 }
             }
+        }
+
+        // =============== Proximity prompt ===============
+        if let Some(p) = near.as_ref().filter(|_| !menu_open) {
+            prompt::draw(b, p, u);
         }
 
         // =============== Other players' names ===============
