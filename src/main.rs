@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 mod audio;
+mod career;
 mod car_def;
 mod common;
 mod deform;
@@ -255,6 +256,12 @@ struct Settings {
     /// cars bought in the garage (file names without .toml); free cars are always owned
     #[serde(default)]
     owned: Vec<String>,
+    /// best medal per stage id (1 bronze, 2 silver, 3 gold)
+    #[serde(default)]
+    medals: std::collections::BTreeMap<String, u8>,
+    /// kilometres driven and timed runs finished
+    km: Option<f32>,
+    runs: Option<u32>,
 }
 
 fn settings_path() -> Option<PathBuf> {
@@ -570,6 +577,7 @@ struct Game {
     /// prize money, and the cars bought with it (file stems)
     money: u32,
     owned: std::collections::BTreeSet<String>,
+    career: career::Career,
     /// the last car driven that we own: the garage falls back to it after looking at one for sale
     last_owned: usize,
     /// metres driven in free roam towards the next payout
@@ -623,14 +631,7 @@ fn owns(cars: &[(String, CarDef)], owned: &std::collections::BTreeSet<String>, i
     cars.get(i).is_some_and(|(p, d)| (d.price == 0 && !d.secret) || std::path::Path::new(p).file_stem().is_some_and(|s| owned.contains(&*s.to_string_lossy())))
 }
 
-/// Prize for finishing a timed run: by the stage's length, half as much again for a new best.
-fn stage_prize(len_m: f32, record: bool) -> u32 {
-    let base = (len_m / 1000.0 * 250.0).max(200.0);
-    let p = if record { base * 1.5 } else { base };
-    ((p / 10.0).round() * 10.0) as u32
-}
-/// Free roam pays this much per kilometre driven.
-const ROAM_PER_KM: u32 = 40;
+use career::{stage_prize, ROAM_PER_KM};
 
 /// Performance figures for the garage.
 fn car_card(def: &CarDef) -> CarCard {
@@ -870,6 +871,7 @@ impl Game {
             owned: Default::default(),
             last_owned: car_idx,
             roam_m: 0.0,
+            career: career::Career::default(),
             console: None,
             console_log: Vec::new(),
             nuke: None,
@@ -885,6 +887,9 @@ impl Game {
             g.wet = 1.0;
         }
         g.owned = owned;
+        if let Some(st) = saved.as_ref() {
+            g.career = career::Career::from_saved(&st.medals, st.km, st.runs);
+        }
         g.money = saved.as_ref().and_then(|s| s.money).unwrap_or(0);
         if let Some(st) = saved {
             if let Some(n) = st.name.as_deref().map(clean_name).filter(|n| !n.is_empty()) {
@@ -1009,7 +1014,7 @@ impl Game {
             return;
         }
         let car = std::path::Path::new(&self.cars[self.car_idx].0).file_stem().map(|s| s.to_string_lossy().into_owned());
-        let st = Settings { graphics: Some(self.preset.name().into()), hud: Some(self.hud_mode.name().into()), camera: Some(self.camera), car, paint: Some(self.paint), stage: Some(stages::STAGES[self.stage_idx].id.into()), tunes: self.tunes.clone(), name: Some(self.player_name.clone()), server: self.server.clone(), wheel: Some(self.wheel.cfg.clone()), music: Some(self.music_on), rumble: Some(self.rumble.level), money: Some(self.money), owned: self.owned.iter().cloned().collect() };
+        let st = Settings { graphics: Some(self.preset.name().into()), hud: Some(self.hud_mode.name().into()), camera: Some(self.camera), car, paint: Some(self.paint), stage: Some(stages::STAGES[self.stage_idx].id.into()), tunes: self.tunes.clone(), name: Some(self.player_name.clone()), server: self.server.clone(), wheel: Some(self.wheel.cfg.clone()), music: Some(self.music_on), rumble: Some(self.rumble.level), money: Some(self.money), owned: self.owned.iter().cloned().collect(), medals: self.career.to_saved(), km: Some(self.career.km), runs: Some(self.career.runs) };
         if let (Some(p), Ok(t)) = (settings_path(), toml::to_string(&st)) {
             let _ = std::fs::write(p, t);
         }
@@ -1909,6 +1914,10 @@ impl Game {
         let fm = render::hud::fmt_money;
         match words.as_slice() {
             ["money"] => format!("You have {}", fm(self.money)),
+            ["career"] => {
+                let (goal, _) = self.career.goal(stages::STAGES.len());
+                format!("{} runs, {:.1} km roamed, {} gold. Next: {}", self.career.runs, self.career.km, self.career.count(career::Medal::Gold), goal)
+            }
             ["money", "set", n] | ["setmoney", n] => match num(n) {
                 Some(v) => {
                     self.money = v.clamp(0, u32::MAX as i64) as u32;
@@ -3494,6 +3503,7 @@ impl Game {
         let speed = state.vel.length();
         // free roam pays by the kilometre
         if self.mode == GameMode::FreeRoam && self.screen == Screen::Playing && !self.paused && self.demo.is_none() {
+            self.career.km += speed.min(120.0) * dt / 1000.0;
             self.roam_m += speed.min(120.0) * dt;
             if self.roam_m >= 1000.0 {
                 self.roam_m -= 1000.0;
@@ -3531,9 +3541,14 @@ impl Game {
                 }
                 Event::Finish { time, record } => {
                     self.net.finished_lap(time);
-                    let prize = stage_prize(self.previews[self.stage_idx].1, record);
-                    self.earn(prize);
+                    let len = self.previews[self.stage_idx].1;
+                    let run = self.career.finish(stages::STAGES[self.stage_idx].id, len, time);
+                    let prize = stage_prize(len, record);
+                    self.earn(prize + run.bonus);
                     self.banner(&format!("{}{}:{:05.2}   +{}", if record { "NEW BEST  " } else { "FINISH  " }, (time / 60.0) as u32, time % 60.0, render::hud::fmt_money(prize)), 4.0, if record { green } else { white });
+                    if let (Some(m), true) = (run.medal, run.improved) {
+                        self.banner(&format!("{} MEDAL   +{}", m.name(), render::hud::fmt_money(run.bonus)), 4.0, m.colour());
+                    }
                     self.sfx(if record { Sfx::NewRecord } else { Sfx::Finish });
                     if let Some(a) = self.audio.as_mut() { a.say(if record { &["finish", "well_done"] } else { &["finish"] }); }
                 }
@@ -4645,10 +4660,6 @@ mod money_tests {
         assert_eq!(render::hud::fmt_money(950), "$950");
         assert_eq!(render::hud::fmt_money(12000), "$12,000");
         assert_eq!(render::hud::fmt_money(1234567), "$1,234,567");
-        let p = stage_prize(2600.0, false);
-        assert_eq!(p, 650);
-        assert!(stage_prize(2600.0, true) > p);
-        assert_eq!(stage_prize(100.0, false), 200);
     }
 
     #[test]
