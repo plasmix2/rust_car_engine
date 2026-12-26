@@ -196,7 +196,7 @@ fn open(url: &str) -> Result<Socket, String> {
     });
     let (ws, _) = tungstenite::client_tls_with_config(url, stream, None, connector).map_err(|e| match e {
         tungstenite::HandshakeError::Failure(tungstenite::Error::Http(r)) => match r.status().as_u16() {
-            404 => format!("{host} is not an Apex Rally rooms server (404). Check the server address."),
+            404 => format!("{host} is not a rooms server for this game (404). Check the server address."),
             s => format!("The server said no (HTTP {s})."),
         },
         e => format!("Could not connect to {host} ({e})."),

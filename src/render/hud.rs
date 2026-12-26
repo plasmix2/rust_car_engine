@@ -13,6 +13,11 @@ use crate::common::VehicleState;
 
 #[path = "hud/menus.rs"]
 mod menus;
+/// The game's name (a working title). Change it here: every screen and window uses these.
+pub const TITLE_TOP: &str = "THE LAST";
+pub const TITLE_BOTTOM: &str = "DELIVERY";
+pub const GAME_NAME: &str = "The Last Delivery";
+
 pub use menus::{CarCard, DecalHud, Hit, MusicHud, Paint};
 #[path = "hud/icons.rs"]
 mod icons;
@@ -571,7 +576,7 @@ fn para(b: &mut HudBuilder, x: f32, y: f32, w: f32, h: f32, skew: f32, c0: Col, 
     b.quad([[x + skew, y], [x + w + skew, y], [x + w, y + h], [x, y + h]], [c0, c0, c1, c1]);
 }
 
-/// The Apex Rally emblem: a hexagon badge with a snow-capped peak shaped like an A and an orange
+/// The game's emblem: a hexagon badge with a snow-capped peak shaped like an A and an orange
 /// racing line sweeping across it. Centred on (cx, cy); `s` is the half height in pixels, `a` the
 /// opacity. The same shapes make the app icon (packaging/icon/make_icon.py); keep them in step.
 pub fn logo_mark(b: &mut HudBuilder, cx: f32, cy: f32, s: f32, a: f32) {
@@ -1390,8 +1395,8 @@ pub fn draw_loading(b: &mut HudBuilder, w: f32, h: f32, step: &str, frac: f32, t
     let ly = h * 0.22;
     logo_mark(b, lx + 70.0 * u, ly - 8.0 * u, 80.0 * u, 1.0);
     b.slant = 0.21;
-    b.text(lx + 176.0 * u, ly - 26.0 * u, 112.0 * u, "APEX", white, Align::Left, false, 0.08);
-    b.text(lx + 176.0 * u, ly + 54.0 * u, 72.0 * u, "RALLY", ACC, Align::Left, false, 0.08);
+    b.text(lx + 176.0 * u, ly - 26.0 * u, 112.0 * u, TITLE_TOP, white, Align::Left, false, 0.08);
+    b.text(lx + 176.0 * u, ly + 54.0 * u, 72.0 * u, TITLE_BOTTOM, ACC, Align::Left, false, 0.08);
     // what is happening, with animated dots
     let dots = ".".repeat(1 + (time * 3.0) as usize % 3);
     let by = h - 128.0 * u;

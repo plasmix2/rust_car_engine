@@ -58,11 +58,11 @@ const CONTROLS: [(&str, &str); 20] = [
     ("On foot", "W A S D walk, Shift run, Space jump, mouse looks"),
     ("C", "Change camera"),
     ("R", "Back onto the road"),
-    ("Enter", "Restart the stage"),
+    ("Enter", "Confirm"),
     ("T", "Time of day"),
     ("P", "Rain on / off"),
     ("L  /  H", "Headlights / horn"),
-    ("M", "Stage map (drag, scroll, click a waypoint)"),
+    ("M", "Map (drag, scroll, click a waypoint)"),
     ("N", "Sound on / off"),
     ("E  /  Q", "Shift up / down"),
     ("F2  /  F4", "HUD style / graphics preset"),
@@ -4235,7 +4235,7 @@ impl ApplicationHandler for Game {
         if self.window.is_some() {
             return;
         }
-        let attrs = Window::default_attributes().with_title("Apex Rally").with_inner_size(winit::dpi::LogicalSize::new(1600.0, 900.0)).with_window_icon(app_icon());
+        let attrs = Window::default_attributes().with_title(render::hud::GAME_NAME).with_inner_size(winit::dpi::LogicalSize::new(1600.0, 900.0)).with_window_icon(app_icon());
         #[cfg(windows)]
         let attrs = {
             use winit::platform::windows::{IconExtWindows, WindowAttributesExtWindows};

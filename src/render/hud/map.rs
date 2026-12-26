@@ -416,7 +416,7 @@ pub fn draw(b: &mut HudBuilder, hits: &mut Vec<([f32; 4], Hit)>, hover: Option<H
     }
     // title
     para(b, lx, 64.0 * u, 8.0 * u, 92.0 * u, 0.0, fa(ACC), fa(ORANGE));
-    it(b, lx + 30.0 * u, 92.0 * u, 56.0 * u, "STAGE MAP", fa(TEXT), Align::Left, false, u);
+    it(b, lx + 30.0 * u, 92.0 * u, 56.0 * u, "MAP", fa(TEXT), Align::Left, false, u);
     st(b, lx + 32.0 * u, 138.0 * u, 22.0 * u, &d.name.to_uppercase(), fa(ACC), Align::Left, false, 0.08, u);
     // facts, two to a row, as on the stage details page
     let facts: Vec<(String, String)> = vec![

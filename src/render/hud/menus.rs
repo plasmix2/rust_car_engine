@@ -145,7 +145,7 @@ impl Ui<'_> {
     fn header(&mut self, title: &str, sub: &str, tab: Option<usize>) {
         let u = self.u;
         let mut lx = 90.0 * u;
-        if title == "APEX RALLY" {
+        if title == super::GAME_NAME {
             // the main menu wears the emblem where other pages have the orange bar
             logo_mark(self.b, lx + 40.0 * u, 108.0 * u, 46.0 * u, 1.0);
             lx += 70.0 * u;
@@ -315,8 +315,8 @@ pub(super) fn title(ui: &mut Ui) {
     let mark_s = 118.0 * u;
     logo_mark(b, lx + mark_s * 0.87, ly - 20.0 * u, mark_s * pop.max(0.0), ib);
     let tx = lx + mark_s * 1.74 + 36.0 * u;
-    it(b, tx + off, ly - 40.0 * u, 150.0 * u, "APEX", alpha(TEXT, e), Align::Left, false, u);
-    it(b, tx + off * 1.4, ly + 70.0 * u, 96.0 * u, "RALLY", alpha(ACC, e), Align::Left, false, u);
+    it(b, tx + off, ly - 40.0 * u, 150.0 * u, super::TITLE_TOP, alpha(TEXT, e), Align::Left, false, u);
+    it(b, tx + off * 1.4, ly + 70.0 * u, 96.0 * u, super::TITLE_BOTTOM, alpha(ACC, e), Align::Left, false, u);
     // shine sliding over the logo every few seconds
     let sp = (t * 0.33).fract();
     if sp < 0.35 {
@@ -375,7 +375,7 @@ pub(super) fn home(ui: &mut Ui, tiles: &[Tile], sel: usize, sub: &str) {
         b.quad([[w * 0.34, 0.0], [w * 0.68, 0.0], [w * 0.68, h], [w * 0.34, h]], [mid, d1, d1, mid]);
         b.quad([[0.0, 0.0], [w, 0.0], [w, 190.0 * u], [0.0, 190.0 * u]], [[0.0, 0.0, 0.02, 0.6], [0.0, 0.0, 0.02, 0.6], d1, d1]);
     }
-    ui.header("APEX RALLY", sub, Some(0));
+    ui.header(super::GAME_NAME, sub, Some(0));
     let n = tiles.len().max(1);
     let x0 = 90.0 * u;
     let top = 215.0 * u;

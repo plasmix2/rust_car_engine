@@ -4,6 +4,8 @@
 use std::io::Write;
 use std::path::PathBuf;
 
+use crate::render::hud::GAME_NAME;
+
 fn path() -> Option<PathBuf> {
     Some(std::env::current_exe().ok()?.parent()?.join("apex_log.txt"))
 }
@@ -29,7 +31,7 @@ pub fn init() {
     line(&format!("start, {} {}", std::env::consts::OS, std::env::consts::ARCH));
     std::panic::set_hook(Box::new(|info| {
         line(&format!("CRASH: {info}\n{}", std::backtrace::Backtrace::force_capture()));
-        show(&format!("Apex Rally crashed:\n\n{info}\n\nDetails are in apex_log.txt next to the game."));
+        show(&format!("{GAME_NAME} crashed:\n\n{info}\n\nDetails are in apex_log.txt next to the game."));
     }));
 }
 
@@ -37,7 +39,7 @@ pub fn init() {
 pub fn show(text: &str) {
     use windows::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
     let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
-    let title: Vec<u16> = "Apex Rally\0".encode_utf16().collect();
+    let title: Vec<u16> = GAME_NAME.encode_utf16().chain(std::iter::once(0)).collect();
     unsafe {
         MessageBoxW(None, windows_core::PCWSTR(wide.as_ptr()), windows_core::PCWSTR(title.as_ptr()), MB_OK | MB_ICONERROR);
     }
@@ -58,10 +60,11 @@ pub fn splash() -> Splash {
     // SS_CENTER | SS_CENTERIMAGE
     const CENTRED: u32 = 0x1 | 0x200;
     let (width, height) = (420, 140);
+    let loading: Vec<u16> = format!("Loading {GAME_NAME}...\0").encode_utf16().collect();
     unsafe {
         let x = (GetSystemMetrics(SM_CXSCREEN) - width) / 2;
         let y = (GetSystemMetrics(SM_CYSCREEN) - height) / 2;
-        let h = CreateWindowExW(WS_EX_APPWINDOW, w!("STATIC"), w!("Loading Apex Rally..."), WS_POPUP | WS_VISIBLE | WS_BORDER | WINDOW_STYLE(CENTRED), x, y, width, height, None, None, None, None).ok();
+        let h = CreateWindowExW(WS_EX_APPWINDOW, w!("STATIC"), windows_core::PCWSTR(loading.as_ptr()), WS_POPUP | WS_VISIBLE | WS_BORDER | WINDOW_STYLE(CENTRED), x, y, width, height, None, None, None, None).ok();
         if let Some(h) = h {
             let _ = UpdateWindow(h);
             // let Windows paint it before this thread gets busy

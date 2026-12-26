@@ -33,7 +33,7 @@ cp "$SRC/install.sh" "$DEST/install.sh"
 cat > "$DESKTOP" <<DESK
 [Desktop Entry]
 Type=Application
-Name=Apex Rally
+Name=The Last Delivery
 Comment=Rally driving
 Exec="$DEST/apex"
 Path=$DEST
