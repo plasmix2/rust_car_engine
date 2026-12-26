@@ -67,7 +67,7 @@ const CONTROLS: [(&str, &str); 20] = [
     ("M", "Map (drag, scroll, click a waypoint)"),
     ("N", "Sound on / off"),
     ("E  /  Q", "Shift up / down"),
-    ("F2  /  F4", "HUD style / graphics preset"),
+    ("F2  /  F4  /  F6", "HUD / graphics preset / style"),
     ("U", "Install an update, when one is offered"),
     ("F11", "Full screen"),
     ("Esc", "Pause menu"),
@@ -125,6 +125,7 @@ enum Cmd {
     Select,
     HudCycle,
     GraphicsCycle,
+    StyleCycle,
     Update,
     Map,
     Walk,
@@ -135,6 +136,7 @@ enum Cmd {
 enum Item {
     Resume,
     Graphics,
+    Style,
     Hud,
     Camera,
     TimeOfDay,
@@ -150,8 +152,8 @@ enum Item {
     Back,
 }
 
-const PAUSE_ITEMS: [Item; 13] = [Item::Resume, Item::Graphics, Item::Hud, Item::Camera, Item::TimeOfDay, Item::Weather, Item::Sound, Item::Music, Item::Rumble, Item::Fullscreen, Item::Controls, Item::MainMenu, Item::Quit];
-const SETTINGS_ITEMS: [Item; 12] = [Item::Graphics, Item::Hud, Item::Camera, Item::TimeOfDay, Item::Weather, Item::Sound, Item::Music, Item::Rumble, Item::Fullscreen, Item::Controls, Item::Updates, Item::Back];
+const PAUSE_ITEMS: [Item; 14] = [Item::Resume, Item::Graphics, Item::Style, Item::Hud, Item::Camera, Item::TimeOfDay, Item::Weather, Item::Sound, Item::Music, Item::Rumble, Item::Fullscreen, Item::Controls, Item::MainMenu, Item::Quit];
+const SETTINGS_ITEMS: [Item; 13] = [Item::Graphics, Item::Style, Item::Hud, Item::Camera, Item::TimeOfDay, Item::Weather, Item::Sound, Item::Music, Item::Rumble, Item::Fullscreen, Item::Controls, Item::Updates, Item::Back];
 
 /// Buttons on the multiplayer screen, by their hit id (`Hit::Net`).
 mod net_btn {
@@ -227,6 +229,8 @@ const PAINTS: [(&str, Option<[f32; 3]>); 9] = [
 #[derive(serde::Serialize, serde::Deserialize, Default)]
 struct Settings {
     graphics: Option<String>,
+    /// graphics style name
+    style: Option<String>,
     hud: Option<String>,
     camera: Option<usize>,
     /// car file name without .toml
@@ -272,6 +276,7 @@ struct Demo {
     /// open the stage details on this stage
     secs: f32,
     shot: String,
+    style: usize,
     tod: usize,
     rain: bool,
     camera: usize,
@@ -516,6 +521,8 @@ struct Game {
     /// the mouse is captured for walking around
     walk_grab: bool,
     // scene
+    /// graphics style (render::STYLE_NAMES)
+    style: usize,
     tod: usize,
     rain_on: bool,
     rain: f32,
@@ -807,6 +814,7 @@ impl Game {
             pad_cap: None,
             walk_grab: false,
             tod: 0,
+            style: 0,
             rain_on: false,
             rain: 0.0,
             wet: 0.0,
@@ -884,6 +892,9 @@ impl Game {
                 g.preset = p;
                 g.preset_saved = true;
             }
+            if let Some(i) = st.style.as_deref().and_then(|v| render::STYLE_NAMES.iter().position(|n| *n == v)) {
+                g.style = i;
+            }
             if let Some(m) = st.hud.as_deref().and_then(|v| [HudMode::Full, HudMode::Minimal, HudMode::Off].into_iter().find(|m| m.name() == v)) {
                 g.hud_mode = m;
             }
@@ -922,6 +933,7 @@ impl Game {
             }
             g.server = d.server.clone();
             g.camera = d.camera;
+            g.style = d.style;
             if d.stage.is_none() {
                 g.tod = d.tod;
                 g.rain_on = d.rain;
@@ -1103,7 +1115,7 @@ impl Game {
             return;
         }
         let car = std::path::Path::new(&self.cars[self.car_idx].0).file_stem().map(|s| s.to_string_lossy().into_owned());
-        let st = Settings { graphics: Some(self.preset.name().into()), hud: Some(self.hud_mode.name().into()), camera: Some(self.camera), car, paint: Some(self.paint), stage: Some(stages::STAGES[self.stage_idx].id.into()), tunes: self.tunes.clone(), name: Some(self.player_name.clone()), server: self.server.clone(), wheel: Some(self.wheel.cfg.clone()), music: Some(self.music_on), rumble: Some(self.rumble.level), money: Some(self.money), owned: self.owned.iter().cloned().collect() };
+        let st = Settings { graphics: Some(self.preset.name().into()), style: Some(render::STYLE_NAMES[self.style].into()), hud: Some(self.hud_mode.name().into()), camera: Some(self.camera), car, paint: Some(self.paint), stage: Some(stages::STAGES[self.stage_idx].id.into()), tunes: self.tunes.clone(), name: Some(self.player_name.clone()), server: self.server.clone(), wheel: Some(self.wheel.cfg.clone()), music: Some(self.music_on), rumble: Some(self.rumble.level), money: Some(self.money), owned: self.owned.iter().cloned().collect() };
         if let (Some(p), Ok(t)) = (settings_path(), toml::to_string(&st)) {
             let _ = std::fs::write(p, t);
         }
@@ -1123,6 +1135,14 @@ impl Game {
                 Preset::Balanced => "Good looks with resolution that\ndrops automatically when the frame\nrate falls below about 40.",
                 Preset::Quality => "Sharper shadows, anti-aliasing and\nlight shafts. Resolution still\nadjusts if the frame rate drops.",
                 Preset::Ultra => "Supersampled at 150%, 4K soft\nshadows, twice the grass and a\nmuch longer view of the forest.\nNeeds a strong GPU.",
+            }),
+            Item::Style => ("Style", render::STYLE_NAMES[self.style].into(), true, match self.style {
+                0 => "The game's usual look. Follows\nthe time of day. F6 while driving.",
+                1 => "A clear day, true-to-life colour,\nconcrete and mountains.\nF6 while driving.",
+                2 => "A film at sunset: long shadows,\nteal and amber, cinema bars.\nF6 while driving.",
+                3 => "Nordic weather: soft grey light,\nmist and wet ground.\nF6 while driving.",
+                4 => "A comic book: flat bold colour\nand ink outlines.\nF6 while driving.",
+                _ => "Neon dusk from the 1980s:\na striped sun and a glowing grid.\nF6 while driving.",
             }),
             Item::Hud => ("HUD", self.hud_mode.name().into(), true, "Minimal: speed, revs and the map.\nFull: adds tyres, G-force and pedals.\nOff: a clean screen for photos.\nF2 cycles it while driving."),
             Item::Camera => ("Camera", ["Chase", "Far chase", "Bonnet", "Cockpit"][self.camera].into(), true, "Where you watch from. C while driving."),
@@ -1159,6 +1179,13 @@ impl Game {
                 self.preset = quality::PRESETS[(k + dir).rem_euclid(n) as usize];
                 if let Some(r) = self.renderer.as_mut() {
                     r.set_preset(self.preset);
+                }
+                self.save_settings();
+            }
+            Item::Style => {
+                self.style = (self.style as i32 + dir).rem_euclid(render::STYLE_NAMES.len() as i32) as usize;
+                if let Some(r) = self.renderer.as_mut() {
+                    r.set_style(self.style);
                 }
                 self.save_settings();
             }
@@ -1702,6 +1729,7 @@ impl Game {
         r.set_preset(self.preset);
         r.set_controls_visible(false);
         r.set_tod(self.tod);
+        r.set_style(self.style);
         r.set_paint(PAINTS[self.paint].1);
         // every road, each broken off from the next by a gap (NaN) so they are not joined up
         let mut track: Vec<[f32; 2]> = self.world.centerline.iter().step_by(2).map(|p| [p.x, p.z]).collect();
@@ -2331,6 +2359,10 @@ impl Game {
             Cmd::Map => self.toggle_map(),
             Cmd::Pause => self.set_paused(true),
             Cmd::Walk => self.toggle_walk(),
+            Cmd::StyleCycle => {
+                self.adjust(Item::Style, 1);
+                self.note(&format!("STYLE {}", render::STYLE_NAMES[self.style].to_uppercase()));
+            }
             Cmd::HudCycle => {
                 self.hud_mode = self.hud_mode.next();
                 self.note(&format!("HUD {}", self.hud_mode.name().to_uppercase()));
@@ -4138,6 +4170,7 @@ impl Game {
         if let Some(r) = self.renderer.as_mut() {
             r.set_controls_visible(false);
             r.set_tod(self.tod);
+            r.set_style(self.style);
         }
         if let Some(at) = d.at {
             let i = (at.clamp(0.0, 0.999) * self.world.centerline.len() as f32) as usize;
@@ -4523,6 +4556,7 @@ impl ApplicationHandler for Game {
                         KeyCode::F2 => Cmd::HudCycle,
                         KeyCode::KeyU => Cmd::Update,
                         KeyCode::F4 => Cmd::GraphicsCycle,
+                        KeyCode::F6 => Cmd::StyleCycle,
                         KeyCode::KeyE => Cmd::ShiftUp,
                         KeyCode::KeyQ => Cmd::ShiftDown,
                         KeyCode::KeyR => Cmd::Recover,
@@ -4613,10 +4647,11 @@ fn main() {
             car = Some(a);
             continue;
         }
-        let d = demo.get_or_insert(Demo { updates: false, money: 0, console: None, nuke: None, void: None, void_at: None, void_leave: false, clip: None, clip_fps: 12.0, secs: 12.0, shot: "shot.png".into(), tod: 0, rain: false, camera: 0, speed: 24.0, weave: 0.0, look: Vec2::ZERO, menu: false, wander: 0.0, quality: None, hud: None, free: false, walk: false, trunk: false, door: false, check: false, screen: None, at: None, stage: None, car: None, paint: None, mouse: None, damage: None, tune: None, setting: None, decal: None, map: None, waypoint: None, music: false, net: None, server: None });
+        let d = demo.get_or_insert(Demo { updates: false, money: 0, console: None, nuke: None, void: None, void_at: None, void_leave: false, clip: None, clip_fps: 12.0, secs: 12.0, shot: "shot.png".into(), tod: 0, style: 0, rain: false, camera: 0, speed: 24.0, weave: 0.0, look: Vec2::ZERO, menu: false, wander: 0.0, quality: None, hud: None, free: false, walk: false, trunk: false, door: false, check: false, screen: None, at: None, stage: None, car: None, paint: None, mouse: None, damage: None, tune: None, setting: None, decal: None, map: None, waypoint: None, music: false, net: None, server: None });
         let mut num = || it.next().and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.0);
         match a.as_str() {
             "--secs" => d.secs = num(),
+            "--style" => d.style = num() as usize % render::STYLE_NAMES.len(),
             "--tod" => d.tod = num() as usize % 4,
             "--cam" => d.camera = num() as usize % CAMERAS.len(),
             "--speed" => d.speed = num(),
