@@ -37,7 +37,14 @@ use BridgeKind::*;
 const ROUND: Shape = Shape { stretch: 1.0, lobe: 0.0, switchbacks: 0.0, twist: 1.0, bend: 0.0, snake: 0.0 };
 const ROLLING: Land = Land { hills: 1.0, ridged: 0.0, sea: 0.0, rough: 0.0, lakes: 0 };
 
-pub const STAGES: [StageDef; 12] = [
+/// The one stage: the island. The old loop and coast stages are gone from the menu; their
+/// generators stay for now and are exercised by tests through [`OLD`].
+pub const STAGES: [StageDef; 1] = [
+    StageDef { id: "openworld", name: "TEST ISLAND", blurb: "The one test map: highway, town,\nmountain and trails, for checking feel.", seed: 211, tod: 1, rain: false, asphalt: &[(0.0, 1.0)], mud: &[], snow: false, shape: ROUND, land: Land { hills: 1.0, ridged: 0.3, sea: 1.0, rough: 0.0, lakes: 0 }, rivers: 0, tunnels: 0, bridges: &[], open: true, point: false },
+];
+
+#[cfg(test)]
+pub const OLD: [StageDef; 11] = [
     StageDef { id: "stage1", name: "PINE FOREST", blurb: "Fast gravel through the pines,\ntwo tarmac stretches, a river.", seed: 7, tod: 0, rain: false, asphalt: &[(0.18, 0.36), (0.62, 0.78)], mud: &[(0.46, 0.56)], snow: false, shape: ROUND, land: ROLLING, rivers: 1, tunnels: 0, bridges: &[Girder, Truss], open: false, point: false },
     StageDef { id: "ridge", name: "RIDGE SPRINT", blurb: "Long and thin on sharp ridges,\nbig drops and a tunnel.", seed: 19, tod: 1, rain: false, asphalt: &[(0.40, 0.68)], mud: &[], snow: false, shape: Shape { stretch: 1.45, lobe: 0.0, switchbacks: 0.0, twist: 0.8, ..ROUND }, land: Land { hills: 1.9, ridged: 1.0, ..ROLLING }, rivers: 0, tunnels: 1, bridges: &[], open: false, point: false },
     StageDef { id: "sunset", name: "SUNSET TARMAC", blurb: "Flat, fast and mostly tarmac,\nover two bridges. Brake late.", seed: 31, tod: 2, rain: false, asphalt: &[(0.06, 0.46), (0.54, 0.94)], mud: &[], snow: false, shape: Shape { stretch: 1.15, lobe: 0.10, switchbacks: 0.0, twist: 0.6, ..ROUND }, land: Land { hills: 0.45, ridged: 0.0, ..ROLLING }, rivers: 1, tunnels: 0, bridges: &[Suspension, Bowstring], open: false, point: false },
@@ -49,7 +56,6 @@ pub const STAGES: [StageDef; 12] = [
     StageDef { id: "bay", name: "SUNSET BAY", blurb: "Round the bays to the far headland.\nTracks lead down to the beaches.", seed: 241, tod: 2, rain: false, asphalt: &[(-0.05, 0.30), (0.44, 0.74), (0.86, 1.05)], mud: &[], snow: false, shape: Shape { twist: 1.2, ..ROUND }, land: Land { hills: 0.9, ridged: 0.1, sea: 0.5, rough: 0.0, lakes: 2 }, rivers: 0, tunnels: 0, bridges: &[], open: false, point: true },
     StageDef { id: "headland", name: "HEADLAND RUN", blurb: "Early morning over the headlands,\nthrough a tunnel. Gravel at the end.", seed: 263, tod: 0, rain: false, asphalt: &[(-0.05, 0.70)], mud: &[], snow: false, shape: Shape { twist: 0.9, ..ROUND }, land: Land { hills: 1.5, ridged: 0.5, sea: 0.5, rough: 0.0, lakes: 2 }, rivers: 0, tunnels: 1, bridges: &[], open: false, point: true },
     StageDef { id: "rocks", name: "ROCK GARDEN", blurb: "Moguls, whoops, potholes and loose\nrocks the whole way. A suspension test.", seed: 197, tod: 2, rain: false, asphalt: &[], mud: &[], snow: false, shape: Shape { stretch: 1.25, twist: 0.9, ..ROUND }, land: Land { hills: 1.1, ridged: 0.3, rough: 1.0, ..ROLLING }, rivers: 0, tunnels: 0, bridges: &[], open: false, point: false },
-    StageDef { id: "openworld", name: "APEX ISLAND", blurb: "Open world: roam a whole island.\nHighway, towns, mountain, trails.", seed: 211, tod: 1, rain: false, asphalt: &[(0.0, 1.0)], mud: &[], snow: false, shape: ROUND, land: Land { hills: 1.0, ridged: 0.3, sea: 1.0, rough: 0.0, lakes: 0 }, rivers: 0, tunnels: 0, bridges: &[], open: true, point: false },
 ];
 
 pub const TOD_NAMES: [&str; 4] = ["Morning", "Midday", "Sunset", "Night"];

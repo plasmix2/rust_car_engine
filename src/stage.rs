@@ -432,7 +432,7 @@ mod tests {
 
     #[test]
     fn a_point_to_point_stage_finishes_once() {
-        let st = crate::stages::STAGES.iter().find(|s| s.point).unwrap();
+        let st = crate::stages::OLD.iter().find(|s| s.point).unwrap();
         let w = st.world();
         let path = std::env::temp_dir().join("apex_stage_p2p_test.lap");
         let _ = std::fs::remove_file(&path);
