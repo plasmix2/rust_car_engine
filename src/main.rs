@@ -556,6 +556,7 @@ struct Game {
     mode: GameMode,
     hud_mode: HudMode,
     preset: Preset,
+    perf_logged: Instant,
     /// false until the player has a saved graphics choice; then the first renderer picks one for the GPU
     preset_saved: bool,
     home_sel: usize,
@@ -867,6 +868,7 @@ impl Game {
             mode: if sd.open { GameMode::FreeRoam } else { GameMode::TimeAttack },
             hud_mode: HudMode::Minimal,
             preset: Preset::default_for_build(),
+            perf_logged: Instant::now(),
             preset_saved: false,
             home_sel: 0,
             stage_idx,
@@ -3396,6 +3398,7 @@ impl Game {
             self.map.pad_zoom = self.pad.zoom;
             self.map.update(&d, Vec2::new(p.x, p.z), self.mouse, dt, w, h);
         }
+        let worked = Instant::now();
         let (state, cam) = self.update(if self.paused || self.map.open { 0.0 } else { dt });
         let live = !self.paused && !self.map.open && self.screen == Screen::Playing && self.demo.is_none();
         self.wheel.set_force(if live { wheel::feedback(&state, self.pad.steer) } else { 0.0 });
@@ -3404,7 +3407,13 @@ impl Game {
         let taste = if self.rumble_taste > 0.0 { 0.6 * rumble::LEVELS.len().min(self.rumble.level as usize + 1) as f32 / 4.0 } else { 0.0 };
         self.rumble.send(self.pads.as_mut(), big.max(taste), small.max(taste));
         if let Some(r) = self.renderer.as_mut() {
+            r.game_ms = worked.elapsed().as_secs_f32() * 1000.0;
             r.render(&state, &cam);
+            // the same numbers in apex_log.txt, so they can be sent without a screenshot
+            if self.screen == Screen::Playing && self.demo.is_none() && self.perf_logged.elapsed().as_secs() >= 10 {
+                self.perf_logged = Instant::now();
+                startlog::line(&format!("{} {}%: {}", self.preset.name(), r.render_percent(), r.perf.lines().iter().map(|l| l.trim()).collect::<Vec<_>>().join(" | ")));
+            }
         }
         if let Some(w) = &self.window {
             w.request_redraw();

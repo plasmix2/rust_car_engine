@@ -29,6 +29,23 @@ impl Preset {
     pub fn default_for_build() -> Preset {
         option_env!("APEX_DEFAULT_PRESET").and_then(Preset::from_name).unwrap_or(Preset::Balanced)
     }
+    /// Most pixels the 3D scene is drawn at, and the widest the HUD layer is drawn. Laptop screens
+    /// are often 2880x1800, five million pixels, far more than integrated graphics can fill.
+    pub fn limits(self) -> (f32, u32) {
+        match self {
+            Preset::Potato => (0.8e6, 1600),
+            Preset::Performance => (1.3e6, 1920),
+            _ => (f32::INFINITY, u32::MAX),
+        }
+    }
+    /// The settings for a window of this size, with the resolution held under [`Preset::limits`].
+    pub fn settings_for(self, w: u32, h: u32) -> Quality {
+        let mut q = self.settings();
+        let cap = (self.limits().0 / (w.max(1) as f32 * h.max(1) as f32)).sqrt();
+        q.max_scale = q.max_scale.min(cap);
+        q.min_scale = q.min_scale.min(q.max_scale);
+        q
+    }
     pub fn settings(self) -> Quality {
         match self {
             Preset::Potato => Quality { msaa: 1, shadow_px: 1024, shadows: false, far_shadow: false, wide_pcf: false, bloom_levels: 2, shafts: false, speed_blur: false, view: 0.35, min_scale: 0.35, max_scale: 0.7, auto_scale: true, ssaa: false, soft_shadows: false, grass: 0.5, bloom_boost: false, ssao: false, water: false, car_lod: 2 },
@@ -167,6 +184,16 @@ mod tests {
         for _ in 0..(secs * fps) as usize {
             s.update(1.0 / fps, q);
         }
+    }
+
+    #[test]
+    fn laptop_presets_cap_the_pixels_on_a_big_screen() {
+        for p in [Preset::Potato, Preset::Performance] {
+            let q = p.settings_for(2880, 1800);
+            let s = Scaler::new(&q).scale(&q);
+            assert!(2880.0 * s * 1800.0 * s <= p.limits().0 * 1.01, "{p:?} draws at {s}");
+        }
+        assert_eq!(Preset::Balanced.settings_for(3840, 2160), Preset::Balanced.settings());
     }
 
     #[test]
