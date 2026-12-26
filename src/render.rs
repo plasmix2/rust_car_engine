@@ -2395,7 +2395,8 @@ impl Renderer {
                     if c.distance(cam.eye) > sp.shadow_dist * view + r + SHADOW_R[1] * 0.5 || sp.shadow_dist == 0.0 || q.x.abs() > m || q.y.abs() > m {
                         continue;
                     }
-                    let mesh = if k == 1 { sp.lo.as_ref().unwrap_or(&sp.hi) } else { &sp.hi };
+                    // without a far cascade (the laptop presets) the near one uses the light meshes too
+                    let mesh = if k == 1 || !self.quality.far_shadow { sp.lo.as_ref().unwrap_or(&sp.hi) } else { &sp.hi };
                     draw(&mut pass, mesh, &sp.inst, thin(sp, range));
                 }
             }
