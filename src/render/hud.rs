@@ -697,6 +697,9 @@ pub struct Hud {
     anim: HashMap<Hit, f32>,
     clocks: HashMap<Hit, f32>,
     tab_slide: [f32; 2],
+    /// which menu screen is up and for how long, so a new one can fade in
+    front_key: u8,
+    front_t: f32,
     time: f32,
     disp_rpm: f32,
     prev_gear: i32,
@@ -753,6 +756,8 @@ impl Hud {
             anim: HashMap::new(),
             clocks: HashMap::new(),
             tab_slide: [0.0; 2],
+            front_key: 0,
+            front_t: 1.0,
             time: 0.0,
             disp_rpm: 0.0,
             prev_gear: 0,
@@ -843,7 +848,7 @@ impl Hud {
         let u = (h / 1080.0).max(0.5);
         let m = 30.0 * u;
         let (disp_rpm, gear_flash, time, steer, throttle, brake, g_head, g_trail, g_s, debug, controls_visible) = (self.disp_rpm, self.gear_flash, self.time, self.steer, self.throttle, self.brake, self.g_head, self.g_trail, self.g_s, self.debug, self.controls_visible);
-        let Hud { b, car, scratch, controls, stage, mode, free_roam, track, car_xz, fwd, quality, hits, hover, wheel, music, anim, clocks, tab_slide, tags, map, route, waypoint, mini, cine, void, .. } = &mut *self;
+        let Hud { front_key, front_t, b, car, scratch, controls, stage, mode, free_roam, track, car_xz, fwd, quality, hits, hover, wheel, music, anim, clocks, tab_slide, tags, map, route, waypoint, mini, cine, void, .. } = &mut *self;
         let void = *void;
         b.clear();
         hits.clear();
@@ -864,6 +869,30 @@ impl Hud {
 
 
         if !off && !menu_open {
+            // soft scrims behind the corners so the read-outs hold up on bright sky and snow
+            b.quad([[0.0, h * 0.72], [w, h * 0.72], [w, h], [0.0, h]], [[0.0, 0.0, 0.02, 0.0], [0.0, 0.0, 0.02, 0.0], [0.0, 0.0, 0.02, 0.45], [0.0, 0.0, 0.02, 0.45]]);
+            b.quad([[0.0, 0.0], [w, 0.0], [w, h * 0.18], [0.0, h * 0.18]], [[0.0, 0.0, 0.02, 0.35], [0.0, 0.0, 0.02, 0.35], [0.0, 0.0, 0.02, 0.0], [0.0, 0.0, 0.02, 0.0]]);
+            // speed rush: the screen edges darken and thin streaks fly past once you are really moving
+            {
+                let rush = ((s.speed_kmh.abs() - 90.0) / 130.0).clamp(0.0, 1.0);
+                if rush > 0.01 {
+                    let ed = 0.30 * rush;
+                    let side = w * 0.16;
+                    b.quad([[0.0, 0.0], [side, 0.0], [side, h], [0.0, h]], [[0.0, 0.0, 0.02, ed], [0.0, 0.0, 0.02, 0.0], [0.0, 0.0, 0.02, 0.0], [0.0, 0.0, 0.02, ed]]);
+                    b.quad([[w - side, 0.0], [w, 0.0], [w, h], [w - side, h]], [[0.0, 0.0, 0.02, 0.0], [0.0, 0.0, 0.02, ed], [0.0, 0.0, 0.02, ed], [0.0, 0.0, 0.02, 0.0]]);
+                    for k in 0..10 {
+                        let seed = k as f32 * 5.17;
+                        let left = k % 2 == 0;
+                        let ph = (time * (1.4 + (seed.sin() * 0.5 + 0.5)) + seed).fract();
+                        let yy = h * (0.25 + 0.5 * ((seed * 2.3).sin() * 0.5 + 0.5));
+                        let len = (60.0 + 140.0 * ph) * u;
+                        let x = if left { w * 0.03 + ph * w * 0.10 } else { w * 0.97 - ph * w * 0.10 };
+                        let sgn = if left { -1.0 } else { 1.0 };
+                        let c = [1.0, 1.0, 1.0, 0.16 * rush * (1.0 - ph)];
+                        b.quad([[x, yy - 1.0 * u], [x + sgn * len, yy - 0.3 * u], [x + sgn * len, yy + 0.3 * u], [x, yy + 1.0 * u]], [c, alpha(c, 0.0), alpha(c, 0.0), c]);
+                    }
+                }
+            }
             // =============== Speed, gear and rev bar (bottom right) ===============
             let right = w - m;
             let kmh = s.speed_kmh.abs().round() as i32;
@@ -1275,6 +1304,19 @@ impl Hud {
         // =============== Title, main menu tabs, pause menu, update card, controls ===============
         {
             let mut ui = menus::Ui { b: &mut *b, hits: &mut *hits, anim: &mut *anim, clocks: &mut *clocks, tab_slide: &mut *tab_slide, money: stage.money.as_deref(), hover: *hover, wheel: std::mem::take(wheel), t: time, dt, u, w, h };
+            let key = match &stage.front {
+                None => 0u8,
+                Some(Front::Title) => 1,
+                Some(Front::Online(_)) => 2,
+                Some(Front::Home { .. }) => 3,
+                Some(Front::Stages { .. }) => 4,
+                Some(Front::Garage { .. }) => 5,
+            };
+            if key != *front_key {
+                *front_key = key;
+                *front_t = 0.0;
+            }
+            *front_t = (*front_t + dt).min(1.0);
             match &stage.front {
                 Some(Front::Title) => menus::title(&mut ui),
                 Some(Front::Online(o)) => menus::online::draw(&mut ui, o),
@@ -1285,6 +1327,11 @@ impl Hud {
                     None => menus::garage(&mut ui, cars, *money, *sel, paints, *paint, *row, decals),
                 },
                 None => {}
+            }
+            // a new screen eases in from a dip to black, and the page rises a few pixels
+            if key != 0 && *front_t < 1.0 {
+                let e = (1.0 - *front_t / 0.35).max(0.0);
+                ui.b.quad([[0.0, 0.0], [w, 0.0], [w, h], [0.0, h]], [[0.0, 0.0, 0.02, 0.85 * e * e]; 4]);
             }
             if let Some(menu) = &stage.menu {
                 menus::menu_list(&mut ui, menu, if menu.sub.is_empty() { &car.name } else { &menu.sub }, stage.tab);
