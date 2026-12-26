@@ -784,7 +784,7 @@ fn every_car_settles_and_drives() {
 #[test]
 fn drives_through_the_tunnels() {
     let def = rally();
-    for st in crate::stages::STAGES.iter().filter(|s| s.tunnels > 0) {
+    for st in crate::stages::OLD.iter().filter(|s| s.tunnels > 0) {
         let w = crate::world::World::generate_with(st.seed, st.layout());
         let n = w.centerline.len();
         for tn in &w.tunnels {
@@ -1099,7 +1099,7 @@ fn mid_air_adjusting() {
 fn rock_garden_shakes_but_is_drivable() {
     let drive = |id: &str, f: &str| {
         let def = CarDef::load(&format!("assets/cars/{f}.toml")).unwrap();
-        let st = crate::stages::STAGES.iter().find(|s| s.id == id).unwrap();
+        let st = crate::stages::OLD.iter().find(|s| s.id == id).unwrap();
         let w = crate::world::World::generate_with(st.seed, st.layout());
         let (p, r) = w.spawn();
         let mut v = Vehicle::new(&def, p);
@@ -1154,7 +1154,7 @@ fn rock_garden_shakes_but_is_drivable() {
 fn guardrails_hold_the_car() {
     let def = rally();
     let mut tried = 0;
-    for st in crate::stages::STAGES.iter() {
+    for st in crate::stages::OLD.iter() {
         let w = crate::world::World::generate_with(st.seed, st.layout());
         let n = w.centerline.len();
         for g in w.guardrails.iter().filter(|g| g.pts.len() > 20).take(2) {

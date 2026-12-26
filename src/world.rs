@@ -1731,7 +1731,7 @@ mod tests {
     /// Point-to-point coast stages get lakes: still water sitting in a dug bowl, away from the road.
     #[test]
     fn lakes_hold_water_away_from_the_road() {
-        let st = crate::stages::STAGES.iter().find(|s| s.id == "bay").unwrap();
+        let st = crate::stages::OLD.iter().find(|s| s.id == "bay").unwrap();
         let w = World::generate_with(st.seed, st.layout());
         assert!(!w.lakes.is_empty(), "no lake on the bay stage");
         for l in &w.lakes {
@@ -1746,7 +1746,7 @@ mod tests {
     /// Every stage on the menu generates a drivable road.
     #[test]
     fn all_stages_are_drivable() {
-        for st in crate::stages::STAGES.iter().filter(|s| !s.open) {
+        for st in crate::stages::OLD.iter() {
             let w = World::generate_with(st.seed, st.layout());
             let n = w.centerline.len();
             let (mut max_grade, mut min_radius) = (0.0f32, f32::MAX);
@@ -1813,7 +1813,7 @@ mod tests {
     /// side the whole way, with gravel side roads down to the beaches.
     #[test]
     fn coast_stages_run_start_to_finish() {
-        for st in crate::stages::STAGES.iter().filter(|s| s.point) {
+        for st in crate::stages::OLD.iter().filter(|s| s.point) {
             let t = std::time::Instant::now();
             let w = World::generate_with(st.seed, st.layout());
             let n = w.centerline.len();
@@ -1863,7 +1863,7 @@ mod tests {
     /// car that drives in.
     #[test]
     fn coastal_roads_run_by_the_sea() {
-        for st in crate::stages::STAGES.iter().filter(|s| s.land.sea > 0.0 && !s.open && !s.point) {
+        for st in crate::stages::OLD.iter().filter(|s| s.land.sea > 0.0 && !s.point) {
             let w = World::generate_with(st.seed, st.layout());
             assert!(w.coast.is_some());
             let n = w.centerline.len();

@@ -139,7 +139,7 @@ mod tests {
     use crate::world::World;
 
     fn lake_world() -> (World, Vec3, glam::Quat) {
-        let st = crate::stages::STAGES.iter().find(|s| s.id == "bay").unwrap();
+        let st = crate::stages::OLD.iter().find(|s| s.id == "bay").unwrap();
         let w = World::generate_with(st.seed, st.layout());
         let (p, r) = w.pose_at(0);
         let (p, r) = w.boat_pose(p, r).expect("water to launch into");
