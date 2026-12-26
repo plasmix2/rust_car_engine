@@ -16,6 +16,8 @@ pub struct Job {
     pub title: String,
     pub from: Spot,
     pub to: Spot,
+    /// the front door to carry the parcel to (x, z); none: driving to `to` is enough
+    pub door: Option<[f32; 2]>,
     /// seconds allowed from pickup to drop-off
     pub limit: f32,
     pub pay: u32,
@@ -45,6 +47,8 @@ pub enum Event {
 
 /// How close to a spot counts as being there, in metres.
 pub const REACH: f32 = 14.0;
+/// How close to the front door a person on foot hands the parcel over.
+pub const DOOR_REACH: f32 = 2.5;
 /// Late deliveries still pay this share.
 pub const LATE_SHARE: f32 = 0.5;
 
@@ -56,9 +60,9 @@ pub struct Route {
     pub phase: Phase,
 }
 
-fn near(a: [f32; 2], b: [f32; 2]) -> bool {
+fn near(a: [f32; 2], b: [f32; 2], reach: f32) -> bool {
     let (dx, dz) = (a[0] - b[0], a[1] - b[1]);
-    dx * dx + dz * dz <= REACH * REACH
+    dx * dx + dz * dz <= reach * reach
 }
 
 impl Route {
@@ -83,19 +87,24 @@ impl Route {
         })
     }
 
-    /// Advance by dt seconds with the car at `pos` (x, z).
-    pub fn update(&mut self, pos: [f32; 2], dt: f32) -> Option<Event> {
+    /// Advance by dt seconds with the player at `pos` (x, z), in the van or on foot.
+    pub fn update(&mut self, pos: [f32; 2], on_foot: bool, dt: f32) -> Option<Event> {
         let job = self.jobs.get(self.next)?.clone();
         match self.phase {
             Phase::Idle => {
-                if near(pos, job.from.at) {
+                // parcels are loaded into the van, so it takes the van to collect one
+                if !on_foot && near(pos, job.from.at, REACH) {
                     self.phase = Phase::Carrying { left: job.limit };
                     return Some(Event::PickedUp);
                 }
                 None
             }
             Phase::Carrying { left } => {
-                if near(pos, job.to.at) {
+                let there = match job.door {
+                    Some(d) => on_foot && near(pos, d, DOOR_REACH),
+                    None => near(pos, job.to.at, REACH),
+                };
+                if there {
                     let late = left <= 0.0;
                     let pay = if late { (job.pay as f32 * LATE_SHARE) as u32 } else { job.pay };
                     self.next += 1;
@@ -122,6 +131,7 @@ impl Route {
                 title: format!("Delivery {}", i + 1),
                 from: w[0].clone(),
                 to: w[1].clone(),
+                door: None,
                 limit: 120.0,
                 pay: 300 + 100 * i as u32,
                 beat: format!("Placeholder story beat {}", i + 1),
@@ -147,10 +157,10 @@ mod tests {
     fn pick_up_then_deliver_pays_in_full() {
         let mut r = route();
         assert_eq!(r.target().unwrap().name, "a");
-        assert_eq!(r.update([50.0, 0.0], 1.0), None);
-        assert_eq!(r.update([1.0, 0.0], 1.0), Some(Event::PickedUp));
+        assert_eq!(r.update([50.0, 0.0], false, 1.0), None);
+        assert_eq!(r.update([1.0, 0.0], false, 1.0), Some(Event::PickedUp));
         assert_eq!(r.target().unwrap().name, "b");
-        match r.update([100.0, 0.0], 1.0) {
+        match r.update([100.0, 0.0], false, 1.0) {
             Some(Event::Delivered { pay, late, .. }) => {
                 assert_eq!(pay, 300);
                 assert!(!late);
@@ -163,9 +173,9 @@ mod tests {
     #[test]
     fn late_pays_half_and_much_later_fails() {
         let mut r = route();
-        r.update([0.0, 0.0], 0.0);
-        assert_eq!(r.update([50.0, 0.0], 130.0), None);
-        match r.update([100.0, 0.0], 0.0) {
+        r.update([0.0, 0.0], false, 0.0);
+        assert_eq!(r.update([50.0, 0.0], false, 130.0), None);
+        match r.update([100.0, 0.0], false, 0.0) {
             Some(Event::Delivered { pay, late, .. }) => {
                 assert!(late);
                 assert_eq!(pay, 150);
@@ -173,8 +183,8 @@ mod tests {
             e => panic!("{e:?}"),
         }
         let mut r = route();
-        r.update([0.0, 0.0], 0.0);
-        assert_eq!(r.update([50.0, 0.0], 250.0), Some(Event::Failed));
+        r.update([0.0, 0.0], false, 0.0);
+        assert_eq!(r.update([50.0, 0.0], false, 250.0), Some(Event::Failed));
         assert_eq!(r.phase, Phase::Idle);
         assert_eq!(r.next, 0);
     }
@@ -183,10 +193,23 @@ mod tests {
     fn route_ends_when_every_job_is_delivered() {
         let mut r = route();
         for x in [0.0, 100.0, 100.0, 200.0] {
-            r.update([x, 0.0], 1.0);
+            r.update([x, 0.0], false, 1.0);
         }
         assert!(r.done());
         assert!(r.target().is_none());
-        assert_eq!(r.update([0.0, 0.0], 1.0), None);
+        assert_eq!(r.update([0.0, 0.0], false, 1.0), None);
+    }
+
+    #[test]
+    fn a_door_job_is_handed_over_on_foot() {
+        let mut r = route();
+        r.jobs[0].door = Some([108.0, 0.0]);
+        r.update([0.0, 0.0], false, 0.0);
+        // parked outside, or driven right up to the door: still in the van
+        assert_eq!(r.update([100.0, 0.0], false, 1.0), None);
+        assert_eq!(r.update([108.0, 0.0], false, 1.0), None);
+        // out of the van but not at the door yet
+        assert_eq!(r.update([100.0, 0.0], true, 1.0), None);
+        assert!(matches!(r.update([107.0, 0.0], true, 1.0), Some(Event::Delivered { pay: 300, .. })));
     }
 }

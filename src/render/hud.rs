@@ -661,6 +661,8 @@ pub struct Hud {
     pub free_roam: bool,
     /// what to do next, shown at the top of the screen (empty: nothing)
     pub objective: String,
+    /// walking about: the driving read-outs are put away
+    pub on_foot: bool,
     /// out in the void: metres left to the core (no minimap, timer or pace notes)
     pub void: Option<f32>,
     /// road centreline (x, z) for the minimap
@@ -729,6 +731,7 @@ impl Hud {
             void: None,
             free_roam: false,
             objective: String::new(),
+            on_foot: false,
             track: Vec::new(),
             mini: None,
             car_xz: [0.0; 2],
@@ -860,7 +863,8 @@ impl Hud {
         let u = (h / 1080.0).max(0.5);
         let m = 30.0 * u;
         let (disp_rpm, gear_flash, time, steer, throttle, brake, g_head, g_trail, g_s, debug, controls_visible) = (self.disp_rpm, self.gear_flash, self.time, self.steer, self.throttle, self.brake, self.g_head, self.g_trail, self.g_s, self.debug, self.controls_visible);
-        let Hud { front_key, front_t, menu_t, b, car, scratch, controls, stage, mode, free_roam, track, car_xz, fwd, quality, hits, hover, wheel, music, anim, clocks, tab_slide, tags, map, route, waypoint, mini, cine, void, objective, perf: readout, .. } = &mut *self;
+        let Hud { front_key, front_t, menu_t, b, car, scratch, controls, stage, mode, free_roam, track, car_xz, fwd, quality, hits, hover, wheel, music, anim, clocks, tab_slide, tags, map, route, waypoint, mini, cine, void, objective, on_foot, perf: readout, .. } = &mut *self;
+        let on_foot = *on_foot;
         let void = *void;
         b.clear();
         hits.clear();
@@ -908,6 +912,7 @@ impl Hud {
                     }
                 }
             }
+            if !on_foot {
             // =============== Speed, gear and rev bar (bottom right) ===============
             // a round dial: revs sweep the rim, speed in the middle, gear under it
             let r = 168.0 * u;
@@ -970,6 +975,7 @@ impl Hud {
             // turbo boost, a thin inner arc
             if s.boost > 0.01 {
                 b.arc(cx, cy, ri - 52.0 * u, ri - 48.0 * u, at(0.0), at(s.boost.clamp(0.0, 1.0) * 0.6), alpha(ACC, 0.9));
+            }
             }
 
             // =============== Minimap (bottom left) ===============
@@ -1201,7 +1207,7 @@ impl Hud {
             }
 
             // =============== Telemetry (Full HUD only) ===============
-            if full {
+            if full && !on_foot {
                 // inputs, bottom centre
                 {
                     let pw = 330.0 * u;

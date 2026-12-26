@@ -44,6 +44,8 @@ pub struct Pose {
     pub grounded: bool,
     /// seconds spent standing still
     pub idle: f32,
+    /// holding a parcel in both arms
+    pub carrying: bool,
 }
 
 struct SkinVert {
@@ -124,6 +126,13 @@ impl Figure {
                 (bone, m)
             })
             .collect();
+        let mut parts: Vec<(usize, MeshBuilder)> = parts;
+        // the parcel, held against the chest; it has to stay the last part
+        let mut parcel = MeshBuilder::default();
+        let at = rest[CHEST] + Vec3::new(0.0, -0.10, -0.34);
+        parcel.add_box(at, Vec3::new(0.21, 0.14, 0.15), Quat::IDENTITY, [0.23, 0.13, 0.055], M_PROP);
+        parcel.add_box(at, Vec3::new(0.035, 0.142, 0.152), Quat::IDENTITY, [0.45, 0.36, 0.20], M_PROP);
+        parts.push((CHEST, parcel));
         Figure { skin, indices, rest, parts }
     }
 
@@ -145,7 +154,7 @@ impl Figure {
             let t = ((x - a) / (b - a)).clamp(0.0, 1.0);
             t * t * (3.0 - 2.0 * t)
         };
-        let phone = if p.grounded && moving < 0.05 { ease(5.0, 6.2, cycle) * (1.0 - ease(12.5, 13.7, cycle)) } else { 0.0 };
+        let phone = if p.grounded && moving < 0.05 && !p.carrying { ease(5.0, 6.2, cycle) * (1.0 - ease(12.5, 13.7, cycle)) } else { 0.0 };
 
         // legs: swing from the hip, the knee bends as the foot comes forward
         for (thigh, shin, foot, ph) in [(THIGH_L, SHIN_L, FOOT_L, 0.0), (THIGH_R, SHIN_R, FOOT_R, std::f32::consts::PI)] {
@@ -178,6 +187,11 @@ impl Figure {
             if upper == UPPER_R && phone > 0.0 {
                 q[upper] = q[upper].slerp(rz(-0.04) * rx(0.22) * down, phone);
                 q[fore] = q[fore].slerp(ry(0.8) * rx(1.15), phone);
+            }
+            if p.carrying {
+                // upper arms a little forward, forearms out under the parcel
+                q[upper] = ry(side * 0.12) * rx(0.30) * down;
+                q[fore] = rx(1.30);
             }
             q[hand] = Quat::IDENTITY;
             if upper == UPPER_R && phone > 0.0 {
@@ -229,7 +243,11 @@ impl Figure {
     pub fn instances(&self, p: &Pose, m: &[Mat4; BONES]) -> Vec<Instance> {
         let base = Mat4::from_translation(p.pos) * Mat4::from_rotation_y(p.yaw);
         let tint = [1.0, 1.0, 1.0, -1.0];
-        std::iter::once(Instance::new(base, tint)).chain(self.parts.iter().map(|(b, _)| Instance::new(base * m[*b], tint))).collect()
+        let mut all: Vec<Instance> = std::iter::once(Instance::new(base, tint)).chain(self.parts.iter().map(|(b, _)| Instance::new(base * m[*b], tint))).collect();
+        if !p.carrying && let Some(parcel) = all.last_mut() {
+            *parcel = Instance::new(Mat4::from_scale(Vec3::ZERO), tint);
+        }
+        all
     }
 }
 
@@ -240,7 +258,7 @@ mod tests {
     #[test]
     fn theo_stands_six_foot_one_on_the_ground() {
         let f = Figure::load();
-        let pose = Pose { pos: Vec3::ZERO, yaw: 0.0, stride: 0.0, speed: 0.0, grounded: true, idle: 0.0 };
+        let pose = Pose { pos: Vec3::ZERO, yaw: 0.0, stride: 0.0, speed: 0.0, grounded: true, idle: 0.0, carrying: false };
         let m = f.pose(&pose);
         let mut v = Vec::new();
         f.skin(&m, &mut v);
