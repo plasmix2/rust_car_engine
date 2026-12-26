@@ -68,6 +68,8 @@ for side in "LR":
         palm_n = -palm_n  # palms face down in the base pose
     for f in range(2, 6):
         for seg, ang in ((3, 0.35), (2, 0.45), (1, 0.22)):
+            if side == "R":
+                ang *= 2.2 if f == 5 else 1.6  # the hand that holds the phone closes further
             base = _J(f"finger{f}-{seg}.{side}")
             d = _J(f"finger{f}-{seg}.{side}", "tail") - base
             axis = np.cross(d / np.linalg.norm(d), palm_n)
@@ -261,6 +263,16 @@ if FACE:
     TEX = warp(P, we)
     P = warp(P, ws)
     V = warp(V, ws)
+    def rounder(X):
+        """his face is broader and shorter than the fit comes out"""
+        eye = base_y + 0.03
+        X = X.copy()
+        wide = np.clip((X[:, 1] - (base_y - 0.12)) / 0.07, 0, 1)
+        short = np.clip((X[:, 1] - (base_y - 0.19)) / 0.09, 0, 1)
+        X[:, 1] += 0.065 * np.clip(eye - X[:, 1], 0, 0.11) * short
+        X[:, 0] *= 1 + 0.055 * wide
+        return X
+    P, V = rounder(P), rounder(V)
     print("fit error px", np.abs(project(warp(X3, we), cam) - UV).mean())
     if "--cam" in sys.argv:
         json.dump(dict(R=R.tolist(), eye_y=float(EYE_Y)), open(sys.argv[sys.argv.index("--cam") + 1], "w"))
@@ -534,6 +546,8 @@ def eye(e):
     ph = np.linspace(0, 2 * np.pi, 28, endpoint=False)
     rows = np.array([[e + eye_r * 0.98 * np.array([np.sin(a) * np.cos(q), np.sin(a) * np.sin(q), -np.cos(a)]) for q in ph] for a in ang])
     head.grid(rows, np.repeat(np.array(col), len(ph), 0))
+    # the light caught in each eye
+    head.ball(e + np.array([-0.0022, 0.0018, -eye_r * 1.02]), [0.0012] * 3, lin(245, 248, 252), 6, 8)
 for e in eyes:
     eye(e + [0, 0, -0.0006])
 
@@ -601,6 +615,13 @@ lips_ = (ax_ < 0.032) & (np.abs(cen[:, 1] - mouth_y) < 0.022) & (cen[:, 2] < lip
 fine = brow | lips_
 T2, FP, FN, FC, FX = linear_split(FT[fine], FP, FN, FC, FX)
 FT = np.vstack([FT[~fine], T2])
+# soften the shading: a face lit facet by facet looks carved
+_e = np.unique(np.sort(np.vstack([FT[:, [0, 1]], FT[:, [1, 2]], FT[:, [2, 0]]]), axis=1), axis=0)
+for _ in range(14):
+    acc = FN.copy()
+    np.add.at(acc, _e[:, 0], FN[_e[:, 1]])
+    np.add.at(acc, _e[:, 1], FN[_e[:, 0]])
+    FN = acc / np.maximum(np.linalg.norm(acc, axis=1, keepdims=True), 1e-9)
 FN /= np.linalg.norm(FN, axis=1, keepdims=True)
 
 if FACE:
@@ -804,6 +825,14 @@ for k in range(100):
     p, n = P2[i] + N2[i] * rng.uniform(0.008, 0.022), N2[i]
     drop = rng.uniform(0.014, 0.026) if px_ > -0.012 else rng.uniform(0.01, 0.018)
     lock(p + np.array([0, 0.004, 0]), n, drop, rng.uniform(0.007, 0.0105), rng.uniform(0.004, 0.015), np.array([rng.normal(0.5, 0.35), -0.8, -0.15]), rng.uniform(0.9, 1.3), tone_(), 0.014, 15)
+
+# fine loose curls over the top of the mass, which soften its outline
+pts, nrm = roots(900)
+for p, n in zip(pts, nrm):
+    if p[1] < EY + 0.072:
+        continue
+    flow = np.array([rng.normal(0.1, 0.8), rng.normal(0.0, 0.5), -0.5 + rng.normal(0, 0.8)])
+    lock(p + n * rng.uniform(0.012, 0.022), n, rng.uniform(0.018, 0.034), rng.uniform(0.005, 0.01), rng.uniform(0.003, 0.012), flow, rng.uniform(0.8, 1.4), tone_(), 0.0045)
 
 # Galaxy Buds: silver bud in the ear with its flat stem pointing down and forward
 silver = lin(160, 148, 130)
