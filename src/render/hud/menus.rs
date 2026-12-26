@@ -322,6 +322,10 @@ pub(super) fn title(ui: &mut Ui) {
         let c = if k % 4 == 0 { alpha(ACC, 0.45) } else { [1.0, 1.0, 1.0, 0.16] };
         b.quad([[x, yy - 1.5 * u], [x + len, yy - 0.5 * u], [x + len, yy + 0.5 * u], [x, yy + 1.5 * u]], [c, alpha(c, 0.0), alpha(c, 0.0), c]);
     }
+    // cinematic bars
+    let bar = h * 0.055;
+    b.rect(0.0, 0.0, w, bar, [0.0, 0.0, 0.0, 1.0]);
+    b.rect(0.0, h - bar, w, bar, [0.0, 0.0, 0.0, 1.0]);
     let lx = 110.0 * u;
     let ly = h * 0.62;
     // logo slides in on first show
@@ -347,7 +351,7 @@ pub(super) fn title(ui: &mut Ui) {
         b.quad([[sx + 40.0 * u, ly - 130.0 * u], [sx + 80.0 * u, ly - 130.0 * u], [sx, ly + 110.0 * u], [sx - 40.0 * u, ly + 110.0 * u]], [c1, c0, c0, c1]);
     }
     let pulse = 0.55 + 0.45 * (t * 3.2).sin();
-    let ky = h - 120.0 * u;
+    let ky = h - 150.0 * u;
     let kw = b.text_width_b("ENTER", 26.0 * u, false, 0.08) + 34.0 * u;
     let tw = b.text_width_b("PRESS        TO START", 30.0 * u, false, 0.08);
     let x0 = w * 0.5 - (tw + kw * 0.2) * 0.5;
