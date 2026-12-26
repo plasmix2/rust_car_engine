@@ -13,7 +13,6 @@ const JOIN: u8 = 1;
 const NAME: u8 = 2;
 const PASTE: u8 = 3;
 const DRIVE: u8 = 4;
-const MODE: u8 = 5;
 const LEAVE: u8 = 6;
 const COPY: u8 = 7;
 
@@ -217,9 +216,7 @@ fn lobby(ui: &mut Ui, o: &OnlineHud, x0: f32, top: f32, aw: f32, ah: f32) {
     let dh = (ah - code_h - 24.0 * u - 90.0 * u).clamp(90.0 * u, 170.0 * u);
     button(ui, x0, by, lw, dh, DRIVE, "DRIVE", &o.stage, o.focus == DRIVE, 52.0 * u);
     let ry = by + dh + 18.0 * u;
-    let half = (lw - 18.0 * u) * 0.5;
-    button(ui, x0, ry, half, 70.0 * u, MODE, &format!("\u{2039}  {}  \u{203a}", o.mode), "", o.focus == MODE, 24.0 * u);
-    button(ui, x0 + half + 18.0 * u, ry, half, 70.0 * u, LEAVE, "LEAVE ROOM", "", o.focus == LEAVE, 24.0 * u);
+    button(ui, x0, ry, lw, 70.0 * u, LEAVE, "LEAVE ROOM", "", o.focus == LEAVE, 24.0 * u);
 
     // ---- who is here
     let rx = x0 + lw + gap;
@@ -244,12 +241,9 @@ fn lobby(ui: &mut Ui, o: &OnlineHud, x0: f32, top: f32, aw: f32, ah: f32) {
         b.text(rx + 76.0 * u, y - px * 0.32, px, &p.name, TEXT, Align::Left, false, 0.08);
         b.slant = 0.0;
         b.text(rx + 76.0 * u, y + px * 0.62, px * 0.66, &p.car.to_uppercase(), DIM, Align::Left, false, 0.04);
-        let right = match (&p.best, p.you) {
-            (Some(t), _) => t.clone(),
-            (None, true) => "YOU".into(),
-            (None, false) => String::new(),
-        };
-        b.text(rx + rw - 28.0 * u, y, px * 0.85, &right, if p.you && p.best.is_none() { ACC } else { TEXT }, Align::Right, false, 0.08);
+        if p.you {
+            b.text(rx + rw - 28.0 * u, y, px * 0.85, "YOU", ACC, Align::Right, false, 0.08);
+        }
         y += row_h;
     }
     if o.players.len() == 1 {

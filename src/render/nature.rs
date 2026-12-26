@@ -825,14 +825,8 @@ pub fn stage_instances(w: &World) -> (Vec<Instance>, Vec<Instance>) {
         }
         posts.push(Instance::new(Mat4::from_rotation_translation(Quat::from_rotation_y(yaw), Vec3::new(q.x, w.height(q.x, q.z) - 0.1, q.z)), white));
     }
-    // the start gate, and on a point-to-point stage the finish gate at the far end
-    let gates = std::iter::once(crate::world::GATE_INDEX)
-        .chain((!w.closed).then(|| w.finish_index()))
-        .map(|i| {
-            let (p, d) = frame(i);
-            Instance::new(Mat4::from_rotation_translation(Quat::from_rotation_y((-d.x).atan2(-d.z)), p), white)
-        })
-        .collect();
+    // no start or finish gates: this is not a race
+    let gates = Vec::new();
     (posts, gates)
 }
 
