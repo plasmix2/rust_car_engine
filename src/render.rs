@@ -41,6 +41,8 @@ mod boat;
 mod van;
 #[path = "render/figure.rs"]
 pub mod figure;
+#[path = "render/van_shape.rs"]
+mod van_shape;
 #[path = "render/blast.rs"]
 pub mod blast;
 #[path = "render/ocean.rs"]
@@ -129,7 +131,16 @@ struct Globals {
     water: [f32; 4],
     /// the car's wake in the water: x, z, age (s), strength; strength 0 = unused
     wake: [[f32; 4]; WAKES],
+    /// the mirror camera (looking back from the driver's head), for mirror glass to look up
+    mirror_vp: [[f32; 4]; 4],
+    /// x: live mirrors on (0/1); yzw: the mirror camera's eye
+    mirror: [f32; 4],
 }
+
+/// The live mirror view: one rear-facing camera shared by the door mirrors and the rear-view mirror.
+const MIRROR_W: u32 = 512;
+const MIRROR_H: u32 = 256;
+const MIRROR_FOV: f32 = 62.0;
 
 pub const WAKES: usize = 32;
 
@@ -153,10 +164,14 @@ struct GlobalsRes {
     ocean_disp: wgpu::TextureView,
     ocean_deriv: wgpu::TextureView,
     ocean_samp: wgpu::Sampler,
+    /// what the mirror camera saw, and a blank stand-in for the mirror pass itself (it can't read
+    /// the texture it is drawing into)
+    mirror_view: wgpu::TextureView,
+    mirror_blank: wgpu::TextureView,
 }
 
 impl GlobalsRes {
-    fn bind_group(&self, device: &wgpu::Device, globals_buf: &wgpu::Buffer, shadow_all: &wgpu::TextureView) -> wgpu::BindGroup {
+    fn bind_group(&self, device: &wgpu::Device, globals_buf: &wgpu::Buffer, shadow_all: &wgpu::TextureView, mirror: bool) -> wgpu::BindGroup {
         use wgpu::BindingResource as Res;
         device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("globals bg"),
@@ -174,6 +189,7 @@ impl GlobalsRes {
                 wgpu::BindGroupEntry { binding: 9, resource: Res::TextureView(&self.ocean_disp) },
                 wgpu::BindGroupEntry { binding: 10, resource: Res::TextureView(&self.ocean_deriv) },
                 wgpu::BindGroupEntry { binding: 11, resource: Res::Sampler(&self.ocean_samp) },
+                wgpu::BindGroupEntry { binding: 12, resource: Res::TextureView(if mirror { &self.mirror_view } else { &self.mirror_blank }) },
             ],
         })
     }
@@ -394,6 +410,11 @@ pub struct Renderer {
     globals_res: GlobalsRes,
     /// one per shadow map size in `shadow_sizes`, made on demand
     bind_groups: Vec<wgpu::BindGroup>,
+    /// the mirror pass: its own globals (the mirror camera), drawn into mirror_view / mirror_depth
+    mirror_bgs: Vec<wgpu::BindGroup>,
+    mirror_globals_buf: wgpu::Buffer,
+    mirror_view: wgpu::TextureView,
+    mirror_depth: wgpu::TextureView,
     shadow_sizes: Vec<u32>,
     hud_bind: wgpu::BindGroup,
     atlas_tex: wgpu::Texture,
@@ -767,6 +788,7 @@ impl Renderer {
                 ent(9, vf, wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D2Array, multisampled: false }),
                 ent(10, fr, wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D2Array, multisampled: false }),
                 ent(11, vf, filt),
+                ent(12, fr, tex2d),
             ],
         });
         let tex = |label: &str, w: u32, h: u32, format: wgpu::TextureFormat, data: &[u8]| {
@@ -812,8 +834,16 @@ impl Renderer {
         let decal_view = decal_tex.create_view(&wgpu::TextureViewDescriptor { dimension: Some(wgpu::TextureViewDimension::D2Array), ..Default::default() });
         let ocean = ocean::Ocean::new(&device, &queue);
         let ocean_samp = device.create_sampler(&wgpu::SamplerDescriptor { label: Some("ocean sampler"), address_mode_u: wgpu::AddressMode::Repeat, address_mode_v: wgpu::AddressMode::Repeat, mag_filter: wgpu::FilterMode::Linear, min_filter: wgpu::FilterMode::Linear, mipmap_filter: wgpu::FilterMode::Linear, anisotropy_clamp: 8, ..Default::default() });
-        let globals_res = GlobalsRes { bgl, sky_view, sky_samp, cmp_samp, ground_view, base_view, rut_view, decal_view, ocean_disp: ocean.read_v.clone(), ocean_deriv: ocean.deriv_v.clone(), ocean_samp };
-        let bind_groups = vec![globals_res.bind_group(&device, &globals_buf, &shadow_all), globals_res.bind_group(&device, &globals_buf, &shadow_all2)];
+        let mirror_tex = |label: &str, format: wgpu::TextureFormat, (w, h): (u32, u32)| {
+            device.create_texture(&wgpu::TextureDescriptor { label: Some(label), size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 }, mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format, usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING, view_formats: &[] }).create_view(&Default::default())
+        };
+        let mirror_view = mirror_tex("mirror view", HDR, (MIRROR_W, MIRROR_H));
+        let mirror_depth = mirror_tex("mirror depth", DEPTH_FORMAT, (MIRROR_W, MIRROR_H));
+        let mirror_blank = mirror_tex("mirror blank", HDR, (1, 1));
+        let mirror_globals_buf = device.create_buffer(&wgpu::BufferDescriptor { label: Some("mirror globals"), size: std::mem::size_of::<Globals>() as u64, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+        let globals_res = GlobalsRes { bgl, sky_view, sky_samp, cmp_samp, ground_view, base_view, rut_view, decal_view, ocean_disp: ocean.read_v.clone(), ocean_deriv: ocean.deriv_v.clone(), ocean_samp, mirror_view: mirror_view.clone(), mirror_blank };
+        let bind_groups = vec![globals_res.bind_group(&device, &globals_buf, &shadow_all, true), globals_res.bind_group(&device, &globals_buf, &shadow_all2, true)];
+        let mirror_bgs = vec![globals_res.bind_group(&device, &mirror_globals_buf, &shadow_all, false), globals_res.bind_group(&device, &mirror_globals_buf, &shadow_all2, false)];
         let bgl = &globals_res.bgl;
         let light_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("light bgl"), entries: &[ent(0, wgpu::ShaderStages::VERTEX, uni)] });
         let light_bufs = [0, 1].map(|_| device.create_buffer(&wgpu::BufferDescriptor { label: Some("light"), size: std::mem::size_of::<LightU>() as u64, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false }));
@@ -1141,6 +1171,10 @@ impl Renderer {
             scene_layout: layout,
             scene_module: scene,
             pipes: vec![pipes0],
+            mirror_bgs,
+            mirror_globals_buf,
+            mirror_view,
+            mirror_depth,
             preset,
             quality,
             scaler,
@@ -1441,7 +1475,8 @@ impl Renderer {
             Some(i) => i,
             None => {
                 let (all, views) = make_shadow_tex(&self.device, px);
-                self.bind_groups.push(self.globals_res.bind_group(&self.device, &self.globals_buf, &all));
+                self.bind_groups.push(self.globals_res.bind_group(&self.device, &self.globals_buf, &all, true));
+                self.mirror_bgs.push(self.globals_res.bind_group(&self.device, &self.mirror_globals_buf, &all, false));
                 self.shadow_views.push(views);
                 self.shadow_sizes.push(px);
                 self.shadow_sizes.len() - 1
@@ -2170,6 +2205,16 @@ impl Renderer {
                 ([0.5, 0.5, 0.0, 0.0], [0.0; 4])
             }
         };
+        // the mirror camera: looking back from behind the car; mirror glass
+        // looks its reflected ray up in what this camera saw
+        let mirrors_on = self.quality.ssao && !in_garage && !in_void && !fx.nuke.hide_car;
+        // (it sits just off the tail at head height, so our own cabin and pillars don't fill the view)
+        let head = car::driver_eye(&self.car_def);
+        let tail_z = self.front_z + self.body_size[2] + 0.15;
+        let mirror_eye = s.pos + s.rot * Vec3::new(0.0, head.y, tail_z);
+        let mirror_cam = Camera { eye: mirror_eye, target: mirror_eye + s.rot * Vec3::new(0.0, -0.06, 1.0), fov_y_deg: MIRROR_FOV };
+        let mirror_aspect = MIRROR_W as f32 / MIRROR_H as f32;
+        let mirror_vp = proj_infinite_reverse(MIRROR_FOV.to_radians(), mirror_aspect, 0.1) * look_at(mirror_cam.eye, mirror_cam.target);
         let globals = Globals {
             view_proj: vp.to_cols_array_2d(),
             inv_view_proj: sky_basis(cam, w / h).to_cols_array_2d(),
@@ -2214,6 +2259,8 @@ impl Renderer {
                 }
                 a
             },
+            mirror_vp: mirror_vp.to_cols_array_2d(),
+            mirror: [mirrors_on as u8 as f32, mirror_eye.x, mirror_eye.y, mirror_eye.z],
         };
         let globals = if in_garage {
             // indoors: no weather, no fog, no sky; even light from above and a dark floor below
@@ -2248,6 +2295,19 @@ impl Renderer {
             globals
         };
         self.queue.write_buffer(&self.globals_buf, 0, bytemuck::bytes_of(&globals));
+        if mirrors_on {
+            let mg = Globals {
+                view_proj: mirror_vp.to_cols_array_2d(),
+                inv_view_proj: sky_basis(&mirror_cam, mirror_aspect).to_cols_array_2d(),
+                eye: [mirror_eye.x, mirror_eye.y, mirror_eye.z, time],
+                screen: [MIRROR_W as f32, MIRROR_H as f32, globals.screen[2], 0.0],
+                mot: [0.0; 4],
+                warp_c: [globals.warp_c[0], 0.0, 0.0, 0.0],
+                mirror: [0.0; 4],
+                ..globals
+            };
+            self.queue.write_buffer(&self.mirror_globals_buf, 0, bytemuck::bytes_of(&mg));
+        }
 
         // car instances: body + 4 wheels
         let body_m = Mat4::from_rotation_translation(s.rot, s.pos);
@@ -2426,6 +2486,64 @@ impl Renderer {
                     draw(&mut pass, mesh, &sp.inst, thin(sp, range));
                 }
             }
+        }
+
+        // ---- the live mirror view: a small, cheap pass of the world behind the car
+        if mirrors_on {
+            if !self.pipes.iter().any(|p| p.samples == 1) {
+                self.pipes.push(build_scene_pipes(&self.device, &self.scene_layout, &self.scene_module, 1));
+            }
+            let fr = nature::Frustum::new(&mirror_vp);
+            let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("mirror"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment { view: &self.mirror_view, resolve_target: None, ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store } })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment { view: &self.mirror_depth, depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(0.0), store: wgpu::StoreOp::Discard }), stencil_ops: None }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            pass.set_bind_group(0, &self.mirror_bgs[self.shadow_px_idx], &[]);
+            let pp = self.pipes.iter().find(|p| p.samples == 1).expect("mirror pipelines");
+            pass.set_pipeline(&pp.mesh);
+            if np > 0 {
+                draw(&mut pass, &self.body, &self.player_inst, 0..np);
+                draw(&mut pass, &self.wheel, &self.player_inst, np..np * 5);
+            }
+            draw(&mut pass, &self.post, &self.posts.0, 0..self.posts.1);
+            draw(&mut pass, &self.gate, &self.gates.0, 0..self.gates.1);
+            draw(&mut pass, &self.structures, &self.world_inst.0, 0..self.world_inst.1);
+            pass.set_pipeline(&pp.patch);
+            pass.set_vertex_buffer(0, self.patch.vb.slice(..));
+            pass.set_index_buffer(self.patch.ib.slice(..), wgpu::IndexFormat::Uint32);
+            pass.draw_indexed(0..self.patch.n, 0, 0..1);
+            // plants: low detail, nearer, and no grass (too small to read in a mirror)
+            pass.set_pipeline(&pp.plant);
+            for sp in &self.plants {
+                if sp.thin {
+                    continue;
+                }
+                for (range, c, r) in &sp.chunks {
+                    let d = c.distance(mirror_eye) - r;
+                    if d > sp.max_dist * 0.5 || !fr.sees(*c, *r) {
+                        continue;
+                    }
+                    draw(&mut pass, sp.lo.as_ref().unwrap_or(&sp.hi), &sp.inst, range.clone());
+                }
+            }
+            pass.set_pipeline(&pp.terrain_far);
+            pass.set_vertex_buffer(0, self.terrain.vb.slice(..));
+            pass.set_index_buffer(self.terrain.ib.slice(..), wgpu::IndexFormat::Uint32);
+            for (base, c, r) in &self.terrain_chunks {
+                if !fr.sees(*c, *r) {
+                    continue;
+                }
+                let near = c.distance(s.pos) < r + nature::PATCH_HALF * 1.5;
+                pass.set_pipeline(if near { &pp.terrain } else { &pp.terrain_far });
+                let d = c.distance(mirror_eye) - r;
+                let lod = if d < 150.0 { 1 } else { 2 };
+                pass.draw_indexed(self.terrain_lods[lod].clone(), *base, 0..1);
+            }
+            pass.set_pipeline(&pp.sky);
+            pass.draw(0..3, 0..1);
         }
 
         // ---- the world, in linear HDR
