@@ -869,16 +869,18 @@ fn fs_mesh(in: MOut) -> @location(0) vec4<f32> {
             let u = in.col.r;
             let v = in.col.g;
             let tone = in.col.b;
-            let x = u * 9.0 + tone * 37.0 + sin(v * 9.0 + tone * 20.0) * 0.35;
+            let x = u * 13.0 + tone * 37.0 + sin(v * 9.0 + tone * 20.0) * 0.35;
             let strand = vnoise(vec2<f32>(x, v * 1.5));
             let edge = 1.0 - pow(abs(u * 2.0 - 1.0), 2.0);
-            if (strand * 0.75 + edge * 0.75 - v * v * 0.45 < 0.62) {
+            if (strand * 0.75 + edge * 0.75 - v * v * 0.45 < 0.55) {
                 discard;
             }
-            let base = mix(vec3<f32>(0.0068, 0.0048, 0.0037), vec3<f32>(0.043, 0.030, 0.021), tone * 0.8) * (0.55 + 0.9 * strand) * (0.7 + 0.45 * v);
+            let base = mix(vec3<f32>(0.0048, 0.0040, 0.0036), vec3<f32>(0.024, 0.019, 0.016), tone * 0.8) * (0.55 + 0.9 * strand) * (0.7 + 0.45 * v);
             // hair wraps light round itself and catches a soft sheen
             let wrap = clamp(dot(N, L) * 0.6 + 0.4, 0.0, 1.0);
-            col = base * (sun * wrap + amb + hl) + sun * ggx(N, V, L, 0.5, 0.04) * 0.08 * strand;
+            // a soft band of shine across the middle of each curl
+            let band = exp(-pow((v - 0.42 - 0.12 * sin(tone * 31.0)) / 0.16, 2.0)) * edge * strand * strand;
+            col = base * (sun * wrap + amb + hl) + (sun * wrap + amb) * vec3<f32>(0.035, 0.030, 0.027) * band + sun * ggx(N, V, L, 0.5, 0.04) * 0.12 * strand;
         }
         case 22: {
             // Theo's flannel: col.xyz is where this thread sits on the standing figure

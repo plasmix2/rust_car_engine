@@ -306,7 +306,7 @@ print("eye", EY, EZ, "mouth", mouth_y, lipz, "nose", nose, "top", top_y)
 # ---------------------------------------------------------------- colours and clothes
 lin = lambda r, g, b: (np.array([r, g, b]) / 255.0) ** 2.2
 SKIN, PINK, LIP, STUBBLE = lin(226, 174, 148), lin(212, 126, 116), lin(186, 100, 100), lin(110, 82, 68)
-HAIR_D, HAIR_L, SCALP = lin(34, 21, 14), lin(104, 70, 45), lin(38, 25, 17)
+HAIR_D, HAIR_L, SCALP = lin(29, 22, 18), lin(84, 66, 52), lin(32, 25, 20)
 POLO, TROUSER, SOCK, HOOD = lin(30, 39, 62), lin(72, 63, 57), lin(24, 22, 22), lin(27, 26, 27)
 SHOE, SOLE = lin(30, 29, 30), lin(214, 205, 188)
 
@@ -415,9 +415,9 @@ N = normals(P2, T)
 
 # push the cloth off the skin
 off = np.zeros(len(P))
-off[torso] = 0.026
+off[torso] = np.interp(y[torso], [neck_y - 0.2, neck_y - 0.09, neck_y], [0.026, 0.013, 0.008])
 off[polo] = 0.007
-off[sleeve] = 0.017
+off[sleeve] = np.where(aL > aR, np.interp(TL, [0.0, 0.6], [0.008, 0.017]), np.interp(TR, [0.0, 0.6], [0.008, 0.017]))[sleeve]
 hem = jacket & ~arm & (y < waist)
 off[hem] = 0.032
 off *= np.clip((neckline - y) / 0.035, 0.0, 1.0) * (~arm) + arm
@@ -537,6 +537,14 @@ def eye(e):
 for e in eyes:
     eye(e + [0, 0, -0.0006])
 
+def lower_lids(q):
+    """bring the upper lids down a little, so he is not staring"""
+    q = q.copy()
+    for e in eyes:
+        w = np.clip(1 - ((q[:, 0] - e[0]) / 0.019) ** 2, 0, 1) * np.clip(1 - np.abs(q[:, 1] - (e[1] + 0.0065)) / 0.0075, 0, 1)
+        q[:, 1] -= 0.0020 * w * (q[:, 2] < e[2] - 0.002)
+    return q
+
 # eyelashes: MakeHuman's own lash strips, dark
 for g in faces:
     if "eyelashes" in g and np.mean([V[i][1] for f in faces[g] for i in f]) > EY:
@@ -546,9 +554,11 @@ for g in faces:
         t = tris(q)
         lv = V[ids]
         lid = np.array([0, EY, lv[:, 2].max()])
-        lv = lv + (lv - [np.sign(lv[:, 0].mean()) * eyes[1][0], EY, lv[:, 2].max()]) * [0, -0.35, -0.35]
-        head.add(lv, t, lin(52, 36, 28))
-        head.add(lv, t[:, ::-1], lin(52, 36, 28))
+        lv = lv + (lv - [np.sign(lv[:, 0].mean()) * eyes[1][0], EY, lv[:, 2].max()]) * [0, -0.6, -0.6]
+        lv = lower_lids(lv)
+        t = t[(np.abs(np.abs(lv[t][:, :, 0].mean(1)) - abs(eyes[0][0])) < 0.0135)]
+        head.add(lv, t, lin(36, 26, 21))
+        head.add(lv, t[:, ::-1], lin(36, 26, 21))
 
 # nearest skin, for laying hairs onto the face
 face_pts = P2[is_head]
@@ -653,16 +663,21 @@ if FACE:
     FC = blend(FC, lin(222, 156, 148), shine * lower * 0.7)
     line = np.exp(-((dy + 0.0003) / 0.0011) ** 2) * across * soft(0.024, 0.02, np.abs(FP[:, 0]))
     FC = blend(FC, lin(112, 54, 52), line)
+    # no red round the mouth and under the nose: keep the light and dark, take the hue from the skin
+    lum = np.array([0.25, 0.65, 0.1])
+    ax = np.abs(FP[:, 0])
+    around = soft(0.052, 0.04, ax) * soft(0.03, 0.022, np.abs(dy)) * (FP[:, 2] < lipz + 0.045) * (1 - np.maximum(upper, lower))
+    FC = blend(FC, SKIN * ((FC @ lum) / (SKIN @ lum))[:, None], around * 0.75)
     # the moustache: full and wide, drooping past the corners, ragged along both edges
     ax = np.abs(FP[:, 0])
     mmid = mouth_y + 0.0108 - 0.0075 * (ax / 0.031) ** 2
-    mhalf = 0.0054 * np.clip(1 - (ax / 0.034) ** 4, 0, 1) * (0.7 + 0.3 * soft(0.0, 0.006, ax))
+    mhalf = 0.0066 * np.clip(1 - (ax / 0.034) ** 4, 0, 1)
     rag = (noise(FP * [3.0, 1, 1], 0.0022) - 0.5) * 0.0032
     mk = np.clip(2.2 - 2.0 * np.abs(FP[:, 1] - mmid + rag) / np.maximum(mhalf, 1e-4), 0, 1) * (FP[:, 2] < lipz + 0.03)
-    hairs = lin(78, 50, 33) * (0.6 + 0.9 * noise(FP * [3.5, 1, 1], 0.0018))[:, None]
+    hairs = lin(68, 49, 36) * (0.6 + 0.9 * noise(FP * [3.5, 1, 1], 0.0018))[:, None]
     FC = blend(FC, hairs, mk * 0.93)
-    speck = stub[:, 0] * (noise(FP, 0.0016) > 0.62) * (np.abs(FP[:, 1] - mouth_y) > 0.016)
-    FC *= (1 - 0.18 * speck)[:, None]
+    chin = stub[:, 0] * soft(0.012, 0.018, np.abs(FP[:, 1] - mouth_y)) * (FP[:, 2] < EZ + 0.05)
+    FC = blend(FC, STUBBLE * 0.8, chin * (0.2 + 0.22 * (noise(FP, 0.0009) > 0.6)))
 
 # thick, straight, dark brows
 for s_ in (-1, 1):
@@ -682,7 +697,7 @@ for s_ in (-1, 1):
             c_, m_ = look(project(pts.mean(0, keepdims=True), cam))
             head.c[i] = np.broadcast_to(np.clip(c_[0] * gain * 0.3 + lin(72, 46, 30) * 0.55, 0, 1), col.shape).copy()
 
-head.add(FP, FT, FC, FN)
+head.add(lower_lids(FP), FT, FC, FN)
 print("face tris", len(FT))
 N2 = np.where(np.isfinite(N2), N2, 0)
 
@@ -737,7 +752,7 @@ HT, HP, HN = loc.reshape(-1, 3), HP[ids], HN[ids]
 HT, HP, HN = linear_split(HT, HP, HN)
 topn = np.clip((HP[:, 1] - (EY + 0.06)) / 0.05, 0, 1)
 edge = np.clip((HP[:, 1] - hairline(HP[:, 2] - EZ)) / 0.02, 0, 1)
-puff = edge * (0.008 + 0.017 * topn + 0.004 * topn * bumps(HP, 0.006) + 0.0012 * bumps(HP, 0.0028))
+puff = edge * (0.007 + 0.013 * topn + 0.004 * topn * bumps(HP, 0.006) + 0.0012 * bumps(HP, 0.0028))
 HP = HP + HN * puff[:, None]
 tone = np.clip(0.5 + 0.6 * bumps(HP, 0.0045), 0, 1)
 head.add(HP, HT, HAIR_D * 0.75 + (HAIR_L * 0.45) * tone[:, None])
@@ -771,24 +786,24 @@ pts, nrm = roots(1500)
 done = 0
 for p, n in zip(pts, nrm):
     topness = np.clip((p[1] - (EY + 0.06)) / 0.045, 0, 1)
-    if topness < 0.2 or done >= 520:
+    if topness < 0.2 or done >= 340:
         continue
     done += 1
     p = p + n * (0.012 * topness * rng.uniform(0.6, 1.2))
     flow = np.array([rng.normal(0.15, 0.7), rng.normal(0.0, 0.4), -0.7 + rng.normal(0, 0.6)])
     if p[2] - EZ < 0.045:
         flow = np.array([rng.normal(0.35, 0.4), -0.8, -0.4])
-    lock(p, n, rng.uniform(0.022, 0.038), rng.uniform(0.0065, 0.0105), rng.uniform(0.004, 0.018), flow, rng.uniform(1.1, 1.7), tone_(), rng.uniform(0.008, 0.012))
+    lock(p, n, rng.uniform(0.028, 0.044), rng.uniform(0.0075, 0.0115), rng.uniform(0.003, 0.013), flow, rng.uniform(0.9, 1.35), tone_(), rng.uniform(0.013, 0.018), 17)
 # the fringe tumbling over the front hairline, further down on his right
-for k in range(170):
+for k in range(100):
     px_ = rng.uniform(-0.052, 0.062)
     m = scalp & (np.abs(x - px_) < 0.006) & (y < EY + 0.085) & (z < EZ + 0.04)
     if not m.any():
         continue
     i = rng.choice(np.where(m)[0])
     p, n = P2[i] + N2[i] * rng.uniform(0.008, 0.022), N2[i]
-    drop = rng.uniform(0.028, 0.046) if px_ > -0.012 else rng.uniform(0.014, 0.026)
-    lock(p, n, drop, rng.uniform(0.0055, 0.0085), rng.uniform(0.004, 0.015), np.array([rng.normal(0.45, 0.35), -0.9, -0.15]), rng.uniform(1.0, 1.6), tone_(), 0.0095)
+    drop = rng.uniform(0.014, 0.026) if px_ > -0.012 else rng.uniform(0.01, 0.018)
+    lock(p + np.array([0, 0.004, 0]), n, drop, rng.uniform(0.007, 0.0105), rng.uniform(0.004, 0.015), np.array([rng.normal(0.5, 0.35), -0.8, -0.15]), rng.uniform(0.9, 1.3), tone_(), 0.014, 15)
 
 # Galaxy Buds: silver bud in the ear with its flat stem pointing down and forward
 silver = lin(160, 148, 130)
