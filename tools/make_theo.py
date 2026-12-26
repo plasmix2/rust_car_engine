@@ -46,6 +46,7 @@ for name, w in [
     ("nose-volume-incr", 0.2),
     ("mouth-lowerlip-volume-incr", 0.35),
     ("chin-height-incr", 0.15),
+    ("mouth-upperlip-volume-incr", 0.25),
     ("chin-width-incr", 0.15),
     ("l-eye-height2-incr", 0.4), ("r-eye-height2-incr", 0.4),
     ("l-eye-scale-incr", 0.15), ("r-eye-scale-incr", 0.15),
@@ -639,8 +640,27 @@ if FACE:
     FC = base * (1 - w[:, None]) + rgb * w[:, None]
     # a closed mouth: what is between the lips is lip, not shadow
     seam = (np.abs(FP[:, 1] - mouth_y) < 0.003) & (np.abs(FP[:, 0]) < 0.022) & (FP[:, 2] > lipz + 0.005) & (FP[:, 2] < lipz + 0.035)
-    lips = np.clip(1 - np.abs(FP[:, 1] - mouth_y + 0.0012) / 0.0028, 0, 1) * np.clip((0.023 - np.abs(FP[:, 0])) / 0.004, 0, 1) * (FP[:, 2] < lipz + 0.035)
-    FC = blend(FC, lin(166, 92, 88), np.clip(lips * 1.3, 0, 1))
+    soft = lambda a, b, v: np.clip((v - a) / (b - a), 0, 1)
+    across = soft(0.025, 0.018, np.abs(FP[:, 0])) * (FP[:, 2] < lipz + 0.035)
+    dy = FP[:, 1] - mouth_y
+    bow = 0.0012 * np.exp(-((np.abs(FP[:, 0]) - 0.007) / 0.006) ** 2)
+    taper = np.clip(1 - (FP[:, 0] / 0.026) ** 2, 0, 1)
+    upper = soft(-0.001, 0.0005, dy) * soft(0.001, -0.0008, dy - 0.0062 * taper - bow) * across
+    lower = soft(0.0005, -0.001, dy) * soft(-0.002, 0.0, dy + 0.0115 * taper) * across
+    FC = blend(FC, lin(172, 94, 90), upper * 0.75)
+    FC = blend(FC, lin(196, 112, 108), lower * 0.8)
+    shine = np.exp(-(FP[:, 0] / 0.009) ** 2 - ((dy + 0.006) / 0.0025) ** 2)
+    FC = blend(FC, lin(222, 156, 148), shine * lower * 0.7)
+    line = np.exp(-((dy + 0.0003) / 0.0011) ** 2) * across * soft(0.024, 0.02, np.abs(FP[:, 0]))
+    FC = blend(FC, lin(112, 54, 52), line)
+    # the moustache: full and wide, drooping past the corners, ragged along both edges
+    ax = np.abs(FP[:, 0])
+    mmid = mouth_y + 0.0108 - 0.0075 * (ax / 0.031) ** 2
+    mhalf = 0.0054 * np.clip(1 - (ax / 0.034) ** 4, 0, 1) * (0.7 + 0.3 * soft(0.0, 0.006, ax))
+    rag = (noise(FP * [3.0, 1, 1], 0.0022) - 0.5) * 0.0032
+    mk = np.clip(2.2 - 2.0 * np.abs(FP[:, 1] - mmid + rag) / np.maximum(mhalf, 1e-4), 0, 1) * (FP[:, 2] < lipz + 0.03)
+    hairs = lin(78, 50, 33) * (0.6 + 0.9 * noise(FP * [3.5, 1, 1], 0.0018))[:, None]
+    FC = blend(FC, hairs, mk * 0.93)
     speck = stub[:, 0] * (noise(FP, 0.0016) > 0.62) * (np.abs(FP[:, 1] - mouth_y) > 0.016)
     FC *= (1 - 0.18 * speck)[:, None]
 
@@ -648,12 +668,12 @@ if FACE:
 for s_ in (-1, 1):
     t = np.clip((s_ * FP[:, 0] - 0.009) / 0.047, 0, 1)
     mid_ = EY + 0.0172 + 0.0032 * np.minimum(t * 1.8, 1) - 0.0035 * np.clip((t - 0.7) / 0.3, 0, 1)
-    half = 0.0056 - 0.003 * t ** 2
+    half = 0.0062 - 0.0032 * t ** 2
     ragged = (noise(FP * [1, 3.5, 1] + FP[:, [1, 0, 2]] * [1.2, 0, 0], 0.0022) - 0.5) * 0.0028
     d = np.abs(FP[:, 1] - mid_ + ragged) / half
     ends = np.clip((s_ * FP[:, 0] - 0.007) / 0.004, 0, 1) * np.clip((0.058 - s_ * FP[:, 0]) / 0.006, 0, 1)
     k = np.clip(2.3 - 2.0 * d, 0, 1) * ends * (FP[:, 2] < EZ + 0.03)
-    FC = blend(FC, lin(36, 23, 16) * (0.8 + 0.5 * noise(FP * [3, 1, 1], 0.0025))[:, None], k * 0.95)
+    FC = blend(FC, lin(27, 17, 12) * (0.8 + 0.5 * noise(FP * [3, 1, 1], 0.0025))[:, None], k * 0.95)
 
     # whiskers take their colour from the photo too
     for i, col in enumerate(head.c):
@@ -760,15 +780,15 @@ for p, n in zip(pts, nrm):
         flow = np.array([rng.normal(0.35, 0.4), -0.8, -0.4])
     lock(p, n, rng.uniform(0.022, 0.038), rng.uniform(0.0065, 0.0105), rng.uniform(0.004, 0.018), flow, rng.uniform(1.1, 1.7), tone_(), rng.uniform(0.008, 0.012))
 # the fringe tumbling over the front hairline, further down on his right
-for k in range(90):
+for k in range(170):
     px_ = rng.uniform(-0.052, 0.062)
     m = scalp & (np.abs(x - px_) < 0.006) & (y < EY + 0.085) & (z < EZ + 0.04)
     if not m.any():
         continue
     i = rng.choice(np.where(m)[0])
-    p, n = P2[i] + N2[i] * rng.uniform(0.006, 0.014), N2[i]
+    p, n = P2[i] + N2[i] * rng.uniform(0.008, 0.022), N2[i]
     drop = rng.uniform(0.028, 0.046) if px_ > -0.012 else rng.uniform(0.014, 0.026)
-    lock(p, n, drop, rng.uniform(0.0055, 0.0085), rng.uniform(0.002, 0.008), np.array([rng.normal(0.45, 0.35), -0.9, -0.15]), rng.uniform(1.0, 1.6), tone_(), 0.0095)
+    lock(p, n, drop, rng.uniform(0.0055, 0.0085), rng.uniform(0.004, 0.015), np.array([rng.normal(0.45, 0.35), -0.9, -0.15]), rng.uniform(1.0, 1.6), tone_(), 0.0095)
 
 # Galaxy Buds: silver bud in the ear with its flat stem pointing down and forward
 silver = lin(160, 148, 130)
@@ -777,7 +797,7 @@ for s in (-1, 1):
     pt = P[m]
     out = (s * pt[:, 0]).max()
     ez_ = pt[pt[:, 2].argmin(), 2]
-    bud = np.array([s * (out - 0.006), EY - 0.022, ez_ + 0.018])
+    bud = np.array([s * (out - 0.0095), EY - 0.022, ez_ + 0.018])
     head.ball(bud, [0.0048, 0.0055, 0.0065], silver, 10, 14)
     head.strand([bud + [s * 0.003, 0, -0.002], bud + [s * 0.0045, -0.01, -0.005], bud + [s * 0.0045, -0.019, -0.009]], 0.0025, 0.0022, silver, 6)
 
@@ -860,7 +880,7 @@ palm = unit(np.cross(along, np.array([0, 0, 1.0])))  # towards the body
 if palm[0] > 0:
     palm = -palm
 widthv = unit(np.cross(along, palm))
-pc = wrist + along * 0.085 + palm * 0.03
+pc = wrist + along * 0.095 + palm * 0.043
 
 def box(centre, ax, half, col):
     for k in range(3):

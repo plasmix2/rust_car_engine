@@ -875,7 +875,7 @@ fn fs_mesh(in: MOut) -> @location(0) vec4<f32> {
             if (strand * 0.75 + edge * 0.75 - v * v * 0.45 < 0.62) {
                 discard;
             }
-            let base = mix(vec3<f32>(0.0075, 0.0048, 0.0032), vec3<f32>(0.055, 0.034, 0.02), tone * 0.8) * (0.55 + 0.9 * strand) * (0.7 + 0.45 * v);
+            let base = mix(vec3<f32>(0.0068, 0.0048, 0.0037), vec3<f32>(0.043, 0.030, 0.021), tone * 0.8) * (0.55 + 0.9 * strand) * (0.7 + 0.45 * v);
             // hair wraps light round itself and catches a soft sheen
             let wrap = clamp(dot(N, L) * 0.6 + 0.4, 0.0, 1.0);
             col = base * (sun * wrap + amb + hl) + sun * ggx(N, V, L, 0.5, 0.04) * 0.08 * strand;

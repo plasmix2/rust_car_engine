@@ -28,6 +28,7 @@ pub const BONES: usize = 19;
 const M_PLAID: f32 = 22.0;
 /// curl ribbons: colour carries (across, along, tone) and the shader cuts the strands out
 const M_HAIR: f32 = 23.0;
+const PHONE_TWIST: f32 = 2.3;
 const PARENT: [usize; BONES] = [0, 0, 1, 2, 3, 2, 5, 6, 7, 2, 9, 10, 11, 0, 13, 14, 0, 16, 17];
 
 /// Where the figure stands and how it moves; the renderer turns it into a posed mesh.
@@ -176,9 +177,17 @@ impl Figure {
             q[fore] = rx(flex);
             if upper == UPPER_R && phone > 0.0 {
                 q[upper] = q[upper].slerp(rz(-0.04) * rx(0.22) * down, phone);
-                q[fore] = q[fore].slerp(ry(0.45) * rx(1.12), phone);
+                q[fore] = q[fore].slerp(ry(0.8) * rx(1.15), phone);
             }
             q[hand] = Quat::IDENTITY;
+            if upper == UPPER_R && phone > 0.0 {
+                // turn the wrist over so the screen faces him
+                let axis = (self.rest[hand] - self.rest[fore]).normalize();
+                let twist = Quat::from_axis_angle(axis, 0.5 * PHONE_TWIST * phone);
+                // shared between elbow and wrist, so neither wrings the skin
+                q[fore] *= twist;
+                q[hand] = twist;
+            }
         }
 
         let mut world = [Mat4::IDENTITY; BONES];
