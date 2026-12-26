@@ -477,6 +477,12 @@ pub struct Renderer {
     fig_lite: Vec<GpuMesh>,
     fig_inst: wgpu::Buffer,
     fig_verts: Vec<Vertex>,
+    /// Theo is at the wheel this frame
+    driving: bool,
+    /// radius of this car's steering wheel (m)
+    wheel_radius: f32,
+    /// the gear he last saw, and when it changed
+    shift: (i8, f32),
     /// set to draw the walking character
     pub walker: Option<figure::Pose>,
     doors_open: (f32, f32),
@@ -687,6 +693,11 @@ fn sky_basis(cam: &Camera, aspect: f32) -> Mat4 {
     let u = r.cross(f);
     let t = (cam.fov_y_deg.to_radians() * 0.5).tan();
     Mat4::from_cols((r * t * aspect).extend(0.0), (u * t).extend(0.0), f.extend(0.0), glam::Vec4::ZERO)
+}
+
+/// The radius a steering wheel is held at: a little inside its widest point.
+fn rim(wheel: &MeshBuilder) -> f32 {
+    wheel.verts.iter().map(|v| v.pos[0].hypot(v.pos[1])).fold(0.0, f32::max).clamp(0.14, 0.24) - 0.015
 }
 
 /// A mesh of the player's own car: on the van, with the driver door cut out so that it can swing.
@@ -1268,6 +1279,9 @@ impl Renderer {
             fig_parts,
             fig_lite,
             fig_verts: Vec::new(),
+            driving: false,
+            wheel_radius: rim(&car::build_steering_wheel(car)),
+            shift: (0, -10.0),
             fig_inst,
             walker: None,
             doors_open: (0.0, 0.0),
@@ -1743,7 +1757,9 @@ impl Renderer {
         self.flaps = car::flap_hinges(car);
         self.panes = car::glass_panes(car);
         self.glass_state = Default::default();
-        self.steering = mesh_to_gpu(d, &car::build_steering_wheel(car), "steering");
+        let wheel = car::build_steering_wheel(car);
+        self.wheel_radius = rim(&wheel);
+        self.steering = mesh_to_gpu(d, &wheel, "steering");
         self.wheel = mesh_to_gpu(d, &car::build_wheel(car), "wheel");
         self.car_lods = car_lods_to_gpu(d, car);
         self.car_def = car.clone();
@@ -2430,6 +2446,34 @@ impl Renderer {
         }
         let turn = (s.wheels[0].steer_angle + s.wheels[1].steer_angle) * 4.5;
         insts[5] = Instance::new(body_m * car::steering_wheel_matrix(&self.car_def, turn), [1.0; 4]);
+        // only the van has a cabin to sit him in
+        self.driving = self.walker.is_none() && self.car_def.body.style == crate::car_def::BodyStyle::Van && !in_garage && !in_void && !fx.nuke.hide_car;
+        if self.driving {
+            if s.gear as i8 != self.shift.0 {
+                self.shift = (s.gear as i8, time);
+            }
+            let t = ((time - self.shift.1) / 0.7).clamp(0.0, 1.0);
+            let eye = car::driver_eye(&self.car_def);
+            let d = figure::Drive {
+                hips: eye + Vec3::new(0.0, -0.72, 0.12),
+                wheel: car::steering_wheel_matrix(&self.car_def, turn),
+                radius: self.wheel_radius,
+                turn,
+                shifter: car::steering_wheel_mount(&self.car_def).0 + Vec3::new(0.32, -0.05, -0.08),
+                reach: (t * std::f32::consts::PI).sin().max(0.0).powf(0.6),
+            };
+            let mut m = self.figure.drive(&d);
+            if fx.inside {
+                // his own head is where the camera is: fold it away into his chest
+                let p = m[2].transform_point3(eye + Vec3::new(0.0, -0.45, 0.1) - d.hips + self.figure.hips_rest());
+                let gone = Mat4::from_cols(glam::Vec4::ZERO, glam::Vec4::ZERO, glam::Vec4::ZERO, p.extend(1.0));
+                m[3] = gone;
+                m[4] = gone;
+            }
+            self.figure.skin(&m, true, &mut self.fig_verts);
+            self.queue.write_buffer(&self.fig_skin.vb, 0, bytemuck::cast_slice(&self.fig_verts));
+            self.queue.write_buffer(&self.fig_inst, 0, bytemuck::cast_slice(&self.figure.driver_instances(body_m, &m, fx.inside)));
+        }
         for (i, f) in self.flaps.iter().enumerate().take(4) {
             insts[6 + i] = Instance::new(body_m * Mat4::from_translation(f.hinge) * Mat4::from_rotation_x(-self.flap_swing[i].0), [1.0; 4]);
         }
@@ -2441,7 +2485,7 @@ impl Renderer {
         self.queue.write_buffer(&self.car_inst, 0, bytemuck::cast_slice(&insts));
         if let Some(p) = &self.walker {
             let m = self.figure.pose(p);
-            self.figure.skin(&m, &mut self.fig_verts);
+            self.figure.skin(&m, false, &mut self.fig_verts);
             self.queue.write_buffer(&self.fig_skin.vb, 0, bytemuck::cast_slice(&self.fig_verts));
             self.queue.write_buffer(&self.fig_inst, 0, bytemuck::cast_slice(&self.figure.instances(p, &m)));
         }
@@ -2704,10 +2748,10 @@ impl Renderer {
                 draw(&mut pass, &self.lightpod, &self.car_inst, 0..1);
             }
             draw(&mut pass, own_wheel, &self.car_inst, 1..5);
-            if self.walker.is_some() {
+            if self.walker.is_some() || self.driving {
                 draw(&mut pass, &self.fig_skin, &self.fig_inst, 0..1);
                 // the full head only when the camera is close enough to see it
-                let near = self.walker.as_ref().is_some_and(|p| cam.eye.distance(p.pos + Vec3::Y * 1.6) < 2.2);
+                let near = self.driving && cam.eye.distance(s.pos) < 3.0 || self.walker.as_ref().is_some_and(|p| cam.eye.distance(p.pos + Vec3::Y * 1.6) < 2.2);
                 for (i, part) in if near { &self.fig_parts } else { &self.fig_lite }.iter().enumerate() {
                     draw(&mut pass, part, &self.fig_inst, i as u32 + 1..i as u32 + 2);
                 }
