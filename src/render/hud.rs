@@ -655,6 +655,8 @@ pub struct Hud {
     pub mode: HudMode,
     /// no timer, pace notes or ghost
     pub free_roam: bool,
+    /// what to do next, shown at the top of the screen (empty: nothing)
+    pub objective: String,
     /// out in the void: metres left to the core (no minimap, timer or pace notes)
     pub void: Option<f32>,
     /// road centreline (x, z) for the minimap
@@ -719,6 +721,7 @@ impl Hud {
             mode: HudMode::Minimal,
             void: None,
             free_roam: false,
+            objective: String::new(),
             track: Vec::new(),
             mini: None,
             car_xz: [0.0; 2],
@@ -848,7 +851,7 @@ impl Hud {
         let u = (h / 1080.0).max(0.5);
         let m = 30.0 * u;
         let (disp_rpm, gear_flash, time, steer, throttle, brake, g_head, g_trail, g_s, debug, controls_visible) = (self.disp_rpm, self.gear_flash, self.time, self.steer, self.throttle, self.brake, self.g_head, self.g_trail, self.g_s, self.debug, self.controls_visible);
-        let Hud { front_key, front_t, b, car, scratch, controls, stage, mode, free_roam, track, car_xz, fwd, quality, hits, hover, wheel, music, anim, clocks, tab_slide, tags, map, route, waypoint, mini, cine, void, .. } = &mut *self;
+        let Hud { front_key, front_t, b, car, scratch, controls, stage, mode, free_roam, track, car_xz, fwd, quality, hits, hover, wheel, music, anim, clocks, tab_slide, tags, map, route, waypoint, mini, cine, void, objective, .. } = &mut *self;
         let void = *void;
         b.clear();
         hits.clear();
@@ -868,6 +871,9 @@ impl Hud {
         }
 
 
+        if !off && !menu_open && !objective.is_empty() {
+            st(b, w * 0.5, 46.0 * u, 24.0 * u, objective, white, Align::Center, false, 0.08, u);
+        }
         if !off && !menu_open {
             // soft scrims behind the corners so the read-outs hold up on bright sky and snow
             b.quad([[0.0, h * 0.72], [w, h * 0.72], [w, h], [0.0, h]], [[0.0, 0.0, 0.02, 0.0], [0.0, 0.0, 0.02, 0.0], [0.0, 0.0, 0.02, 0.45], [0.0, 0.0, 0.02, 0.45]]);

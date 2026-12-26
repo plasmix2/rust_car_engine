@@ -590,6 +590,9 @@ struct Game {
     money: u32,
     owned: std::collections::BTreeSet<String>,
     career: career::Career,
+    /// the delivery run in free roam, and the (job, carrying) the map waypoint was last set for
+    deliveries: Option<delivery::Route>,
+    delivery_marked: Option<(usize, bool)>,
     /// the last car driven that we own: the garage falls back to it after looking at one for sale
     last_owned: usize,
     /// metres driven in free roam towards the next payout
@@ -887,6 +890,8 @@ impl Game {
             last_owned: car_idx,
             roam_m: 0.0,
             career: career::Career::default(),
+            deliveries: None,
+            delivery_marked: None,
             console: None,
             console_log: Vec::new(),
             nuke: None,
@@ -1401,6 +1406,69 @@ impl Game {
         self.sfx(Sfx::UiTick);
         if let Some(a) = self.audio.as_mut() {
             a.set_paused(true);
+        }
+    }
+
+    /// Free roam deliveries: advance the current job and point the map at it. Returns the HUD line.
+    fn delivery_step(&mut self, pos: Vec3, dt: f32) -> String {
+        let d = self.map_data();
+        if self.deliveries.is_none() {
+            let mut used = Vec::new();
+            let mut spots = Vec::new();
+            for t in self.world.towns.iter().filter(|t| t.radius > 0.0) {
+                if let Some((i, _)) = d.nearest(t.pos) {
+                    if used.iter().all(|&u: &usize| Vec2::from(d.road[u]).distance(Vec2::from(d.road[i])) > 60.0) {
+                        used.push(i);
+                        spots.push(delivery::Spot { name: t.name.into(), at: d.road[i] });
+                    }
+                }
+            }
+            // start with the pickup closest to the car
+            let here = Vec2::new(pos.x, pos.z);
+            let first = (0..spots.len()).min_by(|&a, &b| here.distance(Vec2::from(spots[a].at)).total_cmp(&here.distance(Vec2::from(spots[b].at))));
+            if let Some(i) = first {
+                spots.rotate_left(i);
+            }
+            let mut route = delivery::Route::placeholder(&spots);
+            for j in &mut route.jobs {
+                // time for the trip, at an easy average speed
+                j.limit = (Vec2::from(j.from.at).distance(Vec2::from(j.to.at)) * 1.4 / 14.0 + 30.0).max(60.0);
+            }
+            self.deliveries = Some(route);
+        }
+        let Some(route) = self.deliveries.as_mut() else { return String::new() };
+        let event = route.update([pos.x, pos.z], dt);
+        match event {
+            Some(delivery::Event::PickedUp) => {
+                self.banner("PARCEL ON BOARD", 2.0, [0.25, 0.70, 1.0, 1.0]);
+                self.sfx(Sfx::Checkpoint);
+            }
+            Some(delivery::Event::Delivered { pay, late, beat }) => {
+                if self.demo.is_none() {
+                    self.earn(pay);
+                }
+                let head = if late { "LATE DELIVERY" } else { "DELIVERED" };
+                self.banner(&format!("{head}  +{}  -  {beat}", render::hud::fmt_money(pay)), 4.0, [0.25, 0.95, 0.45, 1.0]);
+                self.sfx(Sfx::Finish);
+            }
+            Some(delivery::Event::Failed) => {
+                self.banner("TOO LATE - GO BACK FOR THE PARCEL", 3.0, [1.0, 0.3, 0.25, 1.0]);
+            }
+            Some(delivery::Event::AllDone) | None => {}
+        }
+        let Some(route) = self.deliveries.as_ref() else { return String::new() };
+        let (Some(job), Some(target)) = (route.current(), route.target()) else {
+            return "ALL DELIVERIES DONE".into();
+        };
+        let carrying = matches!(route.phase, delivery::Phase::Carrying { .. });
+        if self.delivery_marked != Some((route.next, carrying)) {
+            self.delivery_marked = Some((route.next, carrying));
+            self.map.waypoint = d.nearest(Vec2::from(target.at)).map(|(i, _)| i);
+        }
+        match route.phase {
+            delivery::Phase::Idle => format!("{}: PICK UP AT {}", job.title.to_uppercase(), target.name),
+            delivery::Phase::Carrying { left } if left >= 0.0 => format!("DELIVER TO {}   {}:{:02}", target.name, left as u32 / 60, left as u32 % 60),
+            delivery::Phase::Carrying { .. } => format!("DELIVER TO {}   LATE", target.name),
         }
     }
 
@@ -3869,6 +3937,11 @@ impl Game {
             }
             self.trail.push(car_xz);
         }
+        let mut objective = String::new();
+        if free && self.screen == Screen::Playing && self.void.is_none() {
+            let pos = self.walker.as_ref().map_or(state.pos, |w| w.pos);
+            objective = self.delivery_step(pos, if self.paused || self.map.open { 0.0 } else { dt });
+        }
         let (mut map_frame, mut route_pts, mut waypoint) = (None, Vec::new(), None);
         if let (Some(wp), Some(d)) = (self.map.waypoint, self.map_data.clone()) {
             let n = d.road.len().max(1);
@@ -4076,6 +4149,7 @@ impl Game {
             hd.map = map_frame;
             hd.route = route_pts;
             hd.waypoint = waypoint;
+            hd.objective = objective;
             let h = r.stage_hud();
             h.time = self.stage.time;
             h.best = self.stage.best_time();

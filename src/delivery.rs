@@ -44,7 +44,7 @@ pub enum Event {
 }
 
 /// How close to a spot counts as being there, in metres.
-pub const REACH: f32 = 8.0;
+pub const REACH: f32 = 14.0;
 /// Late deliveries still pay this share.
 pub const LATE_SHARE: f32 = 0.5;
 
