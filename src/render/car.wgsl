@@ -773,6 +773,41 @@ fn fs_mesh(in: MOut) -> @location(0) vec4<f32> {
             let dust = smoothstep(0.55, 0.10, up) * 0.35;
             col = mix(in.col.rgb, vec3<f32>(0.16, 0.12, 0.08), dust) * (sun * nl + amb) + env(R) * fres * 0.6 * ao + min(sun * ggx(N, V, L, 0.45, 0.04) * 0.4, vec3<f32>(3.0));
         }
+        case 21: {
+            // a curl of Theo's hair: strands cut out of a ribbon, soft at the edges and the tip
+            let u = in.col.r;
+            let v = in.col.g;
+            let tone = in.col.b;
+            let x = u * 13.0 + tone * 37.0 + sin(v * 9.0 + tone * 20.0) * 0.35;
+            let strand = vnoise(vec2<f32>(x, v * 1.5));
+            let edge = 1.0 - pow(abs(u * 2.0 - 1.0), 2.0);
+            if (strand * 0.75 + edge * 0.75 - v * v * 0.45 < 0.55) {
+                discard;
+            }
+            let base = mix(vec3<f32>(0.0048, 0.0040, 0.0036), vec3<f32>(0.024, 0.019, 0.016), tone * 0.8) * (0.72 + 0.56 * strand) * (0.75 + 0.4 * v);
+            // hair wraps light round itself and catches a soft sheen
+            let wrap = clamp(dot(N, L) * 0.45 + 0.55, 0.0, 1.0);
+            // a soft band of shine across the middle of each curl
+            let band = exp(-pow((v - 0.42 - 0.12 * sin(tone * 31.0)) / 0.16, 2.0)) * edge * strand * strand;
+            col = base * (sun * wrap + amb + hl) + (sun * wrap + amb) * vec3<f32>(0.035, 0.030, 0.027) * band + sun * ggx(N, V, L, 0.5, 0.04) * 0.12 * strand;
+        }
+        case 20: {
+            // Theo's flannel: col.xyz is where this thread sits on the standing figure
+            let q = in.col.rgb;
+            let across = q.x + q.z;
+            var base = vec3<f32>(0.048, 0.027, 0.022);
+            for (var k = 0; k < 2; k++) {
+                let f = fract(select(across, q.y, k == 1) / 0.09);
+                let aa = clamp(fwidth(select(across, q.y, k == 1) / 0.09), 0.001, 0.25);
+                let band = smoothstep(0.05 - aa, 0.05 + aa, f) - smoothstep(0.32 - aa, 0.32 + aa, f);
+                let dark = smoothstep(0.52 - aa, 0.52 + aa, f) - smoothstep(0.74 - aa, 0.74 + aa, f);
+                let line = smoothstep(0.84 - aa, 0.84 + aa, f) - smoothstep(0.88 - aa, 0.88 + aa, f);
+                base = mix(base, vec3<f32>(0.165, 0.115, 0.095), band * 0.5);
+                base = mix(base, vec3<f32>(0.008, 0.007, 0.008), dark * 0.65);
+                base = mix(base, vec3<f32>(0.27, 0.19, 0.155), line * 0.55);
+            }
+            col = base * (sun * nl + amb + hl) + env(R) * pow(1.0 - nv, 5.0) * 0.04;
+        }
         case 7: {
             let base = in.col.rgb * in.tint.rgb;
             let fres = 0.04 + 0.96 * pow(1.0 - nv, 5.0);
