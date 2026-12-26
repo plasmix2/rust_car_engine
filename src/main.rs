@@ -4033,7 +4033,7 @@ impl Game {
             r.hud_mut().cine = cine_hud.clone();
             // the ghost and other players go down the same path
             r.others.clear();
-            r.walker = self.walker.as_ref().map(|w| render::figure::Pose { pos: w.pos, yaw: w.yaw, stride: w.stride, speed: w.speed });
+            r.walker = self.walker.as_ref().map(|w| render::figure::Pose { pos: w.pos, yaw: w.yaw, stride: w.stride, speed: w.speed, grounded: w.grounded, idle: w.idle });
             if let Some(g) = self.stage.ghost().filter(|_| !free) {
                 r.others.push(g);
             }
@@ -4194,7 +4194,15 @@ impl Game {
         }
         if d.walk {
             self.toggle_walk();
-            self.keys.throttle = true;
+            // --speed 0 stands still; --look swings the camera round; --wander sets its distance
+            self.keys.throttle = d.speed > 0.0;
+            if let Some(w) = self.walker.as_mut() {
+                w.cam_yaw += d.look.x;
+                w.cam_pitch -= d.look.y;
+                if d.wander > 0.0 {
+                    w.cam_dist = d.wander;
+                }
+            }
         }
         // online: get into the room and give the other cars a few seconds to show up
         let online = d.net.is_some();

@@ -57,6 +57,10 @@ pub struct Walker {
     pub stride: f32,
     pub speed: f32,
     pub grounded: bool,
+    /// seconds spent standing still
+    pub idle: f32,
+    /// camera distance behind the shoulder (m)
+    pub cam_dist: f32,
 }
 
 fn wrap(a: f32) -> f32 {
@@ -65,7 +69,7 @@ fn wrap(a: f32) -> f32 {
 
 impl Walker {
     pub fn new(pos: Vec3, yaw: f32) -> Self {
-        Walker { pos, vy: 0.0, yaw, cam_yaw: yaw, cam_pitch: 0.22, stride: 0.0, speed: 0.0, grounded: true }
+        Walker { pos, vy: 0.0, yaw, cam_yaw: yaw, cam_pitch: 0.22, stride: 0.0, speed: 0.0, grounded: true, idle: 0.0, cam_dist: 3.4 }
     }
 
     /// Can a person stand at `p`, having come from `from`?
@@ -155,16 +159,19 @@ impl Walker {
             }
         }
         if self.speed > 0.1 && self.grounded {
-            // a step every ~0.75 m when walking
-            self.stride += self.speed * dt * 2.6;
+            // one full cycle (two steps) is about 1.5 m walking, 2.4 m running
+            let run = ((self.speed - WALK) / (RUN - WALK)).clamp(0.0, 1.0);
+            self.stride += self.speed * dt * (4.2 - 1.6 * run);
         }
+        self.idle = if self.speed < 0.1 && self.grounded { self.idle + dt } else { 0.0 };
     }
 
     /// Third-person camera behind the shoulder: (eye, target).
     pub fn camera(&self, w: &World) -> (Vec3, Vec3) {
-        let focus = self.pos + Vec3::Y * 1.45;
+        // look at the chest from afar, at the face from close up
+        let focus = self.pos + Vec3::Y * (1.45 + 0.24 * (1.0 - (self.cam_dist - 0.8) / 2.0).clamp(0.0, 1.0));
         let back = Vec3::new(self.cam_yaw.sin() * self.cam_pitch.cos(), self.cam_pitch.sin(), self.cam_yaw.cos() * self.cam_pitch.cos());
-        let mut eye = focus + back * 3.4;
+        let mut eye = focus + back * self.cam_dist;
         // do not dip under the ground or into trunks
         for &(x, z, r, top) in w.solids_near(eye.x, eye.z) {
             if top < eye.y - 0.3 {
@@ -179,7 +186,7 @@ impl Walker {
             }
         }
         eye.y = eye.y.max(w.height(eye.x, eye.z) + 0.5);
-        (eye, focus + Vec3::Y * 0.1)
+        (eye, focus + Vec3::Y * 0.1 * (self.cam_dist / 3.4))
     }
 
     /// Mouse look.
