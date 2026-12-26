@@ -1,4 +1,4 @@
-//! HUD: crisp text from per-size glyph bitmaps (Inter via fontdue, snapped to whole pixels),
+//! HUD: crisp text from per-size glyph bitmaps (Barlow via fontdue, snapped to whole pixels),
 //! anti-aliased vector widgets, tachometer, speed read-out, minimap, menus, overlays.
 //! Everything is emitted as one triangle list (`HudBuilder::verts`) sampled against one R8 atlas.
 //! The HUD is drawn 4x multisampled into its own layer at window resolution, so it stays sharp
@@ -14,12 +14,14 @@ use crate::common::VehicleState;
 #[path = "hud/menus.rs"]
 mod menus;
 pub use menus::{CarCard, DecalHud, Hit, MusicHud, Paint, StageCard};
+#[path = "hud/icons.rs"]
+mod icons;
 #[path = "hud/map.rs"]
 mod mapui;
 pub use mapui::MapFrame;
 
-const REGULAR: &[u8] = include_bytes!("../../assets/fonts/Inter-Regular.ttf");
-const BOLD: &[u8] = include_bytes!("../../assets/fonts/Inter-Bold.otf");
+const REGULAR: &[u8] = include_bytes!("../../assets/fonts/Barlow-Medium.ttf");
+const BOLD: &[u8] = include_bytes!("../../assets/fonts/BarlowCondensed-ExtraBold.ttf");
 pub const ATLAS_W: u32 = 2048;
 pub const ATLAS_H: u32 = 1024;
 
@@ -291,7 +293,8 @@ impl HudBuilder {
     }
 
     fn pick(px: f32, bold: f32) -> (u16, u8) {
-        ((px.round().max(5.0)) as u16, if bold >= 0.045 { 1 } else { 0 })
+        let heavy = bold >= 0.045;
+        ((if heavy { px * 1.12 } else { px }).round().max(5.0) as u16, heavy as u8)
     }
     fn adv_of(&self, ch: char, sz: u16, f: u8, mono: bool) -> f32 {
         self.text.advance(if mono && ch.is_ascii_digit() { '0' } else { ch }, sz, f)
@@ -342,6 +345,7 @@ const RED: Col = [1.0, 0.17, 0.12, 1.0];
 const GREEN: Col = [0.25, 0.95, 0.45, 1.0];
 const TEXT: Col = [0.95, 0.97, 1.0, 1.0];
 const DIM: Col = [0.60, 0.67, 0.78, 1.0];
+const WHITE_TIP: Col = [1.0, 1.0, 1.0, 0.95];
 const G_TRAIL: usize = 40;
 
 pub struct HudCar {
@@ -700,6 +704,7 @@ pub struct Hud {
     /// which menu screen is up and for how long, so a new one can fade in
     front_key: u8,
     front_t: f32,
+    menu_t: f32,
     time: f32,
     disp_rpm: f32,
     prev_gear: i32,
@@ -758,6 +763,7 @@ impl Hud {
             tab_slide: [0.0; 2],
             front_key: 0,
             front_t: 1.0,
+            menu_t: 0.0,
             time: 0.0,
             disp_rpm: 0.0,
             prev_gear: 0,
@@ -848,7 +854,7 @@ impl Hud {
         let u = (h / 1080.0).max(0.5);
         let m = 30.0 * u;
         let (disp_rpm, gear_flash, time, steer, throttle, brake, g_head, g_trail, g_s, debug, controls_visible) = (self.disp_rpm, self.gear_flash, self.time, self.steer, self.throttle, self.brake, self.g_head, self.g_trail, self.g_s, self.debug, self.controls_visible);
-        let Hud { front_key, front_t, b, car, scratch, controls, stage, mode, free_roam, track, car_xz, fwd, quality, hits, hover, wheel, music, anim, clocks, tab_slide, tags, map, route, waypoint, mini, cine, void, .. } = &mut *self;
+        let Hud { front_key, front_t, menu_t, b, car, scratch, controls, stage, mode, free_roam, track, car_xz, fwd, quality, hits, hover, wheel, music, anim, clocks, tab_slide, tags, map, route, waypoint, mini, cine, void, .. } = &mut *self;
         let void = *void;
         b.clear();
         hits.clear();
@@ -894,34 +900,53 @@ impl Hud {
                 }
             }
             // =============== Speed, gear and rev bar (bottom right) ===============
-            let right = w - m;
-            let kmh = s.speed_kmh.abs().round() as i32;
-            scratch.clear();
-            let _ = write!(scratch, "{}", kmh);
-            let sy = h - m - 128.0 * u;
-            it(b, right - 112.0 * u, sy, 168.0 * u, scratch, white, Align::Right, true, u);
-            it(b, right, sy + 36.0 * u, 30.0 * u, "KM/H", ACC, Align::Right, false, u);
-            // rev bar
-            let bar_w = 520.0 * u;
-            let bx = right - bar_w;
-            let by = h - m - 30.0 * u;
-            let segs = 34usize;
+            // a round dial: revs sweep the rim, speed in the middle, gear under it
+            let r = 168.0 * u;
+            let (cx, cy) = (w - m - r - 4.0 * u, h - m - r * 0.80);
+            let (a0, sweep) = (1.25 * std::f32::consts::PI, -1.5 * std::f32::consts::PI);
+            let at = |t: f32| a0 + sweep * t;
             let tmax = ((car.limiter / 1000.0).ceil().max(4.0)) * 1000.0;
             let fval = (disp_rpm / tmax).clamp(0.0, 1.0);
             let fr = (car.redline / tmax).clamp(0.0, 1.0);
             let limit = s.on_limiter || disp_rpm >= car.limiter - 120.0;
             let flash = limit && ((time * 10.0) as i32 % 2 == 0);
-            let sw = bar_w / segs as f32;
-            for i in 0..segs {
-                let t = (i as f32 + 0.5) / segs as f32;
-                let lit = t <= fval;
-                let hot = t >= fr * 0.96;
-                let base = if hot { RED } else if t > fr * 0.78 { AMBER } else { white };
-                let c = if lit { if limit && flash { [1.0, 1.0, 1.0, 1.0] } else { base } } else { [1.0, 1.0, 1.0, if hot { 0.20 } else { 0.16 }] };
-                let hh = 26.0 * u + 10.0 * u * t;
-                para(b, bx + i as f32 * sw, by + 13.0 * u - hh, sw * 0.68, hh, 7.0 * u, c, c);
+            b.disc_g(cx, cy, r * 1.14, [0.01, 0.012, 0.03, 0.80], [0.01, 0.012, 0.03, 0.0]);
+            // the empty track, its red zone, and the lit part on top
+            let ri = r - 16.0 * u;
+            b.arc(cx, cy, ri, r, at(0.0), at(1.0), [1.0, 1.0, 1.0, 0.12]);
+            b.arc(cx, cy, ri, r, at(fr), at(1.0), [1.0, 0.17, 0.12, 0.38]);
+            if fval > 0.003 {
+                let lit = move |k: f32| -> Col {
+                    let t = k * fval;
+                    if limit && flash { [1.0, 1.0, 1.0, 1.0] } else if t >= fr * 0.96 { RED } else { mix(ACC, AMBER, (t / fr.max(0.1)).clamp(0.0, 1.0)) }
+                };
+                b.arc_fn(cx, cy, ri, r, at(0.0), at(fval), &lit);
+                // a soft glow outside the lit part and a bright needle at its tip
+                b.arc_fn(cx, cy, r, r + 10.0 * u, at(0.0), at(fval), &move |k| alpha(lit(k), 0.16));
+                b.arc(cx, cy, ri - 10.0 * u, r + 8.0 * u, at(fval) + 0.014, at(fval) - 0.014, WHITE_TIP);
             }
-            // gear
+            // ticks and thousands
+            let thousands = (tmax / 1000.0) as usize;
+            for i in 0..=thousands * 2 {
+                let t = i as f32 / (thousands * 2) as f32;
+                let major = i % 2 == 0;
+                let (sn, cs) = at(t).sin_cos();
+                let inner = ri - if major { 14.0 } else { 7.0 } * u;
+                let c = if t >= fr * 0.96 { RED } else { [1.0, 1.0, 1.0, if major { 0.75 } else { 0.35 }] };
+                b.stroke([cx + cs * (ri - 3.0 * u), cy - sn * (ri - 3.0 * u)], [cx + cs * inner, cy - sn * inner], 2.0 * u, 2.0 * u, c);
+                if major {
+                    scratch.clear();
+                    let _ = write!(scratch, "{}", i / 2);
+                    let rr = ri - 30.0 * u;
+                    b.text(cx + cs * rr, cy - sn * rr, 17.0 * u, scratch, c, Align::Center, true, 0.08);
+                }
+            }
+            let kmh = s.speed_kmh.abs().round() as i32;
+            scratch.clear();
+            let _ = write!(scratch, "{}", kmh);
+            it(b, cx, cy - 16.0 * u, 92.0 * u, scratch, white, Align::Center, true, u);
+            it(b, cx, cy + 36.0 * u, 20.0 * u, "KM/H", ACC, Align::Center, false, u);
+            // gear, with a little kick on every change
             let gear = match s.gear {
                 -1 => "R".to_string(),
                 0 => "N".to_string(),
@@ -929,10 +954,13 @@ impl Hud {
             };
             let fl = (gear_flash / 0.4).clamp(0.0, 1.0);
             let gc = if s.gear < 0 { AMBER } else { mix(white, ACC, fl) };
-            it(b, bx - 44.0 * u, by - 8.0 * u, 92.0 * u, &gear, gc, Align::Center, true, u);
-            // turbo boost
+            let gy = cy + r * 0.62;
+            let gs = 1.0 + 0.3 * fl;
+            para(b, cx - 34.0 * u * gs, gy - 28.0 * u * gs, 58.0 * u * gs, 56.0 * u * gs, 10.0 * u * gs, [1.0, 1.0, 1.0, 0.10 + 0.25 * fl], [1.0, 1.0, 1.0, 0.04]);
+            it(b, cx, gy, 56.0 * u * gs, &gear, gc, Align::Center, true, u);
+            // turbo boost, a thin inner arc
             if s.boost > 0.01 {
-                b.rect(bx, by + 24.0 * u, bar_w * s.boost.clamp(0.0, 1.0) * 0.6, 3.0 * u, alpha(ACC, 0.9));
+                b.arc(cx, cy, ri - 52.0 * u, ri - 48.0 * u, at(0.0), at(s.boost.clamp(0.0, 1.0) * 0.6), alpha(ACC, 0.9));
             }
 
             // =============== Minimap (bottom left) ===============
@@ -1303,7 +1331,7 @@ impl Hud {
 
         // =============== Title, main menu tabs, pause menu, update card, controls ===============
         {
-            let mut ui = menus::Ui { b: &mut *b, hits: &mut *hits, anim: &mut *anim, clocks: &mut *clocks, tab_slide: &mut *tab_slide, money: stage.money.as_deref(), hover: *hover, wheel: std::mem::take(wheel), t: time, dt, u, w, h };
+            let mut ui = menus::Ui { b: &mut *b, hits: &mut *hits, anim: &mut *anim, clocks: &mut *clocks, tab_slide: &mut *tab_slide, money: stage.money.as_deref(), hover: *hover, wheel: std::mem::take(wheel), t: time, age: 10.0, dt, u, w, h };
             let key = match &stage.front {
                 None => 0u8,
                 Some(Front::Title) => 1,
@@ -1316,7 +1344,9 @@ impl Hud {
                 *front_key = key;
                 *front_t = 0.0;
             }
-            *front_t = (*front_t + dt).min(1.0);
+            *front_t = (*front_t + dt).min(10.0);
+            ui.age = *front_t;
+            *menu_t = if stage.menu.is_some() { (*menu_t + dt).min(10.0) } else { 0.0 };
             match &stage.front {
                 Some(Front::Title) => menus::title(&mut ui),
                 Some(Front::Online(o)) => menus::online::draw(&mut ui, o),
@@ -1329,11 +1359,11 @@ impl Hud {
                 None => {}
             }
             // a new screen eases in from a dip to black, and the page rises a few pixels
-            if key != 0 && *front_t < 1.0 {
-                let e = (1.0 - *front_t / 0.35).max(0.0);
-                ui.b.quad([[0.0, 0.0], [w, 0.0], [w, h], [0.0, h]], [[0.0, 0.0, 0.02, 0.85 * e * e]; 4]);
+            if key != 0 && *front_t < 0.55 {
+                menus::wipe(&mut ui, *front_t / 0.55);
             }
             if let Some(menu) = &stage.menu {
+                ui.age = *menu_t;
                 menus::menu_list(&mut ui, menu, if menu.sub.is_empty() { &car.name } else { &menu.sub }, stage.tab);
             }
             if let Some(n) = &stage.update {
@@ -1369,34 +1399,72 @@ impl Hud {
     }
 }
 
-/// Start-up screen: logo, what is being prepared, and a progress bar.
+/// Start-up screen: the open road at dusk, the logo, what is being prepared and a progress bar.
 pub fn draw_loading(b: &mut HudBuilder, w: f32, h: f32, step: &str, frac: f32, time: f32) {
     let u = (h / 1080.0).max(0.5);
     let white = TEXT;
-    // background: dark with a warm glow low down
-    b.quad([[0.0, 0.0], [w, 0.0], [w, h], [0.0, h]], [[0.03, 0.03, 0.05, 1.0], [0.04, 0.04, 0.07, 1.0], [0.16, 0.08, 0.02, 1.0], [0.05, 0.04, 0.05, 1.0]]);
-    // speed stripes
-    for k in 0..9 {
-        let x = (k as f32 * 260.0 * u + time * 90.0 * u) % (w + 400.0 * u) - 200.0 * u;
-        b.quad([[x, 0.0], [x + 60.0 * u, 0.0], [x - 240.0 * u, h], [x - 300.0 * u, h]], [[1.0, 1.0, 1.0, 0.005]; 4]);
+    let hz = h * 0.60;
+    let cx = w * 0.66;
+    // sky, a low sun and two ranges of hills
+    let (top, low) = ([0.015, 0.02, 0.06, 1.0], [0.55, 0.20, 0.07, 1.0]);
+    b.quad([[0.0, 0.0], [w, 0.0], [w, hz], [0.0, hz]], [top, top, low, low]);
+    b.disc_g(cx, hz, 340.0 * u, [1.0, 0.62, 0.18, 0.55], [1.0, 0.45, 0.10, 0.0]);
+    b.disc_g(cx, hz - 30.0 * u, 92.0 * u, [1.0, 0.86, 0.50, 1.0], [1.0, 0.55, 0.15, 1.0]);
+    for (amp, col, seed) in [(150.0f32, [0.10, 0.05, 0.10, 1.0], 1.7f32), (78.0, [0.045, 0.028, 0.055, 1.0], 4.2)] {
+        let n = 48;
+        let ridge = |i: i32| {
+            let x = i as f32 / n as f32;
+            let v = (x * 9.0 + seed).sin() * 0.5 + (x * 23.0 + seed * 2.0).sin() * 0.25 + (x * 4.0 + seed).cos() * 0.25;
+            hz - amp * u * (0.45 + 0.55 * v).max(0.05)
+        };
+        for i in 0..n {
+            let (x0, x1) = (w * i as f32 / n as f32, w * (i + 1) as f32 / n as f32);
+            b.quad([[x0, ridge(i)], [x1, ridge(i + 1)], [x1, hz], [x0, hz]], [col; 4]);
+        }
     }
+    // the ground and the road running to the sun
+    let (g0, g1) = ([0.05, 0.03, 0.045, 1.0], [0.012, 0.012, 0.02, 1.0]);
+    b.quad([[0.0, hz], [w, hz], [w, h], [0.0, h]], [g0, g0, g1, g1]);
+    let half = w * 0.34;
+    let (r0, r1) = ([0.20, 0.11, 0.09, 1.0], [0.045, 0.045, 0.06, 1.0]);
+    b.quad([[cx - 4.0 * u, hz], [cx + 4.0 * u, hz], [cx + half, h], [cx - half, h]], [r0, r0, r1, r1]);
+    // a point t of the way (0 horizon .. 1 bottom), `off` half-widths from the middle
+    let at = |t: f32, off: f32| [cx + off * (4.0 * u + (half - 4.0 * u) * t), hz + (h - hz) * t];
+    for k in 0..9 {
+        let p = (k as f32 + (time * 2.2).fract()) / 9.0;
+        let (t0, t1) = (p * p, (p + 0.055).min(1.0).powi(2));
+        b.quad([at(t0, -0.015), at(t0, 0.015), at(t1, 0.015), at(t1, -0.015)], [[1.0, 0.85, 0.45, 0.85 * p.min(1.0)]; 4]);
+    }
+    for side in [-0.94f32, 0.94] {
+        b.quad([at(0.0, side), at(0.0, side), at(1.0, side + 0.012), at(1.0, side - 0.012)], [[1.0, 1.0, 1.0, 0.35]; 4]);
+    }
+
     let lx = 110.0 * u;
-    let ly = h * 0.42;
-    logo_mark(b, lx + 87.0 * u, ly - 12.0 * u, 100.0 * u, 1.0);
+    let ly = h * 0.22;
+    logo_mark(b, lx + 70.0 * u, ly - 8.0 * u, 80.0 * u, 1.0);
     b.slant = 0.21;
-    b.text(lx + 214.0 * u, ly - 32.0 * u, 140.0 * u, "APEX", white, Align::Left, false, 0.08);
-    b.text(lx + 214.0 * u, ly + 68.0 * u, 88.0 * u, "RALLY", ACC, Align::Left, false, 0.08);
+    b.text(lx + 176.0 * u, ly - 26.0 * u, 112.0 * u, "APEX", white, Align::Left, false, 0.08);
+    b.text(lx + 176.0 * u, ly + 54.0 * u, 72.0 * u, "RALLY", ACC, Align::Left, false, 0.08);
     // what is happening, with animated dots
     let dots = ".".repeat(1 + (time * 3.0) as usize % 3);
-    let by = h - 150.0 * u;
-    b.text(lx, by - 34.0 * u, 30.0 * u, &format!("{step}{dots}"), white, Align::Left, false, 0.08);
+    let by = h - 128.0 * u;
+    let frac = frac.clamp(0.0, 1.0);
+    b.quad([[0.0, by - 90.0 * u], [w, by - 90.0 * u], [w, h], [0.0, h]], [[0.0, 0.0, 0.01, 0.0], [0.0, 0.0, 0.01, 0.0], [0.0, 0.0, 0.01, 0.92], [0.0, 0.0, 0.01, 0.92]]);
+    b.text(lx, by - 30.0 * u, 30.0 * u, &format!("{step}{dots}"), white, Align::Left, false, 0.08);
     b.slant = 0.0;
-    let bw = w - 2.0 * lx;
-    b.rect(lx, by, bw, 6.0 * u, [1.0, 1.0, 1.0, 0.12]);
-    b.rect(lx, by, (bw * frac.clamp(0.0, 1.0)).max(6.0 * u), 6.0 * u, ACC);
-    // shimmer travelling along the filled part
-    let sx = lx + ((time * 0.6).fract() * bw * frac.clamp(0.0, 1.0));
-    b.rect(sx, by, 40.0 * u, 6.0 * u, [1.0, 1.0, 1.0, 0.5]);
-    b.text(lx + bw, by - 34.0 * u, 24.0 * u, &format!("{:.0}%", frac.clamp(0.0, 1.0) * 100.0), DIM, Align::Right, true, 0.08);
-    b.text(lx, by + 44.0 * u, 20.0 * u, "TIP: Tarmac sections grip much harder than gravel. Brake later, turn in sharper.", DIM, Align::Left, false, 0.0);
+    b.text(w - lx, by - 30.0 * u, 30.0 * u, &format!("{:.0}%", frac * 100.0), ACC, Align::Right, true, 0.08);
+    // the bar is a row of slanted segments, like the rev counter
+    let segs = 60;
+    let sw = (w - 2.0 * lx) / segs as f32;
+    for i in 0..segs {
+        let lit = (i as f32 + 0.5) / segs as f32 <= frac;
+        let c = if lit { ACC } else { [1.0, 1.0, 1.0, 0.14] };
+        para(b, lx + i as f32 * sw, by, sw * 0.7, 12.0 * u, 5.0 * u, c, c);
+    }
+    const TIPS: [&str; 3] = [
+        "Tarmac grips much harder than gravel. Brake later and turn in sharper.",
+        "Press M while driving to open the map and set a waypoint.",
+        "Lift off before a crest so the car lands flat.",
+    ];
+    b.text(lx, by + 58.0 * u, 20.0 * u, TIPS[(time / 4.0) as usize % TIPS.len()], DIM, Align::Left, false, 0.0);
 }
