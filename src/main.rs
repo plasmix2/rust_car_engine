@@ -538,6 +538,8 @@ struct Game {
     mode: GameMode,
     hud_mode: HudMode,
     preset: Preset,
+    /// false until the player has a saved graphics choice; then the first renderer picks one for the GPU
+    preset_saved: bool,
     home_sel: usize,
     // stages
     stage_idx: usize,
@@ -846,6 +848,7 @@ impl Game {
             mode: if sd.open { GameMode::FreeRoam } else { GameMode::TimeAttack },
             hud_mode: HudMode::Minimal,
             preset: Preset::default_for_build(),
+            preset_saved: false,
             home_sel: 0,
             stage_idx,
             stage_sel: stage_idx,
@@ -896,6 +899,7 @@ impl Game {
             }
             if let Some(p) = st.graphics.as_deref().and_then(Preset::from_name) {
                 g.preset = p;
+                g.preset_saved = true;
             }
             if let Some(m) = st.hud.as_deref().and_then(|v| [HudMode::Full, HudMode::Minimal, HudMode::Off].into_iter().find(|m| m.name() == v)) {
                 g.hud_mode = m;
@@ -1595,6 +1599,10 @@ impl Game {
         let mut r = Renderer::new(window, &self.def, &self.world);
         r.hud_mut().mini = Some(painted);
         r.set_controls(&CONTROLS);
+        if !self.preset_saved && self.demo.is_none() {
+            self.preset = render::suggested_preset();
+            self.preset_saved = true;
+        }
         r.set_preset(self.preset);
         r.set_controls_visible(false);
         r.set_tod(self.tod);

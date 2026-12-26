@@ -672,6 +672,19 @@ const PLANT_ATTRS: [wgpu::VertexAttribute; 2] = wgpu::vertex_attr_array![3 => Fl
 const DUST_ATTRS: [wgpu::VertexAttribute; 2] = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x4];
 const HUD_ATTRS: [wgpu::VertexAttribute; 4] = wgpu::vertex_attr_array![0 => Float32x2, 1 => Float32x2, 2 => Unorm8x4, 3 => Float32];
 
+/// 0 = software, 1 = integrated or unknown, 2 = discrete; set when the adapter is picked.
+static GPU_CLASS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
+
+/// The preset a fresh install should start on for the GPU in use: laptops with integrated
+/// graphics (thin ultrabooks) get Performance, software rendering gets Potato.
+pub fn suggested_preset() -> Preset {
+    match GPU_CLASS.load(std::sync::atomic::Ordering::Relaxed) {
+        0 => Preset::Potato,
+        1 => Preset::Performance,
+        _ => Preset::default_for_build(),
+    }
+}
+
 impl Renderer {
     pub fn new(window: Arc<Window>, car: &CarDef, world: &crate::world::World) -> Self {
         // Vulkan where there is a real GPU for it, otherwise OpenGL (old PCs often only have GL).
@@ -686,6 +699,7 @@ impl Renderer {
         .expect("no suitable GPU adapter");
         let info = adapter.get_info();
         eprintln!("[apex] GPU: {} ({:?}, {:?})", info.name, info.backend, info.device_type);
+        GPU_CLASS.store(match info.device_type { wgpu::DeviceType::DiscreteGpu => 2, wgpu::DeviceType::Cpu => 0, _ => 1 }, std::sync::atomic::Ordering::Relaxed);
         // older GPUs (OpenGL 3.3 / GLES 3) cannot meet the default limits; ask for what they have
         let limits = if adapter.get_downlevel_capabilities().is_webgpu_compliant() {
             wgpu::Limits::default().using_resolution(adapter.limits())
@@ -2381,7 +2395,8 @@ impl Renderer {
                     if c.distance(cam.eye) > sp.shadow_dist * view + r + SHADOW_R[1] * 0.5 || sp.shadow_dist == 0.0 || q.x.abs() > m || q.y.abs() > m {
                         continue;
                     }
-                    let mesh = if k == 1 { sp.lo.as_ref().unwrap_or(&sp.hi) } else { &sp.hi };
+                    // without a far cascade (the laptop presets) the near one uses the light meshes too
+                    let mesh = if k == 1 || !self.quality.far_shadow { sp.lo.as_ref().unwrap_or(&sp.hi) } else { &sp.hi };
                     draw(&mut pass, mesh, &sp.inst, thin(sp, range));
                 }
             }
