@@ -822,7 +822,8 @@ impl Game {
             pad_cap: None,
             walk_grab: false,
             tod: 0,
-            style: 0,
+            // Golden Hour is the game's look ("Classic" is the old one)
+            style: 2,
             rain_on: false,
             rain: 0.0,
             wet: 0.0,
