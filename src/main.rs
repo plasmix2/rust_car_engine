@@ -24,6 +24,7 @@ mod media;
 mod decals;
 mod showroom;
 mod void;
+mod walker;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -46,12 +47,14 @@ use world::World;
 
 const PHYSICS_DT: f32 = 1.0 / 250.0;
 const CAMERAS: [&str; 4] = ["CHASE", "FAR CHASE", "BONNET", "COCKPIT"];
-const CONTROLS: [(&str, &str); 18] = [
+const CONTROLS: [(&str, &str); 20] = [
     ("W  /  S", "Accelerate / brake, then reverse"),
     ("A  /  D", "Steer"),
     ("Space", "Handbrake"),
     ("In the air", "W / S tip the nose, A / D turn, Space + A / D roll"),
     ("Hold mouse", "Look around (springs back)"),
+    ("G", "Get out of the car / back in"),
+    ("On foot", "W A S D walk, Shift run, Space jump, mouse looks"),
     ("C", "Change camera"),
     ("R", "Back onto the road"),
     ("Enter", "Restart the stage"),
@@ -295,6 +298,8 @@ struct Demo {
     quality: Option<Preset>,
     hud: Option<HudMode>,
     free: bool,
+    /// start on foot and walk (screenshots of the character)
+    walk: bool,
     screen: Option<Screen>,
     stage: Option<usize>,
     car: Option<usize>,
@@ -511,6 +516,10 @@ struct Game {
     dragging: bool,
     since_drag: f32,
     shake: f32,
+    /// the person on foot (None while driving)
+    walker: Option<walker::Walker>,
+    /// the mouse is captured for walking around
+    walk_grab: bool,
     // scene
     tod: usize,
     rain_on: bool,
@@ -821,6 +830,8 @@ impl Game {
             dragging: false,
             since_drag: 10.0,
             shake: 0.0,
+            walker: None,
+            walk_grab: false,
             tod: 0,
             rain_on: false,
             rain: 0.0,
@@ -1003,8 +1014,62 @@ impl Game {
         self.keys = Keys::default();
         self.dragging = false;
         self.release_cursor();
+        self.walk_grab = false;
         if let Some(a) = self.audio.as_mut() {
             a.set_paused(on);
+        }
+    }
+
+    /// G: step out of the car, or back into it when standing close by.
+    fn toggle_walk(&mut self) {
+        let s = self.vehicle.state();
+        let half = Vec2::new(self.def.body.size[0], self.def.body.size[2]) * 0.5;
+        if let Some(w) = &self.walker {
+            let hull = walker::Hull { pos: s.pos, rot: s.rot, half };
+            if hull.gap(w.pos) < walker::ENTER_REACH {
+                self.walker = None;
+                self.cam_init = true;
+                self.keys = Keys::default();
+                self.banner("BACK IN THE CAR", 1.2, [0.9, 0.8, 0.5, 1.0]);
+            } else {
+                self.banner("TOO FAR FROM THE CAR", 1.4, [1.0, 0.45, 0.3, 1.0]);
+            }
+            return;
+        }
+        if self.def.body.style == car_def::BodyStyle::Boat || self.void.is_some() || self.nuke.is_some() {
+            return;
+        }
+        if s.vel.length() > walker::EXIT_SPEED {
+            self.banner("STOP THE CAR FIRST", 1.4, [1.0, 0.45, 0.3, 1.0]);
+            return;
+        }
+        let seat = render::driver_eye(&self.def);
+        let spot = walker::door_spot(s.pos, s.rot, half.x, seat.z);
+        let y = self.world.ground_y(spot.x, spot.z);
+        let face = heading(s.rot);
+        self.walker = Some(walker::Walker::new(Vec3::new(spot.x, y, spot.z), face + std::f32::consts::FRAC_PI_2));
+        if let Some(w) = self.walker.as_mut() {
+            w.cam_yaw = face;
+        }
+        self.keys = Keys::default();
+        self.banner("ON FOOT  \u{00b7}  G TO GET BACK IN", 2.0, [0.9, 0.8, 0.5, 1.0]);
+    }
+
+    /// Capture the mouse while walking, let it go in menus.
+    fn sync_walk_cursor(&mut self) {
+        let want = self.walker.is_some() && !self.paused && !self.map.open && self.screen == Screen::Playing && self.console.is_none() && self.demo.is_none();
+        if want != self.walk_grab {
+            self.walk_grab = want;
+            if let Some(w) = &self.window {
+                if want {
+                    if w.set_cursor_grab(CursorGrabMode::Confined).is_ok() {
+                        w.set_cursor_visible(false);
+                    }
+                } else {
+                    let _ = w.set_cursor_grab(CursorGrabMode::None);
+                    w.set_cursor_visible(true);
+                }
+            }
         }
     }
 
@@ -3322,6 +3387,11 @@ impl Game {
         if cine.is_some() || vv.as_ref().is_some_and(|v| v.lock) {
             input = Input::default();
         }
+        // on foot the car stands with its handbrake on
+        if self.walker.is_some() {
+            input = Input { handbrake: 1.0, ..Default::default() };
+        }
+        self.sync_walk_cursor();
         let horn = horn && !in_menu;
 
         // ---- physics at 1 kHz
@@ -3403,6 +3473,14 @@ impl Game {
         }
         let state = self.vehicle.state();
         self.vehicle.clear_events();
+        if let Some(w) = self.walker.as_mut() {
+            let k = &self.keys;
+            let mv = walker::Move { fwd: k.throttle as i32 as f32 - k.brake as i32 as f32, side: k.right as i32 as f32 - k.left as i32 as f32, run: self.mods.shift_key(), jump: k.handbrake };
+            let hull = walker::Hull { pos: state.pos, rot: state.rot, half: Vec2::new(self.def.body.size[0], self.def.body.size[2]) * 0.5 };
+            if dt > 0.0 {
+                w.step(dt, mv, &self.world, Some(&hull));
+            }
+        }
 
         // ---- tyres mark the ground
         let pos = state.wheels.map(|w| w.pos);
@@ -3624,10 +3702,14 @@ impl Game {
         } else if let Some((eye, target, fov)) = vv.as_ref().and_then(|v| v.cam) {
             self.cam_init = true;
             Camera { eye, target, fov_y_deg: fov }
+        } else if let Some(w) = &self.walker {
+            let (eye, target) = w.camera(&self.world);
+            self.cam_init = true;
+            Camera { eye, target, fov_y_deg: 62.0 }
         } else {
             self.camera(&state, dt)
         };
-        let inside = self.camera == 3;
+        let inside = self.camera == 3 && self.walker.is_none();
         let (night, lights) = (self.renderer.as_ref().map_or(0.0, |r| r.night()), self.lights_on());
         let (n, i) = (self.world.centerline.len(), self.stage.idx);
         let road = self.world.centerline.get(i).copied().unwrap_or(state.pos);
@@ -3971,6 +4053,7 @@ impl Game {
             r.hud_mut().cine = cine_hud.clone();
             // the ghost and other players go down the same path
             r.others.clear();
+            r.walker = self.walker.as_ref().map(|w| render::figure::Pose { pos: w.pos, yaw: w.yaw, stride: w.stride, speed: w.speed });
             if let Some(g) = self.stage.ghost().filter(|_| !free) {
                 r.others.push(g);
             }
@@ -4128,6 +4211,10 @@ impl Game {
             let (p, r) = self.pose_for(i);
             self.place(p, r);
             self.stage.idx = i;
+        }
+        if d.walk {
+            self.toggle_walk();
+            self.keys.throttle = true;
         }
         // online: get into the room and give the other cars a few seconds to show up
         let online = d.net.is_some();
@@ -4293,6 +4380,12 @@ impl ApplicationHandler for Game {
     }
 
     fn device_event(&mut self, _el: &ActiveEventLoop, _id: DeviceId, event: DeviceEvent) {
+        if let (DeviceEvent::MouseMotion { delta }, true) = (&event, self.walk_grab) {
+            if let Some(w) = self.walker.as_mut() {
+                w.look(delta.0 as f32 * 0.004, delta.1 as f32 * 0.003);
+            }
+            return;
+        }
         if let (DeviceEvent::MouseMotion { delta }, true) = (event, self.dragging) {
             self.look.x += delta.0 as f32 * 0.005;
             self.look.y = (self.look.y + delta.1 as f32 * -0.004).clamp(-1.0, 0.35);
@@ -4315,6 +4408,7 @@ impl ApplicationHandler for Game {
                 self.map.press = None;
                 self.dragging = false;
                 self.release_cursor();
+                self.walk_grab = false;
             }
             WindowEvent::CursorMoved { position, .. } => {
                 let p = Vec2::new(position.x as f32, position.y as f32);
@@ -4445,6 +4539,10 @@ impl ApplicationHandler for Game {
                     self.tap_nuke();
                     return;
                 }
+                if down && !event.repeat && code == KeyCode::KeyG && self.screen == Screen::Playing && !self.paused && !self.map.open {
+                    self.toggle_walk();
+                    return;
+                }
                 if down && !event.repeat {
                     let c = match code {
                         KeyCode::KeyW | KeyCode::ArrowUp => Cmd::Up,
@@ -4544,7 +4642,7 @@ fn main() {
             car = Some(a);
             continue;
         }
-        let d = demo.get_or_insert(Demo { updates: false, money: 0, console: None, nuke: None, void: None, void_at: None, void_leave: false, clip: None, clip_fps: 12.0, secs: 12.0, shot: "shot.png".into(), tod: 0, rain: false, camera: 0, speed: 24.0, weave: 0.0, look: Vec2::ZERO, menu: false, wander: 0.0, quality: None, hud: None, free: false, screen: None, at: None, stage: None, car: None, paint: None, mouse: None, damage: None, tune: None, setting: None, decal: None, detail: None, map: None, waypoint: None, music: false, net: None, server: None });
+        let d = demo.get_or_insert(Demo { updates: false, money: 0, console: None, nuke: None, void: None, void_at: None, void_leave: false, clip: None, clip_fps: 12.0, secs: 12.0, shot: "shot.png".into(), tod: 0, rain: false, camera: 0, speed: 24.0, weave: 0.0, look: Vec2::ZERO, menu: false, wander: 0.0, quality: None, hud: None, free: false, walk: false, screen: None, at: None, stage: None, car: None, paint: None, mouse: None, damage: None, tune: None, setting: None, decal: None, detail: None, map: None, waypoint: None, music: false, net: None, server: None });
         let mut num = || it.next().and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.0);
         match a.as_str() {
             "--secs" => d.secs = num(),
@@ -4560,6 +4658,7 @@ fn main() {
             "--quality" => d.quality = it.next().and_then(|v| Preset::from_name(&v)),
             "--hud" => d.hud = it.next().and_then(|v| [HudMode::Full, HudMode::Minimal, HudMode::Off].into_iter().find(|m| m.name().eq_ignore_ascii_case(&v))),
             "--free" => d.free = true,
+            "--walk" => d.walk = true,
             "--at" => d.at = Some(num()),
             "--title" => d.screen = Some(Screen::Title),
             "--home" => d.screen = Some(Screen::Home),

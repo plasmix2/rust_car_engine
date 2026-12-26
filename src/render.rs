@@ -39,6 +39,8 @@ mod supercar;
 mod boat;
 #[path = "render/van.rs"]
 mod van;
+#[path = "render/figure.rs"]
+pub mod figure;
 #[path = "render/blast.rs"]
 pub mod blast;
 #[path = "render/ocean.rs"]
@@ -433,6 +435,13 @@ pub struct Renderer {
     body: GpuMesh,
     wheel: GpuMesh,
     post: GpuMesh,
+    /// the person on foot: body, leg, arm; five instances
+    fig_body: GpuMesh,
+    fig_leg: GpuMesh,
+    fig_arm: GpuMesh,
+    fig_inst: wgpu::Buffer,
+    /// set to draw the walking character
+    pub walker: Option<figure::Pose>,
     gate: GpuMesh,
     /// bridges and rivers, in world space
     structures: GpuMesh,
@@ -1037,6 +1046,10 @@ impl Renderer {
         let shard_inst = device.create_buffer(&wgpu::BufferDescriptor { label: Some("shards"), size: (MAX_SHARDS * std::mem::size_of::<Instance>()) as u64, usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
         let stone_inst = device.create_buffer(&wgpu::BufferDescriptor { label: Some("stones"), size: (MAX_STONES * std::mem::size_of::<Instance>()) as u64, usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
         let post = mesh_to_gpu(&device, &geom::build_post(), "post");
+        let fig_body = mesh_to_gpu(&device, &figure::build_body(), "figure body");
+        let fig_leg = mesh_to_gpu(&device, &figure::build_leg(), "figure leg");
+        let fig_arm = mesh_to_gpu(&device, &figure::build_arm(), "figure arm");
+        let fig_inst = device.create_buffer(&wgpu::BufferDescriptor { label: Some("figure"), size: (5 * std::mem::size_of::<Instance>()) as u64, usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
         let garage_shell = mesh_to_gpu(&device, &garage::place(garage::build_shell()), "garage");
         let garage_props = mesh_to_gpu(&device, &garage::place(garage::build_props()), "garage props");
         let garage_inst = inst_buf(&device, &[Instance::new(Mat4::IDENTITY, [1.0; 4])], "garage inst").0;
@@ -1138,6 +1151,11 @@ impl Renderer {
             body,
             wheel,
             post,
+            fig_body,
+            fig_leg,
+            fig_arm,
+            fig_inst,
+            walker: None,
             gate,
             structures,
             world_inst,
@@ -2254,6 +2272,9 @@ impl Renderer {
             insts = [Instance::new(Mat4::from_scale_rotation_translation(Vec3::ZERO, Quat::IDENTITY, s.pos), [0.0; 4]); CAR_INSTS];
         }
         self.queue.write_buffer(&self.car_inst, 0, bytemuck::cast_slice(&insts));
+        if let Some(p) = &self.walker {
+            self.queue.write_buffer(&self.fig_inst, 0, bytemuck::cast_slice(&figure::instances(p)));
+        }
         // other cars fade out of the way when they sit right on top of ours
         let others: Vec<Instance> = self.others.iter().filter(|(p, _)| p.distance(s.pos) > 2.5).take(MAX_OTHERS).map(|(p, q)| Instance::new(Mat4::from_rotation_translation(*q, *p), [1.0, 1.0, 1.0, -1.0])).collect();
         if !others.is_empty() {
@@ -2373,6 +2394,11 @@ impl Renderer {
             draw(&mut pass, &self.body, &self.car_inst, 0..1);
             draw(&mut pass, &self.wheel, &self.car_inst, 1..5);
             draw(&mut pass, &self.flap, &self.car_inst, 6..n_flaps);
+            if self.walker.is_some() {
+                draw(&mut pass, &self.fig_body, &self.fig_inst, 0..1);
+                draw(&mut pass, &self.fig_leg, &self.fig_inst, 1..3);
+                draw(&mut pass, &self.fig_arm, &self.fig_inst, 3..5);
+            }
             if in_garage {
                 draw(&mut pass, &self.garage_props, &self.garage_inst, 0..1);
                 continue;
@@ -2432,6 +2458,11 @@ impl Renderer {
                 draw(&mut pass, &self.lightpod, &self.car_inst, 0..1);
             }
             draw(&mut pass, &self.wheel, &self.car_inst, 1..5);
+            if self.walker.is_some() {
+                draw(&mut pass, &self.fig_body, &self.fig_inst, 0..1);
+                draw(&mut pass, &self.fig_leg, &self.fig_inst, 1..3);
+                draw(&mut pass, &self.fig_arm, &self.fig_inst, 3..5);
+            }
             if in_garage {
                 draw(&mut pass, &self.garage_shell, &self.garage_inst, 0..1);
                 draw(&mut pass, &self.garage_props, &self.garage_inst, 0..1);
