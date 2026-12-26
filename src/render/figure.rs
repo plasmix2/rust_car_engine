@@ -25,7 +25,7 @@ const SHIN_R: usize = 17;
 const FOOT_R: usize = 18;
 pub const BONES: usize = 19;
 /// flannel, woven by the shader from the rest position the vertex carries in its colour
-const M_PLAID: f32 = 20.0;
+const M_PLAID: f32 = 22.0;
 const PARENT: [usize; BONES] = [0, 0, 1, 2, 3, 2, 5, 6, 7, 2, 9, 10, 11, 0, 13, 14, 0, 16, 17];
 
 /// Where the figure stands and how it moves; the renderer turns it into a posed mesh.

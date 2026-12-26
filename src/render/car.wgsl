@@ -864,7 +864,7 @@ fn fs_mesh(in: MOut) -> @location(0) vec4<f32> {
             let dust = smoothstep(0.55, 0.10, up) * 0.35;
             col = mix(in.col.rgb, vec3<f32>(0.16, 0.12, 0.08), dust) * (sun * nl + amb) + env(R) * fres * 0.6 * ao + min(sun * ggx(N, V, L, 0.45, 0.04) * 0.4, vec3<f32>(3.0));
         }
-        case 20: {
+        case 22: {
             // Theo's flannel: col.xyz is where this thread sits on the standing figure
             let q = in.col.rgb;
             let across = q.x + q.z;
