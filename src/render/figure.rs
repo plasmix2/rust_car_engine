@@ -26,6 +26,8 @@ const FOOT_R: usize = 18;
 pub const BONES: usize = 19;
 /// flannel, woven by the shader from the rest position the vertex carries in its colour
 const M_PLAID: f32 = 22.0;
+/// curl ribbons: colour carries (across, along, tone) and the shader cuts the strands out
+const M_HAIR: f32 = 23.0;
 const PARENT: [usize; BONES] = [0, 0, 1, 2, 3, 2, 5, 6, 7, 2, 9, 10, 11, 0, 13, 14, 0, 16, 17];
 
 /// Where the figure stands and how it moves; the renderer turns it into a posed mesh.
@@ -107,8 +109,14 @@ impl Figure {
                 let mut m = MeshBuilder::default();
                 m.verts = (0..nv)
                     .map(|_| {
-                        let (p, n, c, _) = r.vertex();
-                        Vertex { pos: p.to_array(), nrm: n.to_array(), col: [c[0], c[1], c[2], M_PROP] }
+                        let (p, n, mut c, flag) = r.vertex();
+                        let mut mat = M_PROP;
+                        if flag == 1 {
+                            // stored plainly, not square-root coded
+                            c = c.map(f32::sqrt);
+                            mat = M_HAIR;
+                        }
+                        Vertex { pos: p.to_array(), nrm: n.to_array(), col: [c[0], c[1], c[2], mat] }
                     })
                     .collect();
                 m.idx = (0..ni).map(|_| r.u32() as u32).collect();

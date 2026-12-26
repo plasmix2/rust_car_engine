@@ -864,6 +864,22 @@ fn fs_mesh(in: MOut) -> @location(0) vec4<f32> {
             let dust = smoothstep(0.55, 0.10, up) * 0.35;
             col = mix(in.col.rgb, vec3<f32>(0.16, 0.12, 0.08), dust) * (sun * nl + amb) + env(R) * fres * 0.6 * ao + min(sun * ggx(N, V, L, 0.45, 0.04) * 0.4, vec3<f32>(3.0));
         }
+        case 23: {
+            // a curl of Theo's hair: strands cut out of a ribbon, soft at the edges and the tip
+            let u = in.col.r;
+            let v = in.col.g;
+            let tone = in.col.b;
+            let x = u * 9.0 + tone * 37.0 + sin(v * 9.0 + tone * 20.0) * 0.35;
+            let strand = vnoise(vec2<f32>(x, v * 1.5));
+            let edge = 1.0 - pow(abs(u * 2.0 - 1.0), 2.0);
+            if (strand * 0.75 + edge * 0.75 - v * v * 0.45 < 0.62) {
+                discard;
+            }
+            let base = mix(vec3<f32>(0.0075, 0.0048, 0.0032), vec3<f32>(0.055, 0.034, 0.02), tone * 0.8) * (0.55 + 0.9 * strand) * (0.7 + 0.45 * v);
+            // hair wraps light round itself and catches a soft sheen
+            let wrap = clamp(dot(N, L) * 0.6 + 0.4, 0.0, 1.0);
+            col = base * (sun * wrap + amb + hl) + sun * ggx(N, V, L, 0.5, 0.04) * 0.08 * strand;
+        }
         case 22: {
             // Theo's flannel: col.xyz is where this thread sits on the standing figure
             let q = in.col.rgb;
