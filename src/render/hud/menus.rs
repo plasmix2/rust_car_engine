@@ -4,6 +4,7 @@
 //! Everything is rebuilt from shapes every frame. Hover and selection fade in and out through
 //! eased values kept per item, and every clickable thing registers a hit box so the mouse can
 //! drive the menus (the game looks the cursor up in `Hud::hits`).
+use super::icons;
 use super::*;
 use std::f32::consts::{PI, TAU};
 
@@ -115,6 +116,8 @@ pub(super) struct Ui<'a> {
     /// mouse wheel notches since the last frame (up is positive), for lists that scroll
     pub wheel: f32,
     pub t: f32,
+    /// seconds since this screen came up
+    pub age: f32,
     pub dt: f32,
     pub u: f32,
     pub w: f32,
@@ -367,224 +370,98 @@ pub(super) fn title(ui: &mut Ui) {
 // Home: big card plus a grid of small ones
 // =====================================================================================
 
-pub(super) fn home(ui: &mut Ui, tiles: &[Tile], sel: usize, sub: &str) {
+/// Eases past the end and settles, for things that arrive on screen.
+fn out_back(t: f32) -> f32 {
+    let x = t.clamp(0.0, 1.0) - 1.0;
+    1.0 + 2.2 * x * x * x + 1.2 * x * x
+}
+
+/// Screen change: two slanted blades sweep off to the right and uncover the new page. `t` 0..1.
+pub(super) fn wipe(ui: &mut Ui, t: f32) {
     let (w, h, u) = (ui.w, ui.h, ui.u);
-    ui.backdrop(1.0);
+    let sk = h * 0.35;
+    let e = 1.0 - (1.0 - t.clamp(0.0, 1.0)).powi(3);
+    for (lag, col, edge) in [(0.0, [0.012, 0.015, 0.032, 1.0], ACC), (0.14, [0.06, 0.07, 0.11, 0.85], ORANGE)] {
+        let p = ((e - lag) / (1.0 - lag)).clamp(0.0, 1.0);
+        let x = -sk + p * (w + 2.0 * sk);
+        if p < 1.0 {
+            ui.b.quad([[x + sk, 0.0], [w + sk, 0.0], [w + sk, h], [x, h]], [col; 4]);
+            ui.b.quad([[x + sk - 10.0 * u, 0.0], [x + sk, 0.0], [x, h], [x - 10.0 * u, h]], [edge; 4]);
+        }
+    }
+}
+
+pub(super) fn home(ui: &mut Ui, tiles: &[Tile], sel: usize, sub: &str) {
+    let (w, h, u, t, age) = (ui.w, ui.h, ui.u, ui.t, ui.age);
+    // the scene and the car stay in view; only the side with the words is darkened
+    {
+        let b = &mut *ui.b;
+        let (d0, d1) = ([0.008, 0.01, 0.025, 0.96], [0.008, 0.01, 0.025, 0.0]);
+        let mid = [0.008, 0.01, 0.025, 0.74];
+        b.quad([[0.0, 0.0], [w * 0.34, 0.0], [w * 0.34, h], [0.0, h]], [d0, mid, mid, d0]);
+        b.quad([[w * 0.34, 0.0], [w * 0.68, 0.0], [w * 0.68, h], [w * 0.34, h]], [mid, d1, d1, mid]);
+        b.quad([[0.0, 0.0], [w, 0.0], [w, 190.0 * u], [0.0, 190.0 * u]], [[0.0, 0.0, 0.02, 0.6], [0.0, 0.0, 0.02, 0.6], d1, d1]);
+    }
     ui.header("APEX RALLY", sub, Some(0));
-    let top = h * 0.25;
-    let ch = h * 0.56;
-    let gap = 18.0 * u;
+    let n = tiles.len().max(1);
     let x0 = 90.0 * u;
-    let big_w = (w - 2.0 * x0) * 0.36;
-    let cols = 3usize;
-    let small_w = ((w - 2.0 * x0) - big_w - cols as f32 * gap) / cols as f32;
-    let small_h = (ch - gap) * 0.5;
-    let mut rects = vec![(x0, top, big_w, ch)];
-    for k in 0..tiles.len().saturating_sub(1) {
-        let (col, row) = ((k % cols) as f32, (k / cols) as f32);
-        rects.push((x0 + big_w + gap + col * (small_w + gap), top + row * (small_h + gap), small_w, small_h));
-    }
-    // draw the highlighted card last so its glow sits on top
-    let mut order: Vec<usize> = (0..tiles.len().min(rects.len())).collect();
-    order.sort_by_key(|&i| (i == sel) as u8);
-    for i in order {
-        let tile = &tiles[i];
+    let top = 215.0 * u;
+    // the chosen line takes more room than the others, and the list reflows around it
+    let avail = h - top - 130.0 * u;
+    let base = (avail / (n as f32 + 0.7)).min(88.0 * u);
+    let mut y = top;
+    for (i, tile) in tiles.iter().enumerate() {
         let id = Hit::Tile(i as u8);
-        let (rx, ry, rw, rh) = rects[i];
-        ui.hit(rx, ry, rw, rh, id);
-        let on = ui.ease(id, i == sel, 12.0);
-        let phase = ui.clock(id, 1.0 + 2.5 * on);
-        let stripes = ui.clock(Hit::Tile(100 + i as u8), 12.0 + 50.0 * on);
-        let (x, y, cw, chh) = ui.card_frame(rx, ry, rw, rh, on);
-        tile_art(ui.b, x, y, cw, chh, tile.color, tile.icon, ui.t, [phase, stripes], u, on);
-        ui.sheen(x, y, cw, chh, on);
-        // caption band
-        let band = 92.0 * u;
-        ui.b.quad([[x, y + chh - band * 1.6], [x + cw, y + chh - band * 1.6], [x + cw, y + chh], [x, y + chh]], [[0.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.85], [0.0, 0.0, 0.0, 0.85]]);
-        it(ui.b, x + 24.0 * u, y + chh - 56.0 * u, if i == 0 { 46.0 } else { 30.0 } * u, &tile.title, TEXT, Align::Left, false, u);
-        st(ui.b, x + 26.0 * u, y + chh - 22.0 * u, 17.0 * u, &tile.sub, mix(DIM, ACC, on), Align::Left, false, 0.0, u);
-        // a little arrow slides in on the highlighted card
-        if on > 0.02 {
-            let ax = x + cw - 40.0 * u - (1.0 - on) * 20.0 * u;
-            let ay = y + chh - 42.0 * u;
-            let c = alpha(ACC, on);
-            ui.b.tri([[ax, ay - 12.0 * u], [ax + 16.0 * u, ay], [ax, ay + 12.0 * u]], [c, c, c]);
+        let on = ui.ease(id, i == sel, 14.0);
+        // traced afresh each time the line is picked
+        let traced = ui.ease(Hit::Tile(100 + i as u8), i == sel, 5.0);
+        let clock = ui.clock(id, 0.3 + on);
+        let rh = base * (1.0 + 0.7 * on);
+        ui.hit(x0 - 20.0 * u, y, 640.0 * u, rh, id);
+        // lines fly in one after another
+        let p = ((age - 0.12 - 0.055 * i as f32) / 0.42).clamp(0.0, 1.0);
+        let slide = (1.0 - out_back(p)) * -420.0 * u;
+        let a = (p * 1.8).min(1.0);
+        let x = x0 + slide;
+        let cy = y + rh * 0.5;
+        let title_y = cy - 14.0 * u * on;
+        let b = &mut *ui.b;
+        if on > 0.01 {
+            let ww = 640.0 * u * (0.3 + 0.7 * on);
+            let (c0, c1) = (alpha(ACC, 0.34 * on * a), alpha(ORANGE, 0.0));
+            let (l, r0, r1) = (x - 20.0 * u, x - 20.0 * u + ww, x - 50.0 * u + ww);
+            b.quad([[l, y + 3.0 * u], [r0, y + 3.0 * u], [r1, y + rh - 3.0 * u], [l, y + rh - 3.0 * u]], [c0, c1, c1, c0]);
+            b.quad([[l, y + 3.0 * u], [l + 9.0 * u, y + 3.0 * u], [l + 9.0 * u, y + rh - 3.0 * u], [l, y + rh - 3.0 * u]], [alpha(ACC, on * a), alpha(ACC, on * a), alpha(ORANGE, on * a), alpha(ORANGE, on * a)]);
+            // a glint running along the top edge
+            let gx = l + (t * 0.7).fract() * (ww - 140.0 * u);
+            b.quad([[gx, y + 3.0 * u], [gx + 70.0 * u, y + 3.0 * u], [gx + 70.0 * u, y + 5.0 * u], [gx, y + 5.0 * u]], [alpha(ACC, 0.0), alpha(ACC, on * a), alpha(ACC, on * a), alpha(ACC, 0.0)]);
         }
+        // icon: small and quiet, grows and comes alive when picked
+        let size = base * (0.56 + 0.20 * on);
+        let ic = mix([0.93, 0.95, 1.0, 0.45], TEXT, on);
+        let ac = mix([0.93, 0.95, 1.0, 0.45], ACC, on);
+        let draw_in = if i == sel { traced } else { p };
+        icons::draw(b, tile.icon, x + 30.0 * u + 6.0 * u * on, cy, size, alpha(ic, a), alpha(ac, a), draw_in, clock, on);
+        let tx = x + 84.0 * u + 18.0 * u * on;
+        let px = (base * 0.50) * (1.0 + 0.38 * on);
+        let c = mix([0.93, 0.95, 1.0, 0.55], TEXT, on);
+        it(b, tx, title_y, px, &tile.title, alpha(c, a), Align::Left, false, u);
+        if on > 0.05 {
+            st(b, tx + 2.0 * u, title_y + px * 0.5 + 16.0 * u, 21.0 * u, &tile.sub, alpha(ACC, on * a), Align::Left, false, 0.0, u);
+        }
+        y += rh;
     }
-    ui.hints(h - 60.0 * u, &[("A D", "Choose", None), ("Q E", "Tabs", None), ("Enter", "Select", Some(Hit::Confirm)), ("Esc", "Back", Some(Hit::Back))]);
-}
-
-/// Placeholder picture for a menu card: a shifting gradient, speed stripes, hills and an animated icon.
-/// `on` (0..1) is how highlighted the card is; icons move faster and further when it is.
-/// `clocks` are the card's own icon and stripe clocks, which run faster while it is highlighted.
-fn tile_art(b: &mut HudBuilder, x: f32, y: f32, w: f32, h: f32, c: Col, icon: u8, time: f32, clocks: [f32; 2], u: f32, on: f32) {
-    let dark = [c[0] * 0.22, c[1] * 0.22, c[2] * 0.30, 1.0];
-    let light = mix(c, WHITE, 0.30 + 0.10 * on);
-    let mid = mix(c, dark, 0.35);
-    // four-corner gradient whose bright corner drifts
-    let p = 0.5 + 0.5 * (time * 0.7).sin();
-    b.quad([[x, y], [x + w, y], [x + w, y + h], [x, y + h]], [mix(light, c, p), mix(c, light, p), dark, mid]);
-    // diagonal stripes drifting, faster when highlighted
-    let n = 7;
-    let sw = w / n as f32;
-    let drift = (clocks[1] * u) % (sw * 2.0);
-    for k in -1..n + 1 {
-        let sx = x + k as f32 * sw * 2.0 + drift;
-        let (a, bb) = (sx.clamp(x, x + w), (sx + sw * 0.6).clamp(x, x + w));
-        let (c0, c1) = ((sx - h * 0.35).clamp(x, x + w), (sx + sw * 0.6 - h * 0.35).clamp(x, x + w));
-        if bb > a || c1 > c0 {
-            b.quad([[a, y], [bb, y], [c1, y + h], [c0, y + h]], [[1.0, 1.0, 1.0, 0.07], [1.0, 1.0, 1.0, 0.07], [1.0, 1.0, 1.0, 0.0], [1.0, 1.0, 1.0, 0.0]]);
-        }
+    // the picked entry again, large, tracing itself in the corner
+    if let Some(tile) = tiles.get(sel) {
+        let traced = ui.anim.get(&Hit::Tile(100 + sel as u8)).copied().unwrap_or(1.0);
+        let (cx, cy) = (w - 230.0 * u, h - 270.0 * u);
+        let b = &mut *ui.b;
+        b.disc_g(cx, cy, 190.0 * u, [0.0, 0.0, 0.02, 0.60], [0.0, 0.0, 0.02, 0.0]);
+        b.arc(cx, cy, 132.0 * u, 136.0 * u, t * 0.5, t * 0.5 + 4.2 * traced, alpha(ACC, 0.85));
+        b.arc(cx, cy, 144.0 * u, 146.0 * u, -t * 0.8, -t * 0.8 + 1.8 * traced, [1.0, 1.0, 1.0, 0.45]);
+        icons::draw(b, tile.icon, cx, cy, 150.0 * u, TEXT, ACC, traced, t, 1.0);
     }
-    // horizon hills
-    let hy = y + h * 0.64;
-    let steps = 24;
-    let mut px = x;
-    for i in 0..steps {
-        let nx = x + w * (i + 1) as f32 / steps as f32;
-        let f = |v: f32| hy - (((v - x) / w * 9.0 + c[0] * 7.0).sin() * 0.5 + 0.5) * h * 0.12;
-        b.quad([[px, f(px)], [nx, f(nx)], [nx, y + h], [px, y + h]], [[0.0, 0.0, 0.0, 0.32], [0.0, 0.0, 0.0, 0.32], [0.0, 0.0, 0.0, 0.5], [0.0, 0.0, 0.0, 0.5]]);
-        px = nx;
-    }
-    let (cx, cy) = (x + w * 0.5, y + h * 0.40);
-    let r = (h.min(w) * 0.20).max(18.0 * u) * (1.0 + 0.08 * on);
-    icon_draw(b, icon, cx, cy, r, clocks[0], on);
-}
-
-/// The animated icons, driven by `t` (the card's clock, already sped up when highlighted).
-/// 0 stopwatch, 1 free roam, 2 settings, 3 controls, 4 quit, 5 garage, 6 stages, 7 multiplayer.
-fn icon_draw(b: &mut HudBuilder, icon: u8, cx: f32, cy: f32, r: f32, t: f32, on: f32) {
-    let ic = [1.0, 1.0, 1.0, 0.94];
-    let ic2 = [1.0, 1.0, 1.0, 0.6];
-    // a soft glow behind the icon when highlighted
-    if on > 0.01 {
-        b.disc_g(cx, cy, r * 1.9, [1.0, 1.0, 1.0, 0.16 * on], [1.0, 1.0, 1.0, 0.0]);
-    }
-    match icon {
-        // stopwatch: hand sweeps, a progress arc fills, the button clicks down each lap
-        0 => {
-            let lap = (t * 0.25).fract();
-            b.ring(cx, cy, r * 0.82, r, ic);
-            let press = if lap < 0.08 { r * 0.08 } else { 0.0 };
-            b.rect(cx - r * 0.14, cy - r * 1.32 + press, r * 0.28, r * 0.26, ic);
-            b.stroke([cx - r * 0.06, cy - r * 1.06], [cx + r * 0.06, cy - r * 1.06], r * 0.2, r * 0.2, ic);
-            b.arc(cx, cy, r * 0.55, r * 0.72, PI * 0.5, PI * 0.5 - TAU * lap, alpha(ACC, 0.85));
-            let a = lap * TAU;
-            b.stroke([cx, cy], [cx + a.sin() * r * 0.72, cy - a.cos() * r * 0.72], r * 0.12, r * 0.05, ACC);
-            b.disc(cx, cy, r * 0.11, ic);
-        }
-        // free roam: hills, a sun that bobs, clouds drifting, a road winding off
-        1 => {
-            let sy = cy - r * 0.55 + (t * 1.2).sin() * r * 0.08;
-            b.disc_g(cx + r * 0.7, sy, r * 0.32, [1.0, 0.92, 0.55, 1.0], [1.0, 0.75, 0.2, 0.9]);
-            b.tri([[cx - r * 1.3, cy + r * 0.7], [cx - r * 0.3, cy - r * 0.8], [cx + r * 0.6, cy + r * 0.7]], [ic; 3]);
-            b.tri([[cx - r * 0.1, cy + r * 0.7], [cx + r * 0.7, cy - r * 0.3], [cx + r * 1.4, cy + r * 0.7]], [ic2; 3]);
-            b.tri([[cx - r * 0.55, cy - r * 0.45], [cx - r * 0.3, cy - r * 0.8], [cx - r * 0.05, cy - r * 0.45]], [ACC; 3]);
-            for k in 0..2 {
-                let cxk = cx - r * 1.4 + ((t * 0.12 + k as f32 * 0.5).fract()) * r * 2.8;
-                let cyk = cy - r * (1.0 - k as f32 * 0.25);
-                b.disc(cxk, cyk, r * 0.16, [1.0, 1.0, 1.0, 0.75]);
-                b.disc(cxk + r * 0.18, cyk + r * 0.03, r * 0.13, [1.0, 1.0, 1.0, 0.75]);
-                b.disc(cxk - r * 0.17, cyk + r * 0.05, r * 0.11, [1.0, 1.0, 1.0, 0.75]);
-            }
-        }
-        // settings: two cogs turning against each other
-        2 => {
-            let a = t * 0.5;
-            cog(b, cx - r * 0.25, cy + r * 0.05, r * 0.85, 8, a, ic);
-            cog(b, cx + r * 0.85, cy - r * 0.6, r * 0.45, 6, -a * 1.75 + 0.3, alpha(ACC, 0.95));
-        }
-        // controls: keys pressing down one after another
-        3 => {
-            let k_on = ((t * 3.0) as i32).rem_euclid(6);
-            let mut k = 0;
-            for row in 0..3 {
-                for col in 0..4 - (row == 2) as i32 * 2 {
-                    let kw = if row == 2 { r * 1.4 } else { r * 0.52 };
-                    let x0 = cx - r * 1.2 + col as f32 * (kw + r * 0.12) + row as f32 * r * 0.2;
-                    let down = k == k_on;
-                    let y0 = cy - r * 0.8 + row as f32 * r * 0.62 + if down { r * 0.06 } else { 0.0 };
-                    b.rrect(x0, y0 + r * 0.06, kw, r * 0.5, r * 0.08, [0.0, 0.0, 0.0, 0.3]);
-                    b.rrect(x0, y0, kw, r * 0.5 - if down { r * 0.04 } else { 0.0 }, r * 0.08, if down { ACC } else { ic });
-                    k += 1;
-                }
-            }
-        }
-        // quit: a door with an arrow sliding out of it
-        4 => {
-            b.rrect_ring(cx - r * 0.9, cy - r * 0.9, r * 1.0, r * 1.8, r * 0.06, r * 0.14, ic);
-            b.quad([[cx - r * 0.76, cy - r * 0.76], [cx - r * 0.2, cy - r * 0.6], [cx - r * 0.2, cy + r * 0.95], [cx - r * 0.76, cy + r * 0.76]], [ic2; 4]);
-            let s = ((t * 1.4).sin() * 0.5 + 0.5) * r * 0.5;
-            let ax = cx + r * 0.05 + s;
-            b.stroke([ax - r * 0.6, cy], [ax + r * 0.35, cy], r * 0.2, r * 0.2, ACC);
-            b.tri([[ax + r * 0.25, cy - r * 0.38], [ax + r * 0.75, cy], [ax + r * 0.25, cy + r * 0.38]], [ACC; 3]);
-        }
-        // garage: a car bouncing on its springs, wheels spinning, speed lines behind
-        5 => {
-            let bounce = (t * 5.0).sin() * r * 0.03 * (0.4 + on);
-            let by = cy + r * 0.05 + bounce;
-            for k in 0..3 {
-                let ly = by - r * 0.3 + k as f32 * r * 0.22;
-                let off = ((t * 1.5 + k as f32 * 0.37).fract()) * r * 0.8;
-                b.stroke([cx - r * 1.9 + off, ly], [cx - r * 1.35 + off, ly], r * 0.05, r * 0.05, [1.0, 1.0, 1.0, 0.5 * (0.3 + on)]);
-            }
-            b.rrect(cx - r * 1.25, by - r * 0.3, r * 2.5, r * 0.5, r * 0.18, ic);
-            b.quad([[cx - r * 0.65, by - r * 0.3], [cx - r * 0.3, by - r * 0.72], [cx + r * 0.45, by - r * 0.72], [cx + r * 0.85, by - r * 0.3]], [ic; 4]);
-            b.quad([[cx - r * 0.5, by - r * 0.34], [cx - r * 0.24, by - r * 0.64], [cx + r * 0.05, by - r * 0.64], [cx + r * 0.05, by - r * 0.34]], [[0.2, 0.3, 0.45, 0.9]; 4]);
-            b.quad([[cx + r * 0.14, by - r * 0.34], [cx + r * 0.14, by - r * 0.64], [cx + r * 0.42, by - r * 0.64], [cx + r * 0.7, by - r * 0.34]], [[0.2, 0.3, 0.45, 0.9]; 4]);
-            b.rect(cx + r * 1.05, by - r * 0.2, r * 0.18, r * 0.1, ACC);
-            for wx in [cx - r * 0.72, cx + r * 0.72] {
-                let wy = by + r * 0.22 - bounce;
-                b.disc(wx, wy, r * 0.3, [0.1, 0.1, 0.12, 1.0]);
-                b.disc(wx, wy, r * 0.17, [0.8, 0.82, 0.86, 1.0]);
-                let a = -t * 9.0;
-                for s in 0..3 {
-                    let aa = a + s as f32 * TAU / 3.0;
-                    b.stroke([wx, wy], pt(wx, wy, r * 0.16, aa), r * 0.05, r * 0.03, [0.3, 0.3, 0.33, 1.0]);
-                }
-            }
-        }
-        // stages: a chequered flag waving on its pole
-        6 => {
-            let (cols, rows) = (6, 4);
-            let fw = r * 1.9;
-            let fh = r * 1.2;
-            let x0 = cx - r * 0.85;
-            let y0 = cy - r * 0.95;
-            let wave = |i: f32| (t * 4.0 - i * 1.1).sin() * r * 0.12 * (i / cols as f32);
-            b.stroke([x0, y0 - r * 0.15], [x0, cy + r * 1.1], r * 0.1, r * 0.1, ic);
-            for i in 0..cols {
-                for j in 0..rows {
-                    let (fi, fj) = (i as f32, j as f32);
-                    let xa = x0 + fi * fw / cols as f32;
-                    let xb = x0 + (fi + 1.0) * fw / cols as f32;
-                    let ya = y0 + fj * fh / rows as f32;
-                    let yb = y0 + (fj + 1.0) * fh / rows as f32;
-                    let (wa, wb) = (wave(fi), wave(fi + 1.0));
-                    let shade = 0.85 + 0.15 * (t * 4.0 - fi * 1.1).cos();
-                    let c = if (i + j) % 2 == 0 { [shade, shade, shade, 0.96] } else { [0.08, 0.08, 0.1, 0.96] };
-                    b.quad([[xa, ya + wa], [xb, ya + wb], [xb, yb + wb], [xa, yb + wa]], [c; 4]);
-                }
-            }
-        }
-        // multiplayer: two drivers side by side, signal rings pulsing out between them
-        7 => {
-            for k in 0..3 {
-                let f = (t * 0.6 + k as f32 / 3.0).fract();
-                b.ring(cx, cy - r * 0.55, r * (0.2 + f * 1.1), r * (0.28 + f * 1.1), alpha(ACC, 0.7 * (1.0 - f)));
-            }
-            for (dx, c) in [(-0.55f32, ic), (0.55, ic2)] {
-                let x = cx + dx * r;
-                let bob = (t * 2.0 + dx * 3.0).sin() * r * 0.04;
-                b.disc(x, cy - r * 0.05 + bob, r * 0.3, c);
-                b.arc(x, cy + r * 0.95, 0.0, r * 0.62, 0.0, PI, c);
-            }
-        }
-        _ => {
-            b.stroke([cx - r * 0.6, cy - r * 0.6], [cx + r * 0.6, cy + r * 0.6], r * 0.25, r * 0.25, ic);
-            b.stroke([cx + r * 0.6, cy - r * 0.6], [cx - r * 0.6, cy + r * 0.6], r * 0.25, r * 0.25, ic);
-        }
-    }
+    ui.hints(h - 60.0 * u, &[("W S", "Choose", None), ("Q E", "Tabs", None), ("Enter", "Select", Some(Hit::Confirm)), ("Esc", "Back", Some(Hit::Back))]);
 }
 
 fn cog(b: &mut HudBuilder, cx: f32, cy: f32, r: f32, teeth: usize, a: f32, c: Col) {
@@ -1475,7 +1352,16 @@ fn section(b: &mut HudBuilder, x: f32, y: f32, label: &str, focus: bool, u: f32)
 
 pub(super) fn menu_list(ui: &mut Ui, menu: &MenuHud, car: &str, tab: Option<usize>) {
     let (w, h, u) = (ui.w, ui.h, ui.u);
-    ui.backdrop(1.0);
+    ui.backdrop(if tab.is_some() { 1.0 } else { 0.7 });
+    if tab.is_none() {
+        // paused: a solid slanted panel holds the list, the frozen race shows beside it
+        let b = &mut *ui.b;
+        let (pt, pb) = (900.0 * u, 790.0 * u);
+        let face = [0.012, 0.015, 0.032, 0.93];
+        b.quad([[0.0, 0.0], [pt, 0.0], [pb, h], [0.0, h]], [face; 4]);
+        b.quad([[pt, 0.0], [pt + 8.0 * u, 0.0], [pb + 8.0 * u, h], [pb, h]], [ACC, ACC, ORANGE, ORANGE]);
+        b.quad([[pt + 16.0 * u, 0.0], [pt + 20.0 * u, 0.0], [pb + 20.0 * u, h], [pb + 16.0 * u, h]], [alpha(ACC, 0.5); 4]);
+    }
     let lx = 90.0 * u;
     let top;
     if tab.is_some() {
@@ -1496,6 +1382,8 @@ pub(super) fn menu_list(ui: &mut Ui, menu: &MenuHud, car: &str, tab: Option<usiz
         ui.hit(lx, y - row_h * 0.5, rw, row_h, id);
         let on = ui.ease(id, i == menu.sel, 16.0);
         let hv = ui.ease(Hit::Row(100 + i as u8), ui.hovered(id) && i != menu.sel, 16.0);
+        let p = ((ui.age - 0.05 - 0.028 * i as f32) / 0.32).clamp(0.0, 1.0);
+        let lx = lx - (1.0 - out_back(p)) * 500.0 * u;
         let b = &mut *ui.b;
         if hv > 0.01 {
             para(b, lx, y - row_h * 0.5 + 3.0 * u, rw, row_h - 6.0 * u, 16.0 * u, [1.0, 1.0, 1.0, 0.10 * hv], [1.0, 1.0, 1.0, 0.04 * hv]);

@@ -141,9 +141,9 @@ fn create_or_join(ui: &mut Ui, o: &OnlineHud, x0: f32, top: f32, aw: f32, ah: f3
     ui.hit(x0, top, cw, ch, id);
     let on = ui.ease(id, o.focus == CREATE || ui.hovered(id), 12.0);
     let (x, y, w1, h1) = ui.card_frame(x0, top, cw, ch, on);
-    let phase = ui.clock(id, 1.0 + 2.5 * on);
-    let stripes = ui.clock(Hit::Net(100 + CREATE), 12.0 + 50.0 * on);
-    tile_art(ui.b, x, y, w1, h1, [0.12, 0.70, 0.45, 1.0], 7, ui.t, [phase, stripes], u, on);
+    let clock = ui.clock(id, 0.3 + on);
+    ui.b.rrect_g(x, y, w1, h1, 6.0 * u, [0.05, 0.36, 0.27, 0.96], [0.02, 0.09, 0.09, 0.96]);
+    super::icons::draw(ui.b, 7, x + w1 * 0.5, y + h1 * 0.38, h1 * 0.42, TEXT, ACC, (ui.age / 0.9).min(1.0), clock, 0.4 + 0.6 * on);
     ui.sheen(x, y, w1, h1, on);
     let b = &mut *ui.b;
     let band = 120.0 * u;

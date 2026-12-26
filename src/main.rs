@@ -2198,13 +2198,11 @@ impl Game {
                 true
             }
             Screen::Home => {
-                // big card on the left, then two rows of three
-                let i = self.home_sel;
+                // one list, top to bottom
+                let (i, n) = (self.home_sel, HOME_TILES.len());
                 match c {
-                    Cmd::Left => self.home_sel = match i { 0 => 3, 1 | 4 => 0, _ => i - 1 },
-                    Cmd::Right => self.home_sel = match i { 3 | 6 => 0, _ => i + 1 },
-                    Cmd::Up => self.home_sel = if i >= 4 { i - 3 } else { i },
-                    Cmd::Down => self.home_sel = if (1..=3).contains(&i) { i + 3 } else { i },
+                    Cmd::Left | Cmd::Up => self.home_sel = (i + n - 1) % n,
+                    Cmd::Right | Cmd::Down => self.home_sel = (i + 1) % n,
                     Cmd::Pause => self.screen = Screen::Title,
                     Cmd::Select | Cmd::Restart => match self.home_sel {
                         0 => {
@@ -4113,10 +4111,10 @@ impl Game {
                 });
             }
         }
-        // frost the game behind the menus, but not where the scene is the point: the title
-        // and the garage, where you look at the car
+        // frost the game behind the menus, but not where the scene is the point: the title,
+        // the main menu and the garage, where you look at the car
         let blur = match self.screen {
-            Screen::Title | Screen::Garage => 0.0,
+            Screen::Title | Screen::Garage | Screen::Home => 0.0,
             Screen::Playing => (self.paused || self.controls_open() || self.map.open) as u8 as f32,
             _ => 1.0,
         };
@@ -4408,8 +4406,14 @@ impl Game {
                 view = Some(self.update(0.0));
             }
         }
-        if self.screen != Screen::Playing {
-            view = Some(self.update(1.0 / 60.0));
+        if self.screen != Screen::Playing || self.paused {
+            // long enough for the menu's entrance to finish; the HUD only moves when it is drawn
+            for _ in 0..90 {
+                view = Some(self.update(1.0 / 60.0));
+                if let (Some((s, cam)), Some(r)) = (view.as_ref(), self.renderer.as_mut()) {
+                    r.capture(s, cam);
+                }
+            }
         }
         let Some((s, cam)) = view else { return };
         println!("drove {:.0}s: at {:.0}% of lap {}, time {:.1}, top {:.0} km/h, tilt {:.2}, hits {hits}, airborne {air:.2}s", d.secs, self.stage.progress() * 100.0, self.stage.lap, self.stage.time, worst.0, worst.1);
@@ -4560,7 +4564,7 @@ impl ApplicationHandler for Game {
                         r.hud_mut().wheel += dy;
                     }
                 } else if dy.abs() >= 0.5 {
-                    let sideways = matches!(self.screen, Screen::Home | Screen::Stages);
+                    let sideways = matches!(self.screen, Screen::Stages);
                     let c = match (dy > 0.0, sideways) {
                         (true, false) => Cmd::Up,
                         (false, false) => Cmd::Down,
