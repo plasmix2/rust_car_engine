@@ -682,6 +682,8 @@ pub struct Hud {
     pub b: HudBuilder,
     pub car: HudCar,
     pub debug: bool,
+    /// the F3 performance readout
+    pub perf: Vec<String>,
     pub extra: String,
     pub controls_visible: bool,
     pub controls: Vec<(String, String)>,
@@ -739,6 +741,7 @@ impl Hud {
             b: HudBuilder::new(atlas),
             car,
             debug: false,
+            perf: Vec::new(),
             extra: String::new(),
             controls_visible: true,
             controls: vec![
@@ -857,7 +860,7 @@ impl Hud {
         let u = (h / 1080.0).max(0.5);
         let m = 30.0 * u;
         let (disp_rpm, gear_flash, time, steer, throttle, brake, g_head, g_trail, g_s, debug, controls_visible) = (self.disp_rpm, self.gear_flash, self.time, self.steer, self.throttle, self.brake, self.g_head, self.g_trail, self.g_s, self.debug, self.controls_visible);
-        let Hud { front_key, front_t, menu_t, b, car, scratch, controls, stage, mode, free_roam, track, car_xz, fwd, quality, hits, hover, wheel, music, anim, clocks, tab_slide, tags, map, route, waypoint, mini, cine, void, objective, .. } = &mut *self;
+        let Hud { front_key, front_t, menu_t, b, car, scratch, controls, stage, mode, free_roam, track, car_xz, fwd, quality, hits, hover, wheel, music, anim, clocks, tab_slide, tags, map, route, waypoint, mini, cine, void, objective, perf: readout, .. } = &mut *self;
         let void = *void;
         b.clear();
         hits.clear();
@@ -1182,6 +1185,18 @@ impl Hud {
                 }
                 if !stage.status.is_empty() {
                     it(b, w - m, m + 62.0 * u, 22.0 * u, &stage.status, ACC, Align::Right, false, u);
+                }
+            }
+
+            // =============== F3: where the frame time goes (any HUD style) ===============
+            if debug && !readout.is_empty() {
+                let lh = 22.0 * u;
+                let pw = 620.0 * u;
+                let px = w - m - pw;
+                let py = m + 96.0 * u;
+                Self::panel(b, px, py, pw, lh * readout.len() as f32 + 18.0 * u, 10.0 * u, u);
+                for (i, line) in readout.iter().enumerate() {
+                    b.text(px + 14.0 * u, py + 20.0 * u + lh * i as f32, 15.0 * u, line, TEXT, Align::Left, true, 0.0);
                 }
             }
 

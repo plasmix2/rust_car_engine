@@ -29,6 +29,8 @@ mod town;
 pub mod garage;
 #[path = "render/voidroad.rs"]
 pub mod voidroad;
+#[path = "render/perf.rs"]
+pub mod perf;
 #[path = "render/pics.rs"]
 pub mod pics;
 #[path = "render/truck.rs"]
@@ -382,6 +384,10 @@ const RAIN_DROPS: u32 = 5000;
 const RUT_SLOTS: usize = 32;
 
 pub struct Renderer {
+    gpu_name: String,
+    pub perf: perf::Perf,
+    /// the game's own work before this frame's drawing, milliseconds
+    pub game_ms: f32,
     pub fx: SceneFx,
     /// a nuclear blast's puffs this frame (see `blast::puffs`)
     pub blast: Vec<blast::Puff>,
@@ -747,7 +753,8 @@ impl Renderer {
         let (device, queue) = pollster::block_on(adapter.request_device(
             &wgpu::DeviceDescriptor {
                 label: Some("apex device"),
-                required_features: wgpu::Features::empty(),
+                // only to time the passes for the F3 readout
+                required_features: adapter.features() & wgpu::Features::TIMESTAMP_QUERY,
                 required_limits: limits,
                 memory_hints: wgpu::MemoryHints::Performance,
             },
@@ -863,10 +870,10 @@ impl Renderer {
             device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("ao bgl"), entries: &[ent(0, fr, ty)] })
         });
         let preset = Preset::default_for_build();
-        let quality = preset.settings();
+        let quality = preset.settings_for(config.width, config.height);
         let scaler = Scaler::new(&quality);
         let scale = scaler.scale(&quality);
-        let targets = Self::make_targets(&device, &config, &bloom_bgl, &post_bgl, &ao_bgls, &lin_clamp, scale, &quality);
+        let targets = Self::make_targets(&device, &config, &bloom_bgl, &post_bgl, &ao_bgls, &lin_clamp, scale, &quality, preset.limits().1);
 
         let hud_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("hud bgl"),
@@ -1139,6 +1146,9 @@ impl Renderer {
             n: pi.len() as u32,
         };
         let mut this = Renderer {
+            gpu_name: format!("{} ({:?})", info.name, info.backend),
+            perf: perf::Perf::new(&device, &queue),
+            game_ms: 0.0,
             fx: SceneFx::default(),
             others: Vec::new(),
             players: Vec::new(),
@@ -1282,7 +1292,7 @@ impl Renderer {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn make_targets(device: &wgpu::Device, config: &wgpu::SurfaceConfiguration, bloom_bgl: &wgpu::BindGroupLayout, post_bgl: &wgpu::BindGroupLayout, ao_bgls: &[wgpu::BindGroupLayout; 2], samp: &wgpu::Sampler, scale: f32, q: &Quality) -> Targets {
+    fn make_targets(device: &wgpu::Device, config: &wgpu::SurfaceConfiguration, bloom_bgl: &wgpu::BindGroupLayout, post_bgl: &wgpu::BindGroupLayout, ao_bgls: &[wgpu::BindGroupLayout; 2], samp: &wgpu::Sampler, scale: f32, q: &Quality, hud_width: u32) -> Targets {
         let rt = wgpu::TextureUsages::RENDER_ATTACHMENT;
         let mk = |label: &str, w: u32, h: u32, samples: u32, format: wgpu::TextureFormat, usage: wgpu::TextureUsages| {
             device
@@ -1315,8 +1325,9 @@ impl Renderer {
             ],
         });
         // the HUD layer is always window-sized
-        let hud_msaa = mk("hud msaa", config.width, config.height, HUD_MSAA, config.format, rt);
-        let hud_tex = mk("hud layer", config.width, config.height, 1, config.format, sampled);
+        let (hud_w, hud_h) = if config.width > hud_width { (hud_width, (config.height as u64 * hud_width as u64 / config.width as u64) as u32) } else { (config.width, config.height) };
+        let hud_msaa = mk("hud msaa", hud_w, hud_h, HUD_MSAA, config.format, rt);
+        let hud_tex = mk("hud layer", hud_w, hud_h, 1, config.format, sampled);
         let bg_hud = bg1(&hud_tex);
         Targets {
             hud_msaa,
@@ -1349,7 +1360,8 @@ impl Renderer {
         self.config.width = w;
         self.config.height = h;
         self.surface.configure(&self.device, &self.config);
-        self.rebuild_targets();
+        // the pixel cap depends on the window's size
+        self.set_preset(self.preset);
     }
 
     /// Out in the void: draw this road (centreline `pts`, headings `dirs`, `half` wide) in space
@@ -1473,7 +1485,7 @@ impl Renderer {
     }
 
     fn rebuild_targets(&mut self) {
-        self.targets = Self::make_targets(&self.device, &self.config, &self.bloom_bgl, &self.post_bgl, &self.ao_bgls, &self.lin_clamp, self.scale, &self.quality);
+        self.targets = Self::make_targets(&self.device, &self.config, &self.bloom_bgl, &self.post_bgl, &self.ao_bgls, &self.lin_clamp, self.scale, &self.quality, self.preset.limits().1);
         if !self.pipes.iter().any(|p| p.samples == self.quality.msaa) {
             self.pipes.push(build_scene_pipes(&self.device, &self.scene_layout, &self.scene_module, self.quality.msaa));
         }
@@ -1502,7 +1514,7 @@ impl Renderer {
     }
     pub fn set_preset(&mut self, p: Preset) {
         self.preset = p;
-        self.quality = p.settings();
+        self.quality = p.settings_for(self.config.width, self.config.height);
         self.scaler.reset(&self.quality);
         self.scale = self.scaler.scale(&self.quality);
         self.rebuild_targets();
@@ -1699,6 +1711,7 @@ impl Renderer {
         if self.last_present.elapsed().as_secs_f32() > 0.5 {
             self.surface.configure(&self.device, &self.config);
         }
+        let asked = Instant::now();
         let frame = match self.surface.get_current_texture() {
             Ok(f) => f,
             Err(wgpu::SurfaceError::OutOfMemory) => panic!("GPU out of memory"),
@@ -1708,9 +1721,12 @@ impl Renderer {
                 return;
             }
         };
+        let wait_ms = asked.elapsed().as_secs_f32() * 1000.0;
         let view = frame.texture.create_view(&Default::default());
+        self.perf.begin(&self.device);
         let cmd = self.record(&view, s, cam);
         self.queue.submit([cmd]);
+        self.perf.end(self.last_present.elapsed().as_secs_f32() * 1000.0, self.game_ms, wait_ms);
         let subopt = frame.suboptimal;
         frame.present();
         self.last_present = Instant::now();
@@ -2238,7 +2254,7 @@ impl Renderer {
             shadow_a: [centre.x, centre.z, f2.x, f2.y],
             shadow_b: [self.damage[0], self.damage[1], ground_y, if fx.nuke.hide_car { 0.0 } else { 0.8 * height_fade }],
             shadow_c: [hw0, hl0, self.tire_r, self.snow],
-            screen: [w, h, if self.srgb { 1.0 } else { 0.0 }, ((1.0 - self.scale) * 1.6).clamp(0.0, 0.8)],
+            screen: [w, h, if self.srgb { 1.0 } else { 0.0 }, if self.preset == Preset::Potato { 0.0 } else { ((1.0 - self.scale) * 1.6).clamp(0.0, 0.8) }],
             amb_up: (overcast(sky.amb_up) + Vec3::new(1.0, 1.1, 1.5) * fx.flash).extend(0.0).to_array(),
             amb_down: overcast(sky.amb_down).extend(0.0).to_array(),
             csm: csm.map(|m| m.to_cols_array_2d()),
@@ -2399,6 +2415,10 @@ impl Renderer {
         self.hud.quality.clear();
         let (qn, pct) = (self.preset.name().to_uppercase(), self.render_percent());
         let _ = std::fmt::Write::write_fmt(&mut self.hud.quality, format_args!("{qn}  {pct}%"));
+        if self.hud.debug {
+            self.hud.perf = self.perf.lines();
+            self.hud.perf.push(format!("{}x{} screen, 3D at {}%   {}", self.config.width, self.config.height, self.render_percent(), self.gpu_name));
+        }
         if self.no_hud {
             self.hud.b.verts.clear();
         } else {
@@ -2459,7 +2479,7 @@ impl Renderer {
                 label: Some("shadow"),
                 color_attachments: &[],
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment { view: &self.shadow_views[self.shadow_px_idx][k], depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.0), store: wgpu::StoreOp::Store }), stencil_ops: None }),
-                timestamp_writes: None,
+                timestamp_writes: self.perf.pass(perf::SHADOWS),
                 occlusion_query_set: None,
             });
             if !self.quality.shadows || (k == 1 && !self.quality.far_shadow) {
@@ -2515,7 +2535,7 @@ impl Renderer {
                 label: Some("mirror"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment { view: &self.mirror_view, resolve_target: None, ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store } })],
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment { view: &self.mirror_depth, depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(0.0), store: wgpu::StoreOp::Discard }), stencil_ops: None }),
-                timestamp_writes: None,
+                timestamp_writes: self.perf.pass(perf::MIRROR),
                 occlusion_query_set: None,
             });
             pass.set_bind_group(0, &self.mirror_bgs[self.shadow_px_idx], &[]);
@@ -2573,7 +2593,7 @@ impl Renderer {
                     None => wgpu::RenderPassColorAttachment { view: &self.targets.hdr, resolve_target: None, ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store } },
                 })],
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment { view: &self.targets.depth, depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(0.0), store: if self.quality.ssao { wgpu::StoreOp::Store } else { wgpu::StoreOp::Discard } }), stencil_ops: None }),
-                timestamp_writes: None,
+                timestamp_writes: self.perf.pass(perf::WORLD),
                 occlusion_query_set: None,
             });
             pass.set_bind_group(0, &self.bind_groups[self.shadow_px_idx], &[]);
@@ -2698,7 +2718,7 @@ impl Renderer {
                     label: Some("ao"),
                     color_attachments: &[Some(wgpu::RenderPassColorAttachment { view, resolve_target: None, ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::WHITE), store: wgpu::StoreOp::Store } })],
                     depth_stencil_attachment: None,
-                    timestamp_writes: None,
+                    timestamp_writes: self.perf.pass(perf::SHADING),
                     occlusion_query_set: None,
                 });
                 pass.set_pipeline(pipe);
@@ -2711,12 +2731,13 @@ impl Renderer {
         }
 
         // ---- bloom: shrink the bright parts step by step, then blur back up
+        let perf = &mut self.perf;
         let mut blit = |view: &wgpu::TextureView, pipe: &wgpu::RenderPipeline, bg: &wgpu::BindGroup, load: wgpu::LoadOp<wgpu::Color>| {
             let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("bloom"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment { view, resolve_target: None, ops: wgpu::Operations { load, store: wgpu::StoreOp::Store } })],
                 depth_stencil_attachment: None,
-                timestamp_writes: None,
+                timestamp_writes: perf.pass(perf::BLOOM),
                 occlusion_query_set: None,
             });
             pass.set_pipeline(pipe);
@@ -2739,7 +2760,7 @@ impl Renderer {
                 label: Some("hud"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment { view: &t.hud_msaa, resolve_target: Some(&t.hud_tex), ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Discard } })],
                 depth_stencil_attachment: None,
-                timestamp_writes: None,
+                timestamp_writes: self.perf.pass(perf::HUD),
                 occlusion_query_set: None,
             });
             pass.set_bind_group(0, &self.bind_groups[self.shadow_px_idx], &[]);
@@ -2755,7 +2776,7 @@ impl Renderer {
                 label: Some("post"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment { view: target, resolve_target: None, ops: wgpu::Operations { load: clear, store: wgpu::StoreOp::Store } })],
                 depth_stencil_attachment: None,
-                timestamp_writes: None,
+                timestamp_writes: self.perf.pass(perf::FINAL),
                 occlusion_query_set: None,
             });
             pass.set_bind_group(0, &self.bind_groups[self.shadow_px_idx], &[]);
@@ -2768,6 +2789,7 @@ impl Renderer {
                 pass.draw(0..3, 0..1);
             }
         }
+        self.perf.resolve(&mut enc);
         enc
     }
 }
