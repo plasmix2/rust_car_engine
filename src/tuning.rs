@@ -87,7 +87,7 @@ mod tests {
 
     #[test]
     fn neutral_setup_changes_nothing_and_steps_move_the_right_way() {
-        let base: CarDef = toml::from_str(include_str!("../assets/cars/rally.toml")).unwrap();
+        let base: CarDef = toml::from_str(include_str!("../assets/cars/silencina.toml")).unwrap();
         let same = apply(&base, &[0; 10]);
         assert_eq!(same.suspension.spring_front, base.suspension.spring_front);
         assert_eq!(same.drivetrain.final_drive, base.drivetrain.final_drive);

@@ -15,8 +15,8 @@ A rally driving game for Windows written in Rust with wgpu. The physics, graphic
   one side, mostly tarmac with gravel stretches, and gravel side roads down to the beaches
 - **Rock Garden**: a suspension test, moguls, whoops, washboard, potholes and loose rocks all the
   way round
-- Garage: five cars to choose from, each with its own paint: the RS Rally hatch, a road coupe, a
-  front-drive hot hatch, a V8 4x4 pickup truck and a desert raid truck
+- One car: the Theoyota Silencina, a tired family minivan, with paint and ride height to set in the
+  garage
 - Stages that look and drive differently: rolling hills, sharp mountain ridges with big drops,
   runs of hairpins, rivers crossed on bridges, and tunnels through the hills on Ridge Sprint,
   Midnight Woods and Frozen Pass
@@ -90,7 +90,7 @@ Install [Rust](https://rustup.rs), then:
 cargo run --release
 ```
 
-To drive a different car: `cargo run --release -- assets/cars/coupe.toml`
+To drive an edited copy of the van: `cargo run --release -- assets/cars/my_van.toml`
 
 | Key | Action |
 |---|---|

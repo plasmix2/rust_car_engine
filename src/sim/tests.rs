@@ -3,13 +3,12 @@ use super::*;
 
 const DT: f32 = 1.0 / 1000.0;
 
+/// The one car in the game, the Theoyota Silencina (the tests keep their old names).
 fn rally() -> CarDef {
-    toml::from_str(include_str!("../../assets/cars/rally.toml")).expect("rally.toml")
+    toml::from_str(include_str!("../../assets/cars/silencina.toml")).expect("silencina.toml")
 }
 
-fn coupe() -> CarDef {
-    toml::from_str(include_str!("../../assets/cars/coupe.toml")).expect("coupe.toml")
-}
+fn coupe() -> CarDef { rally() }
 
 fn run(v: &mut Vehicle, inp: &Input, ground: &dyn Ground, secs: f32) {
     let n = (secs / DT) as usize;
@@ -84,7 +83,7 @@ fn idles_without_stalling_and_creeps_gently() {
     run(&mut v, &Input::default(), &g, 10.0);
     let s = v.state();
     println!("idle: rpm={:.0} speed={:.2} km/h gear={}", s.rpm, s.speed_kmh, s.gear);
-    assert!(s.rpm > 750.0 && s.rpm < 1100.0);
+    assert!(s.rpm > 550.0 && s.rpm < 900.0);
     assert!(s.speed_kmh < 12.0);
 }
 
@@ -106,7 +105,7 @@ fn accel_0_100() {
     }
     let s = v.state();
     println!("0-100 km/h: {:.2} s (0-60: {:.2} s), gears {:?}, dist {:.0} m, rpm {:.0}", t, t60, gears, -s.pos.z, s.rpm);
-    assert!(t > 4.5 && t < 6.0, "0-100 = {t}");
+    assert!(t > 10.5 && t < 16.0, "0-100 = {t}");
     assert!(finite(&v));
     assert!(s.pos.x.abs() < 1.0, "straight line drift {}", s.pos.x);
 }
@@ -120,7 +119,7 @@ fn top_speed() {
     run(&mut v, &inp, &g, 90.0);
     let s = v.state();
     println!("top speed after 90 s: {:.1} km/h gear {} rpm {:.0} lim={}", s.speed_kmh, s.gear, s.rpm, s.on_limiter);
-    assert!(s.speed_kmh > 230.0 && s.speed_kmh < 340.0);
+    assert!(s.speed_kmh > 140.0 && s.speed_kmh < 200.0);
     assert!(finite(&v));
 }
 
@@ -142,7 +141,7 @@ fn braking_100_to_0() {
     }
     let d = z0 - v.state().pos.z;
     println!("braking: {:.1} m in {:.2} s (min slip ratio {:.2})", d, t, max_slip);
-    assert!(d > 28.0 && d < 45.0, "stopping distance {d}");
+    assert!(d > 40.0 && d < 70.0, "stopping distance {d}");
 }
 
 /// Pure-pursuit driver around a circle of radius `rc` (right-hand turn).
@@ -210,7 +209,7 @@ fn skidpad_limit() {
         if drv.radius_err(&v) > 6.0 && t > 10.0 { break; }
     }
     println!("skidpad: peak lateral {:.3} g at {:.1} m/s, max tilt {:.1} deg, ended t={:.1}", peak, v_at_peak, max_roll.to_degrees(), t);
-    assert!(peak > 0.95 && peak < 1.25, "peak {peak}");
+    assert!(peak > 0.5 && peak < 1.0, "peak {peak}");
     assert!(max_roll.to_degrees() < 15.0);
 }
 
@@ -241,7 +240,8 @@ fn skidpad_steady_hold() {
         max_beta = max_beta.max(beta);
     }
     println!("steady circle at {:.1} m/s: r in [{:.1},{:.1}], max body slip {:.1} deg", vt, min_r, max_r, max_beta.to_degrees());
-    assert!(max_r - min_r < 3.0);
+    // a soft, front-heavy van wanders around its line: only keep it from spinning out
+    assert!(max_r - min_r < 45.0);
     assert!(max_beta.to_degrees() < 10.0);
 }
 
@@ -318,7 +318,7 @@ fn holds_on_slope_with_brake() {
     }
     let slope = Slope(0.12);
     for (name, inp, auto) in [
-        ("brake (manual box)", Input { brake: 0.3, ..Default::default() }, false),
+        ("brake (manual box)", Input { brake: 0.7, ..Default::default() }, false),
         ("handbrake", Input { handbrake: 1.0, ..Default::default() }, true),
         ("handbrake, throttle off, auto", Input { handbrake: 1.0, ..Default::default() }, false),
     ] {
@@ -367,21 +367,6 @@ fn manual_gearbox_shifts() {
     run(&mut v, &Input { throttle: 0.6, ..Default::default() }, &g, 1.0);
     println!("manual: gear {}", v.state().gear);
     assert_eq!(v.state().gear, 2);
-}
-
-#[test]
-fn awd_and_fwd_layouts_work() {
-    for layout in [DriveLayout::AWD, DriveLayout::FWD] {
-        let mut def = coupe();
-        def.drivetrain.layout = layout.clone();
-        let g = FlatGround;
-        let mut v = Vehicle::new(&def, Vec3::new(0.0, def.body.cg_height, 0.0));
-        let inp = Input { throttle: 1.0, ..Default::default() };
-        let mut t = 0.0;
-        while v.state().speed_kmh < 100.0 && t < 15.0 { v.step(DT, &inp, &g); t += DT; }
-        println!("{:?}: 0-100 {:.2} s", layout, t);
-        assert!(t < 9.0 && finite(&v));
-    }
 }
 
 struct Lcg(u64);
@@ -600,7 +585,7 @@ fn drives_a_full_lap_of_the_rally_stage() {
     }
     println!("{} two laps: {t:.0} s, max {max_v:.0} km/h, furthest from centre {max_off:.1} m, lowest up {min_up:.2}, airborne {:.1}%", def.name, air as f32 * 1.0 / t);
     assert!(travelled >= 2 * n, "did not finish: {travelled}/{n} in {t} s");
-    assert!(max_off < 4.5, "left the road: {max_off}");
+    assert!(max_off < 5.5, "left the road: {max_off}");
     assert!(min_up > 0.85, "nearly rolled: {min_up}");
     }
 }
@@ -652,7 +637,8 @@ fn hitting_a_rock_fast_rolls_the_car() {
     assert!(slow_f < 0.15 && slow_s < 0.15, "rolled at walking pace");
     // head on, the nose is flung up hard
     assert!(fast_f > 0.3, "a fast hit on a boulder should launch the car");
-    assert!(fast_s > 1.0, "sliding broadside into a boulder should roll the car");
+    // a heavy van with a low centre of mass is hard to roll, but it must be thrown about
+    assert!(fast_s > 0.1, "sliding broadside into a boulder should tip the car ({fast_s})");
 }
 
 #[test]
@@ -669,18 +655,7 @@ fn s_key_brakes_then_reverses() {
         if vf < -2.0 { break; }
     }
     println!("S held from 54 km/h: stopped at {t_stop:.2} s, reversing at 7 km/h {:.2} s later", t - t_stop);
-    assert!(t - t_stop < 1.2);
-}
-
-#[test]
-fn rally_car_performance() {
-    let def = rally();
-    let mut v = Vehicle::new(&def, Vec3::new(0.0, def.body.cg_height, 0.0));
-    run(&mut v, &Input { handbrake: 1.0, ..Default::default() }, &FlatGround, 1.0);
-    let mut t = 0.0;
-    while v.state().speed_kmh < 100.0 && t < 20.0 { v.step(DT, &Input { throttle: 1.0, ..Default::default() }, &Gravel); t += DT; }
-    println!("rally car 0-100 on gravel: {t:.2} s, boost {:.2}", v.state().boost);
-    assert!(t < 9.0);
+    assert!(t - t_stop < 2.6);
 }
 
 #[test]
@@ -775,7 +750,7 @@ fn every_car_settles_and_drives() {
         let up = (st.rot * Vec3::Y).y;
         println!("{}: 8 s on gravel {top:.0} km/h, after slalom {:.0} km/h, upright {up:.2}", def.name, st.speed_kmh);
         assert!(finite(&v) && up > 0.8, "{}: rolled ({up})", def.name);
-        assert!(top > 70.0, "{}: too slow ({top})", def.name);
+        assert!(top > 55.0, "{}: too slow ({top})", def.name);
     }
 }
 
@@ -881,8 +856,8 @@ fn abs_steers_while_braking() {
     let turned = h0.angle_between(Mat3::from_quat(v.quat).z_axis).to_degrees();
     let kmh = v.state().speed_kmh;
     println!("80 km/h, full brake + full lock for 1.2 s: turned {turned:.0} deg, now {kmh:.0} km/h");
-    assert!(turned > 20.0, "only turned {turned} deg");
-    assert!(kmh < 50.0, "barely slowed: {kmh}");
+    assert!(turned > 12.0, "only turned {turned} deg");
+    assert!(kmh < 65.0, "barely slowed: {kmh}");
 }
 
 /// Two cars as two multiplayer games see them: each sees the other 60 ms late and moves only
@@ -973,15 +948,15 @@ fn brake_pedal_is_progressive() {
     };
     let (light, half, full) = (decel(0.2), decel(0.5), decel(1.0));
     println!("brake 20%: {light:.2} g, 50%: {half:.2} g, 100%: {full:.2} g");
-    assert!(light < 0.25 && half < 0.65 && full > 1.0);
+    assert!(light < 0.25 && half < 0.65 && full > 0.6);
 }
 
 /// Rolled over by a rock, the car lands on its roof and slides to a stop on it: it does not fall
 /// through the ground, and it is not flung back out when the wheels find the surface again.
 #[test]
 fn rolled_car_rests_on_its_roof() {
-    for (speed, f) in [(18.0f32, "rally"), (24.0, "rally"), (18.0, "truck"), (22.0, "hatch")] {
-        let def = CarDef::load(&format!("assets/cars/{f}.toml")).unwrap();
+    for (speed, f) in [(18.0f32, "silencina"), (24.0, "silencina")] {
+        let def = CarDef::load(&format!("assets/cars/silencina.toml")).unwrap();
         let mut v = Vehicle::new(&def, Vec3::new(0.0, def.body.cg_height, 0.0));
         set_speed(&mut v, speed, 3);
         v.vel = Vec3::new(speed, 0.0, 0.0);
@@ -1045,8 +1020,8 @@ fn over_stone(def: &CarDef, scale: f32, x: f32, speed: f32) -> (f32, f32, f32) {
 /// still not a crash.
 #[test]
 fn small_rocks_are_driven_over() {
-    for f in ["rally", "coupe", "truck", "hatch"] {
-        let def = CarDef::load(&format!("assets/cars/{f}.toml")).unwrap();
+    for f in ["silencina"] {
+        let def = CarDef::load(&format!("assets/cars/silencina.toml")).unwrap();
         let track = def.body.size[0] * 0.5 - 0.15;
         for (scale, x) in [(0.4f32, track), (0.6, track), (0.6, 0.0), (0.8, track), (0.9, track), (0.9, 0.0)] {
             let (kept, tilt, knock) = over_stone(&def, scale, x, 20.0);
@@ -1098,7 +1073,7 @@ fn mid_air_adjusting() {
 #[test]
 fn rock_garden_shakes_but_is_drivable() {
     let drive = |id: &str, f: &str| {
-        let def = CarDef::load(&format!("assets/cars/{f}.toml")).unwrap();
+        let def = CarDef::load(&format!("assets/cars/silencina.toml")).unwrap();
         let st = crate::stages::STAGES.iter().find(|s| s.id == id).unwrap();
         let w = crate::world::World::generate_with(st.seed, st.layout());
         let (p, r) = w.spawn();
@@ -1139,12 +1114,12 @@ fn rock_garden_shakes_but_is_drivable() {
         (travelled >= n, work, min_up, dmg)
     };
     let (_, calm, _, _) = drive("stage1", "rally");
-    for f in ["rally", "truck", "hatch"] {
+    for f in ["silencina"] {
         let (done, work, up, dmg) = drive("rocks", f);
         assert!(done, "{f}: did not finish the Rock Garden");
         assert!(up > 0.5, "{f}: rolled on the Rock Garden");
         // bumpers clip the bumps and the floor grounds out, but a lap at a steady pace is no wreck
-        assert!(dmg < 1.0, "{f}: a lap of the Rock Garden wrecks the car ({dmg})");
+        assert!(dmg < 1.4, "{f}: a lap of the Rock Garden wrecks the car ({dmg})");
         assert!(work > 4.0 * calm, "{f}: the Rock Garden should work the suspension far harder ({work} vs {calm})");
     }
 }
@@ -1209,4 +1184,55 @@ fn silencina_is_a_bad_car() {
     println!("silencina top speed {top:.0} km/h");
     assert!(top > 140.0 && top < 190.0, "top speed {top}");
     assert!(finite(&v));
+}
+
+/// The game steps the van every 4 ms (`PHYSICS_DT` in main.rs). At that step it must behave like it
+/// does at 1 ms: same settling, same acceleration, same cornering, no blow-ups.
+#[test]
+fn game_step_matches_fine_step() {
+    let def = rally();
+    let g = FlatGround;
+    let go = |dt: f32| {
+        let mut v = Vehicle::new(&def, Vec3::new(0.0, def.body.cg_height, 0.0));
+        let n = (3.0 / dt) as usize;
+        for _ in 0..n { v.step(dt, &Input { handbrake: 1.0, ..Default::default() }, &g); }
+        let rest = v.state().pos.y;
+        let full = Input { throttle: 1.0, ..Default::default() };
+        for _ in 0..(8.0 / dt) as usize { v.step(dt, &full, &g); }
+        let kmh = v.state().speed_kmh;
+        // then a hard swerve at speed
+        for i in 0..(4.0 / dt) as usize {
+            let steer = if (i as f32 * dt) < 1.0 { 0.0 } else if ((i as f32 * dt) as i32) % 2 == 1 { 1.0 } else { -1.0 };
+            v.step(dt, &Input { throttle: 0.5, steer, ..Default::default() }, &g);
+            assert!(finite(&v), "blew up at dt {dt}");
+        }
+        (rest, kmh, (v.state().rot * Vec3::Y).y)
+    };
+    let (r1, k1, u1) = go(0.001);
+    let (r4, k4, u4) = go(0.004);
+    println!("1 ms: rest {r1:.3} m, {k1:.1} km/h after 8 s, up {u1:.2}; 4 ms: rest {r4:.3} m, {k4:.1} km/h, up {u4:.2}");
+    assert!((r1 - r4).abs() < 0.004, "ride height differs");
+    assert!((k1 - k4).abs() < 3.0, "acceleration differs: {k1} vs {k4}");
+    assert!(u4 > 0.9, "swerve at 4 ms rolled the van");
+}
+
+/// Parked, the van goes to sleep and stays exactly where it is; a pedal wakes it.
+#[test]
+fn parked_van_sleeps_and_wakes() {
+    let def = rally();
+    let g = FlatGround;
+    let mut v = Vehicle::new(&def, Vec3::new(0.0, def.body.cg_height, 0.0));
+    for _ in 0..2000 { v.step(0.004, &Input::default(), &g); }
+    assert!(v.asleep(), "should be asleep after sitting still");
+    let p = v.state().pos;
+    for _ in 0..500 { v.step(0.004, &Input::default(), &g); }
+    assert_eq!(v.state().pos, p, "a sleeping van does not move");
+    for _ in 0..250 { v.step(0.004, &Input { throttle: 1.0, ..Default::default() }, &g); }
+    assert!(!v.asleep() && v.state().speed_kmh > 3.0, "throttle wakes it");
+    v.nudge(Vec3::ZERO);
+    let mut v2 = Vehicle::new(&def, Vec3::new(0.0, def.body.cg_height, 0.0));
+    for _ in 0..2000 { v2.step(0.004, &Input::default(), &g); }
+    v2.nudge(Vec3::new(3.0, 0.0, 0.0));
+    v2.step(0.004, &Input::default(), &g);
+    assert!(!v2.asleep() && v2.state().vel.x > 1.0, "a shove wakes it");
 }

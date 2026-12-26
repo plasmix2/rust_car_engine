@@ -1,4 +1,4 @@
-//! Audible tour of the game's sounds: `cargo run --release --example audio_demo [rally|coupe]`
+//! Audible tour of the game's sounds: `cargo run --release --example audio_demo [silencina]`
 #![allow(dead_code)]
 #[path = "../src/audio.rs"]
 mod audio;
@@ -11,7 +11,7 @@ use common::{Env, Sfx, VehicleState};
 use std::time::{Duration, Instant};
 
 fn main() {
-    let name = std::env::args().nth(1).unwrap_or_else(|| "rally".into());
+    let name = std::env::args().nth(1).unwrap_or_else(|| "silencina".into());
     let car = car_def::CarDef::load(&format!("{}/assets/cars/{name}.toml", env!("CARGO_MANIFEST_DIR"))).expect("load car");
     let Some(mut a) = audio::AudioEngine::new(&car) else {
         eprintln!("no audio device");

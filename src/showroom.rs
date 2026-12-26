@@ -180,7 +180,7 @@ mod tests {
 
     #[test]
     fn ride_height_shows_on_the_show_car() {
-        let base: CarDef = toml::from_str(include_str!("../assets/cars/rally.toml")).unwrap();
+        let base: CarDef = toml::from_str(include_str!("../assets/cars/silencina.toml")).unwrap();
         let mut steps = [0i8; 10];
         let low = Showroom::new(&crate::tuning::apply(&base, &{ steps[4] = -5; steps })).state().pos.y;
         let high = Showroom::new(&crate::tuning::apply(&base, &{ steps[4] = 5; steps })).state().pos.y;
