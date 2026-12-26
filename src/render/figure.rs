@@ -1,21 +1,32 @@
-//! The person you play on foot: a small blocky figure built from four meshes (body, leg, arm)
-//! and posed with instances, so the walk cycle costs nothing but five matrices.
-//! Origin at the feet, facing -z, 1.78 m tall.
-use super::geom::{Instance, M_PROP, MeshBuilder};
+//! Theo, the person you play on foot. The body is skinned on the CPU from a baked file
+//! (assets/characters/theo.bin, made by tools/make_theo.py); hair and face, hood, shoes and
+//! phone are rigid pieces that each follow one bone. Origin at the feet, facing -z.
+use super::geom::{Instance, M_PROP, MeshBuilder, Vertex};
 use glam::{Mat4, Quat, Vec3};
 
-const SKIN: [f32; 3] = [0.72, 0.52, 0.40];
-const HAIR: [f32; 3] = [0.10, 0.07, 0.05];
-const JACKET: [f32; 3] = [0.78, 0.46, 0.12];
-const JEANS: [f32; 3] = [0.14, 0.18, 0.28];
-const BOOT: [f32; 3] = [0.07, 0.06, 0.06];
+const DATA: &[u8] = include_bytes!("../../assets/characters/theo.bin");
 
-const HIP_Y: f32 = 0.88;
-const SHOULDER_Y: f32 = 1.47;
-const HIP_X: f32 = 0.11;
-const SHOULDER_X: f32 = 0.29;
+const HIPS: usize = 0;
+const SPINE: usize = 1;
+const CHEST: usize = 2;
+const NECK: usize = 3;
+const HEAD: usize = 4;
+const UPPER_L: usize = 6;
+const FORE_L: usize = 7;
+const HAND_L: usize = 8;
+const UPPER_R: usize = 10;
+const FORE_R: usize = 11;
+const HAND_R: usize = 12;
+const THIGH_L: usize = 13;
+const SHIN_L: usize = 14;
+const FOOT_L: usize = 15;
+const THIGH_R: usize = 16;
+const SHIN_R: usize = 17;
+const FOOT_R: usize = 18;
+pub const BONES: usize = 19;
+const PARENT: [usize; BONES] = [0, 0, 1, 2, 3, 2, 5, 6, 7, 2, 9, 10, 11, 0, 13, 14, 0, 16, 17];
 
-/// Where the figure stands and how it moves; the renderer turns it into instances.
+/// Where the figure stands and how it moves; the renderer turns it into a posed mesh.
 #[derive(Clone, Copy, Debug)]
 pub struct Pose {
     pub pos: Vec3,
@@ -23,58 +34,204 @@ pub struct Pose {
     pub yaw: f32,
     /// walk cycle phase, radians
     pub stride: f32,
-    /// ground speed, m/s (scales the swing)
+    /// ground speed, m/s
     pub speed: f32,
+    pub grounded: bool,
+    /// seconds spent standing still
+    pub idle: f32,
 }
 
-pub fn build_body() -> MeshBuilder {
-    let mut m = MeshBuilder::default();
-    let id = Quat::IDENTITY;
-    // pelvis and torso
-    m.add_box(Vec3::new(0.0, 0.93, 0.0), Vec3::new(0.19, 0.10, 0.11), id, JEANS, M_PROP);
-    m.add_box(Vec3::new(0.0, 1.27, 0.0), Vec3::new(0.22, 0.24, 0.125), id, JACKET, M_PROP);
-    // collar band, neck, head, hair
-    m.add_box(Vec3::new(0.0, 1.52, 0.0), Vec3::new(0.14, 0.03, 0.10), id, JACKET, M_PROP);
-    m.add_box(Vec3::new(0.0, 1.57, 0.0), Vec3::new(0.05, 0.05, 0.05), id, SKIN, M_PROP);
-    m.add_box(Vec3::new(0.0, 1.69, 0.0), Vec3::new(0.095, 0.115, 0.105), id, SKIN, M_PROP);
-    m.add_box(Vec3::new(0.0, 1.76, 0.015), Vec3::new(0.10, 0.045, 0.115), id, HAIR, M_PROP);
-    m.add_box(Vec3::new(0.0, 1.69, 0.085), Vec3::new(0.10, 0.12, 0.03), id, HAIR, M_PROP);
-    m
+struct SkinVert {
+    pos: Vec3,
+    nrm: Vec3,
+    col: [f32; 3],
+    bone: [u8; 4],
+    weight: [f32; 4],
 }
 
-/// One leg, hanging from the hip (origin at the hip joint).
-pub fn build_leg() -> MeshBuilder {
-    let mut m = MeshBuilder::default();
-    let id = Quat::IDENTITY;
-    m.add_box(Vec3::new(0.0, -0.40, 0.0), Vec3::new(0.085, 0.40, 0.095), id, JEANS, M_PROP);
-    m.add_box(Vec3::new(0.0, -0.84, -0.04), Vec3::new(0.09, 0.04, 0.15), id, BOOT, M_PROP);
-    m
+pub struct Figure {
+    skin: Vec<SkinVert>,
+    pub indices: Vec<u32>,
+    rest: [Vec3; BONES],
+    /// rigid pieces and the bone each follows
+    pub parts: Vec<(usize, MeshBuilder)>,
 }
 
-/// One arm, hanging from the shoulder (origin at the shoulder joint).
-pub fn build_arm() -> MeshBuilder {
-    let mut m = MeshBuilder::default();
-    let id = Quat::IDENTITY;
-    m.add_box(Vec3::new(0.0, -0.22, 0.0), Vec3::new(0.06, 0.24, 0.065), id, JACKET, M_PROP);
-    m.add_box(Vec3::new(0.0, -0.53, 0.0), Vec3::new(0.05, 0.065, 0.055), id, SKIN, M_PROP);
-    m
+struct Reader<'a>(&'a [u8]);
+impl<'a> Reader<'a> {
+    fn take(&mut self, n: usize) -> &'a [u8] {
+        let (a, b) = self.0.split_at(n);
+        self.0 = b;
+        a
+    }
+    fn u32(&mut self) -> usize {
+        u32::from_le_bytes(self.take(4).try_into().unwrap()) as usize
+    }
+    fn vec3(&mut self) -> Vec3 {
+        let b = self.take(12);
+        Vec3::from_array(std::array::from_fn(|i| f32::from_le_bytes(b[i * 4..i * 4 + 4].try_into().unwrap())))
+    }
+    /// position, normal, colour
+    fn vertex(&mut self) -> (Vec3, Vec3, [f32; 3]) {
+        let p = self.vec3();
+        let n = self.take(4);
+        let c = self.take(4);
+        let n = Vec3::new(n[0] as i8 as f32, n[1] as i8 as f32, n[2] as i8 as f32) / 127.0;
+        // colours are stored square-root coded
+        (p, n, std::array::from_fn(|i| (c[i] as f32 / 255.0).powi(2)))
+    }
 }
 
-/// Instances: 0 body, 1-2 legs (left, right), 3-4 arms (left, right).
-pub fn instances(p: &Pose) -> [Instance; 5] {
-    let base = Mat4::from_translation(p.pos) * Mat4::from_rotation_y(p.yaw);
-    let swing = (p.speed * 0.17).min(0.85) * p.stride.sin();
-    // a slight bob and lean when moving
-    let moving = (p.speed * 0.4).min(1.0);
-    let bob = (p.stride * 2.0).cos().abs() * 0.025 * moving;
-    let whole = base * Mat4::from_translation(Vec3::new(0.0, bob, 0.0)) * Mat4::from_rotation_x(-0.06 * moving);
-    let tint = [1.0, 1.0, 1.0, -1.0];
-    let limb = |x: f32, y: f32, a: f32| Instance::new(base * Mat4::from_translation(Vec3::new(x, y + bob, 0.0)) * Mat4::from_rotation_x(a), tint);
-    [
-        Instance::new(whole, tint),
-        limb(-HIP_X, HIP_Y, swing),
-        limb(HIP_X, HIP_Y, -swing),
-        limb(-SHOULDER_X, SHOULDER_Y, -swing * 0.9),
-        limb(SHOULDER_X, SHOULDER_Y, swing * 0.9),
-    ]
+impl Figure {
+    pub fn load() -> Figure {
+        let mut r = Reader(DATA);
+        assert_eq!(r.take(8), b"THEO1\0\0\0");
+        assert_eq!(r.u32(), BONES);
+        let rest = std::array::from_fn(|_| r.vec3());
+        let (nv, ni) = (r.u32(), r.u32());
+        let skin = (0..nv)
+            .map(|_| {
+                let (pos, nrm, col) = r.vertex();
+                let bone = r.take(4).try_into().unwrap();
+                let w = r.take(4);
+                SkinVert { pos, nrm, col, bone, weight: std::array::from_fn(|i| w[i] as f32 / 255.0) }
+            })
+            .collect();
+        let indices = (0..ni).map(|_| r.u32() as u32).collect();
+        let parts = (0..r.u32())
+            .map(|_| {
+                let (bone, nv, ni) = (r.u32(), r.u32(), r.u32());
+                let mut m = MeshBuilder::default();
+                m.verts = (0..nv)
+                    .map(|_| {
+                        let (p, n, c) = r.vertex();
+                        Vertex { pos: p.to_array(), nrm: n.to_array(), col: [c[0], c[1], c[2], M_PROP] }
+                    })
+                    .collect();
+                m.idx = (0..ni).map(|_| r.u32() as u32).collect();
+                (bone, m)
+            })
+            .collect();
+        Figure { skin, indices, rest, parts }
+    }
+
+    /// Bone matrices in the figure's own space (feet at the origin), taking rest positions
+    /// to posed ones.
+    pub fn pose(&self, p: &Pose) -> [Mat4; BONES] {
+        let moving = (p.speed / 1.2).clamp(0.0, 1.0);
+        let run = ((p.speed - 2.6) / 2.4).clamp(0.0, 1.0);
+        let t = p.stride;
+        let mix = |a: f32, b: f32| a + (b - a) * run;
+        let rx = Quat::from_rotation_x;
+        let ry = Quat::from_rotation_y;
+        let rz = Quat::from_rotation_z;
+        let mut q = [Quat::IDENTITY; BONES];
+        // standing: breathe, and after a while take the phone out and look at it
+        let breath = (p.idle * 1.7).sin();
+        let cycle = p.idle % 16.0;
+        let ease = |a: f32, b: f32, x: f32| {
+            let t = ((x - a) / (b - a)).clamp(0.0, 1.0);
+            t * t * (3.0 - 2.0 * t)
+        };
+        let phone = if p.grounded && moving < 0.05 { ease(5.0, 6.2, cycle) * (1.0 - ease(12.5, 13.7, cycle)) } else { 0.0 };
+
+        // legs: swing from the hip, the knee bends as the foot comes forward
+        for (thigh, shin, foot, ph) in [(THIGH_L, SHIN_L, FOOT_L, 0.0), (THIGH_R, SHIN_R, FOOT_R, std::f32::consts::PI)] {
+            let a = t + ph;
+            let hip = mix(0.42, 0.68) * a.sin() * moving + run * 0.18;
+            let swing = a.cos().max(0.0);
+            let knee = (mix(1.05, 1.75) * swing * swing + mix(0.08, 0.35) + 0.12 * (-a.sin()).max(0.0)) * moving;
+            let (hip, knee) = if p.grounded { (hip, knee) } else if thigh == THIGH_L { (0.75, 1.25) } else { (0.25, 0.85) };
+            q[thigh] = rx(hip);
+            q[shin] = rx(-knee);
+            // keep the sole near level, with a heel strike and a push off
+            q[foot] = rx(-(hip - knee) * 0.85 + 0.25 * a.cos() * a.sin().max(0.0) * moving);
+        }
+        let lean = -(mix(0.05, 0.24)) * moving;
+        q[HIPS] = ry(0.09 * t.sin() * moving) * rx(lean * 0.4);
+        q[SPINE] = rx(lean * 0.35 + 0.008 * breath) * ry(-0.09 * t.sin() * moving);
+        q[CHEST] = rx(lean * 0.25 + 0.014 * breath) * ry(-0.11 * t.sin() * moving);
+        q[NECK] = rx(-lean * 0.5 - phone * 0.22);
+        q[HEAD] = rx(-lean * 0.3 - phone * 0.3) * ry(0.12 * (p.idle * 0.37).sin() * (1.0 - moving) * (1.0 - phone));
+
+        // arms: bring them down from the rest pose, then swing against the legs
+        for (upper, fore, hand, side, ph) in [(UPPER_L, FORE_L, HAND_L, -1.0f32, std::f32::consts::PI), (UPPER_R, FORE_R, HAND_R, 1.0, 0.0)] {
+            let dir = (self.rest[fore] - self.rest[upper]).normalize();
+            let down = Quat::from_rotation_arc(dir, Vec3::new(side * 0.13, -1.0, 0.02).normalize());
+            let swing = mix(0.40, 0.75) * (t + ph).sin() * moving;
+            let flex = mix(0.28, 1.45) * moving + 0.12 + 0.2 * (t + ph).sin().max(0.0) * moving;
+            let air = if p.grounded { 0.0 } else { 0.55 };
+            q[upper] = rz(side * air) * rx(swing - run * 0.1) * down;
+            q[fore] = rx(flex);
+            if upper == UPPER_R && phone > 0.0 {
+                q[upper] = q[upper].slerp(rz(-0.04) * rx(0.34) * down, phone);
+                q[fore] = q[fore].slerp(ry(0.45) * rx(1.45), phone);
+            }
+            q[hand] = Quat::IDENTITY;
+        }
+
+        let mut world = [Mat4::IDENTITY; BONES];
+        for b in 0..BONES {
+            let at = if b == 0 { self.rest[0] } else { self.rest[b] - self.rest[PARENT[b]] };
+            let local = Mat4::from_rotation_translation(q[b], at);
+            world[b] = if b == 0 { local } else { world[PARENT[b]] * local };
+        }
+        let mut m: [Mat4; BONES] = std::array::from_fn(|b| world[b] * Mat4::from_translation(-self.rest[b]));
+        // plant the lower foot on the ground, whatever the legs are doing
+        let low = [FOOT_L, FOOT_R].map(|f| world[f].w_axis.y - self.rest[f].y);
+        let flight = run * (p.stride * 2.0).cos().max(0.0) * 0.05 * moving;
+        let lift = Mat4::from_translation(Vec3::Y * (-low[0].min(low[1]) + 0.03 + flight));
+        for x in m.iter_mut() {
+            *x = lift * *x;
+        }
+        m
+    }
+
+    /// The posed skin, in the figure's own space.
+    pub fn skin(&self, m: &[Mat4; BONES], out: &mut Vec<Vertex>) {
+        out.clear();
+        out.extend(self.skin.iter().map(|v| {
+            let mut mat = m[v.bone[0] as usize] * v.weight[0];
+            for k in 1..4 {
+                if v.weight[k] > 0.0 {
+                    mat += m[v.bone[k] as usize] * v.weight[k];
+                }
+            }
+            Vertex { pos: mat.transform_point3(v.pos).to_array(), nrm: mat.transform_vector3(v.nrm).normalize_or_zero().to_array(), col: [v.col[0], v.col[1], v.col[2], M_PROP] }
+        }));
+    }
+
+    pub fn vertex_count(&self) -> usize {
+        self.skin.len()
+    }
+
+    /// Instance 0 places the skin; the rest place the rigid parts, in order.
+    pub fn instances(&self, p: &Pose, m: &[Mat4; BONES]) -> Vec<Instance> {
+        let base = Mat4::from_translation(p.pos) * Mat4::from_rotation_y(p.yaw);
+        let tint = [1.0, 1.0, 1.0, -1.0];
+        std::iter::once(Instance::new(base, tint)).chain(self.parts.iter().map(|(b, _)| Instance::new(base * m[*b], tint))).collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn theo_stands_six_foot_one_on_the_ground() {
+        let f = Figure::load();
+        let pose = Pose { pos: Vec3::ZERO, yaw: 0.0, stride: 0.0, speed: 0.0, grounded: true, idle: 0.0 };
+        let m = f.pose(&pose);
+        let mut v = Vec::new();
+        f.skin(&m, &mut v);
+        let mut top = v.iter().map(|v| v.pos[1]).fold(0.0, f32::max);
+        for (b, part) in &f.parts {
+            top = part.verts.iter().map(|v| m[*b].transform_point3(Vec3::from(v.pos)).y).fold(top, f32::max);
+        }
+        // hair stands a few centimetres over the skull
+        assert!((1.83..1.95).contains(&top), "{top}");
+        for p in &v {
+            assert!(p.pos[1] > -0.08 && p.pos[0].abs() < 0.6, "{:?}", p.pos);
+        }
+    }
 }
