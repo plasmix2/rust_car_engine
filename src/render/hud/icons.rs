@@ -64,6 +64,11 @@ const EXIT: &[Part] = &[
     (Path("M11 3 H4 V21 H11"), Still, false),
     (Path("M9 12 H20 M16 7.5 L20.5 12 L16 16.5"), Slide(2.5, 0.9), true),
 ];
+const PARCEL: &[Part] = &[
+    (Path("M3 8 L12 3 L21 8 V17 L12 22 L3 17 Z"), Still, false),
+    (Path("M3 8 L12 13 L21 8 M12 13 V22"), Still, false),
+    (Path("M7.5 5.5 L16.5 10.5 V14"), Still, true),
+];
 const KEYS: &[Part] = &[(Path("M3 6 H21 V18 H3 Z M7 10 H8 M11.5 10 H12.5 M16 10 H17 M8 14 H16"), Still, false)];
 
 /// Icon ids match `Tile::icon`.
@@ -76,6 +81,7 @@ fn parts(icon: u8) -> &'static [Part] {
         4 => EXIT,
         5 => CAR,
         6 => FLAG,
+        8 => PARCEL,
         _ => PEOPLE,
     }
 }
@@ -219,7 +225,7 @@ pub fn draw(b: &mut HudBuilder, id: u8, cx: f32, cy: f32, size: f32, col: Col, a
 mod tests {
     #[test]
     fn every_icon_parses_inside_its_box() {
-        for id in 0..8 {
+        for id in 0..9 {
             for &(shape, ..) in super::parts(id) {
                 let lines = super::flatten(shape);
                 assert!(!lines.is_empty());

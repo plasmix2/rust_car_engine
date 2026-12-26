@@ -1,4 +1,4 @@
-//! HUD: crisp text from per-size glyph bitmaps (Barlow via fontdue, snapped to whole pixels),
+//! HUD: crisp text from per-size glyph bitmaps (Fredoka and Lilita One via fontdue, snapped to whole pixels),
 //! anti-aliased vector widgets, tachometer, speed read-out, minimap, menus, overlays.
 //! Everything is emitted as one triangle list (`HudBuilder::verts`) sampled against one R8 atlas.
 //! The HUD is drawn 4x multisampled into its own layer at window resolution, so it stays sharp
@@ -20,8 +20,8 @@ mod icons;
 mod mapui;
 pub use mapui::MapFrame;
 
-const REGULAR: &[u8] = include_bytes!("../../assets/fonts/Barlow-Medium.ttf");
-const BOLD: &[u8] = include_bytes!("../../assets/fonts/BarlowCondensed-ExtraBold.ttf");
+const REGULAR: &[u8] = include_bytes!("../../assets/fonts/Fredoka-Medium.ttf");
+const BOLD: &[u8] = include_bytes!("../../assets/fonts/LilitaOne-Regular.ttf");
 pub const ATLAS_W: u32 = 2048;
 pub const ATLAS_H: u32 = 1024;
 
@@ -294,7 +294,7 @@ impl HudBuilder {
 
     fn pick(px: f32, bold: f32) -> (u16, u8) {
         let heavy = bold >= 0.045;
-        ((if heavy { px * 1.12 } else { px }).round().max(5.0) as u16, heavy as u8)
+        ((if heavy { px * 1.04 } else { px }).round().max(5.0) as u16, heavy as u8)
     }
     fn adv_of(&self, ch: char, sz: u16, f: u8, mono: bool) -> f32 {
         self.text.advance(if mono && ch.is_ascii_digit() { '0' } else { ch }, sz, f)
@@ -317,7 +317,7 @@ impl HudBuilder {
             Align::Right => x - w,
         };
         let base = (yc + 0.5 * self.text.cap * sz as f32).round();
-        let slant = self.slant;
+        let slant = self.slant * 0.0;
         for ch in s.chars() {
             let adv = self.adv_of(ch, sz, f, mono);
             if let Some(g) = self.text.glyph(ch, sz, f) {
@@ -339,12 +339,17 @@ impl HudBuilder {
 
 // ---------------------------------------------------------------------------------------------
 
-const ACC: Col = [1.0, 0.82, 0.08, 1.0];
+const ACC: Col = [1.0, 0.84, 0.16, 1.0];
 const AMBER: Col = [1.0, 0.66, 0.12, 1.0];
 const RED: Col = [1.0, 0.17, 0.12, 1.0];
-const GREEN: Col = [0.25, 0.95, 0.45, 1.0];
-const TEXT: Col = [0.95, 0.97, 1.0, 1.0];
-const DIM: Col = [0.60, 0.67, 0.78, 1.0];
+const GREEN: Col = [0.30, 0.88, 0.48, 1.0];
+const TEXT: Col = [1.0, 0.97, 0.90, 1.0];
+const DIM: Col = [0.74, 0.72, 0.86, 1.0];
+/// dark plum ink for outlines and hard shadows
+const INK: Col = [0.13, 0.08, 0.20, 1.0];
+const CREAM: Col = [1.0, 0.95, 0.84, 1.0];
+const CORAL: Col = [1.0, 0.40, 0.36, 1.0];
+const SKY: Col = [0.22, 0.70, 1.0, 1.0];
 const WHITE_TIP: Col = [1.0, 1.0, 1.0, 0.95];
 const G_TRAIL: usize = 40;
 
@@ -573,11 +578,26 @@ fn st(b: &mut HudBuilder, x: f32, y: f32, px: f32, s: &str, col: Col, al: Align,
     b.text(x + o, y + o, px, s, [0.0, 0.0, 0.0, 0.50 * col[3]], al, mono, bold);
     b.text(x, y, px, s, col, al, mono, bold);
 }
-/// Italic bold text, the house style.
-fn it(b: &mut HudBuilder, x: f32, y: f32, px: f32, s: &str, col: Col, al: Align, mono: bool, u: f32) {
-    b.slant = 0.21;
-    st(b, x, y, px, s, col, al, mono, 0.08, u);
-    b.slant = 0.0;
+/// Headings, the house style: chunky letters with a dark sticker outline and a hard drop shadow.
+fn it(b: &mut HudBuilder, x: f32, y: f32, px: f32, s: &str, col: Col, al: Align, mono: bool, _u: f32) {
+    let o = (px * 0.06).clamp(1.5, 9.0);
+    let ink = alpha(INK, col[3]);
+    b.text(x, y + o * 2.0, px, s, alpha(INK, 0.55 * col[3]), al, mono, 0.08);
+    for k in 0..8 {
+        let (sn, cs) = (k as f32 * std::f32::consts::FRAC_PI_4).sin_cos();
+        b.text(x + cs * o, y + sn * o, px, s, ink, al, mono, 0.08);
+    }
+    b.text(x, y, px, s, col, al, mono, 0.08);
+}
+/// A chunky rounded card: hard shadow, thick rim, then the face.
+fn sticker(b: &mut HudBuilder, x: f32, y: f32, w: f32, h: f32, r: f32, face: Col, rim: Col, u: f32) {
+    let a = face[3];
+    let t = 5.0 * u;
+    b.rrect(x - t, y - t + 8.0 * u, w + 2.0 * t, h + 2.0 * t, r + t, alpha(INK, 0.55 * a));
+    b.rrect(x - t, y - t, w + 2.0 * t, h + 2.0 * t, r + t, alpha(rim, a));
+    b.rrect(x, y, w, h, r, face);
+    // a shine across the top half
+    b.rrect(x + r * 0.5, y + 4.0 * u, w - r, h * 0.22, h * 0.11, [1.0, 1.0, 1.0, 0.14 * a]);
 }
 /// Slanted parallelogram, top colour c0 and bottom c1.
 fn para(b: &mut HudBuilder, x: f32, y: f32, w: f32, h: f32, skew: f32, c0: Col, c1: Col) {
@@ -711,6 +731,11 @@ pub struct Hud {
     front_key: u8,
     front_t: f32,
     menu_t: f32,
+    prompt: String,
+    prompt_t: f32,
+    banner_seen: String,
+    banner_left: f32,
+    banner_age: f32,
     time: f32,
     disp_rpm: f32,
     prev_gear: i32,
@@ -773,6 +798,11 @@ impl Hud {
             front_key: 0,
             front_t: 1.0,
             menu_t: 0.0,
+            prompt: String::new(),
+            prompt_t: 0.0,
+            banner_seen: String::new(),
+            banner_left: 0.0,
+            banner_age: 10.0,
             time: 0.0,
             disp_rpm: 0.0,
             prev_gear: 0,
@@ -828,8 +858,9 @@ impl Hud {
     }
 
     fn panel(b: &mut HudBuilder, x: f32, y: f32, w: f32, h: f32, r: f32, u: f32) {
-        b.rrect_g(x, y, w, h, r, [0.07, 0.08, 0.11, 0.74], [0.02, 0.025, 0.04, 0.74]);
-        b.rrect_ring(x, y, w, h, r, 1.2 * u, [1.0, 1.0, 1.0, 0.10]);
+        b.rrect(x, y + 6.0 * u, w, h, r * 1.5, alpha(INK, 0.5));
+        b.rrect(x, y, w, h, r * 1.5, [0.14, 0.09, 0.22, 0.86]);
+        b.rrect_ring(x, y, w, h, r * 1.5, 3.0 * u, alpha(CREAM, 0.85));
     }
 
     /// Advances HUD state (inertia, G filter) and rebuilds the vertex list.
@@ -863,7 +894,7 @@ impl Hud {
         let u = (h / 1080.0).max(0.5);
         let m = 30.0 * u;
         let (disp_rpm, gear_flash, time, steer, throttle, brake, g_head, g_trail, g_s, debug, controls_visible) = (self.disp_rpm, self.gear_flash, self.time, self.steer, self.throttle, self.brake, self.g_head, self.g_trail, self.g_s, self.debug, self.controls_visible);
-        let Hud { front_key, front_t, menu_t, b, car, scratch, controls, stage, mode, free_roam, track, car_xz, fwd, quality, hits, hover, wheel, music, anim, clocks, tab_slide, tags, map, route, waypoint, mini, cine, void, objective, on_foot, perf: readout, .. } = &mut *self;
+        let Hud { prompt, prompt_t, banner_seen, banner_left, banner_age, front_key, front_t, menu_t, b, car, scratch, controls, stage, mode, free_roam, track, car_xz, fwd, quality, hits, hover, wheel, music, anim, clocks, tab_slide, tags, map, route, waypoint, mini, cine, void, objective, on_foot, perf: readout, .. } = &mut *self;
         let on_foot = *on_foot;
         let void = *void;
         b.clear();
@@ -885,7 +916,36 @@ impl Hud {
 
 
         if !off && !menu_open && !objective.is_empty() {
-            st(b, w * 0.5, 46.0 * u, 24.0 * u, objective, white, Align::Center, false, 0.08, u);
+            // a new instruction pops in
+            if *prompt != *objective.split("   ").next().unwrap_or("") {
+                *prompt = objective.split("   ").next().unwrap_or("").to_string();
+                *prompt_t = 0.0;
+            }
+            *prompt_t = (*prompt_t + dt).min(10.0);
+            let clock = objective.split("   ").nth(1);
+            let p = (*prompt_t / 0.45).min(1.0) - 1.0;
+            let pop = 1.0 + 2.7 * p * p * p + 1.7 * p * p;
+            let px = 30.0 * u * pop.max(0.3);
+            let tw = b.text_width_b(prompt, px, false, 0.08);
+            let cw = clock.map_or(0.0, |c| b.text_width_b(c, px, true, 0.08) + 40.0 * u);
+            let (cwid, ch) = (tw + cw + 130.0 * u * pop, 66.0 * u * pop);
+            let (x, y) = (w * 0.5 - cwid * 0.5, 30.0 * u + (1.0 - pop) * -40.0 * u);
+            sticker(b, x, y, cwid, ch, ch * 0.5, CREAM, SKY, u);
+            // the parcel badge hops on the left end
+            let hop = ((time * 4.0).sin().abs()) * 7.0 * u;
+            let (bx, by) = (x + 8.0 * u, y + ch * 0.5 - hop);
+            b.disc(bx, by + 3.0 * u, 42.0 * u * pop, alpha(INK, 0.5));
+            b.disc(bx, by, 42.0 * u * pop, CORAL);
+            icons::draw(b, 8, bx, by, 50.0 * u * pop, CREAM, ACC, 1.0, time, 1.0);
+            b.text(x + 66.0 * u * pop, y + ch * 0.5, px, prompt, INK, Align::Left, false, 0.08);
+            if let Some(c) = clock {
+                let late = c == "LATE";
+                let beat = if late { 1.0 + 0.08 * (time * 10.0).sin() } else { 1.0 };
+                let (kw, kh) = (cw * beat, (ch - 16.0 * u) * beat);
+                let kx = x + cwid - kw - 10.0 * u;
+                b.rrect(kx, y + ch * 0.5 - kh * 0.5, kw, kh, kh * 0.5, if late { CORAL } else { INK });
+                b.text(kx + kw * 0.5, y + ch * 0.5, px, c, CREAM, Align::Center, true, 0.08);
+            }
         }
         if !off && !menu_open {
             // soft scrims behind the corners so the read-outs hold up on bright sky and snow
@@ -1345,10 +1405,42 @@ impl Hud {
 
         // =============== Centre banner (countdown, splits, finish) ===============
         stage.banner_t = (stage.banner_t - dt).max(0.0);
+        if stage.banner != *banner_seen || stage.banner_t > *banner_left + 0.2 {
+            banner_seen.clone_from(&stage.banner);
+            *banner_age = 0.0;
+        }
+        *banner_left = stage.banner_t;
+        *banner_age = (*banner_age + dt).min(10.0);
         if stage.banner_t > 0.0 && !menu_open {
             let a = (stage.banner_t * 2.5).min(1.0);
-            let px = if stage.banner.len() <= 2 { 230.0 } else { 78.0 } * u;
-            it(b, w * 0.5, h * 0.34, px, &stage.banner, alpha(stage.banner_col, a), Align::Center, false, u);
+            let p = (*banner_age / 0.5).min(1.0) - 1.0;
+            let pop = (1.0 + 3.6 * p * p * p + 2.6 * p * p).max(0.05);
+            let wob = (*banner_age * 14.0).sin() * (-*banner_age * 5.0).exp() * 14.0 * u;
+            if stage.banner.len() <= 2 {
+                it(b, w * 0.5, h * 0.34 + wob, 230.0 * u * pop, &stage.banner, alpha(stage.banner_col, a), Align::Center, false, u);
+            } else {
+                let mut px = 62.0 * u;
+                let full = b.text_width_b(&stage.banner, px, false, 0.08);
+                px *= ((w - 200.0 * u) / full).min(1.0) * pop;
+                let tw = b.text_width_b(&stage.banner, px, false, 0.08);
+                let (cw, ch) = (tw + 90.0 * u * pop, px * 1.9);
+                let (x, y) = (w * 0.5 - cw * 0.5, h * 0.30 - ch * 0.5 + wob);
+                sticker(b, x, y, cw, ch, 26.0 * u * pop, alpha([0.20, 0.12, 0.32, 0.96], a), alpha(stage.banner_col, 1.0), u);
+                it(b, w * 0.5, y + ch * 0.5, px, &stage.banner, alpha(CREAM, a), Align::Center, false, u);
+                // confetti thrown out from the ends
+                let t = *banner_age;
+                for k in 0..26 {
+                    let seed = k as f32 * 2.39;
+                    let (sn, cs) = seed.sin_cos();
+                    let reach = (cw * 0.55 + 90.0 * u * (seed * 1.7).sin().abs()) * (1.0 - (-t * 5.0).exp());
+                    let (qx, qy) = (w * 0.5 + cs * reach, y + ch * 0.5 + sn * reach * 0.45 + 90.0 * u * t * t);
+                    let col = [ACC, CORAL, SKY, GREEN][k % 4];
+                    let (ds, dc) = (t * 9.0 + seed).sin_cos();
+                    let s = 10.0 * u;
+                    let c = alpha(col, a * (1.6 - t).clamp(0.0, 1.0));
+                    b.quad([[qx + dc * s, qy + ds * s], [qx - ds * s * 0.5, qy + dc * s * 0.5], [qx - dc * s, qy - ds * s], [qx + ds * s * 0.5, qy - dc * s * 0.5]], [c; 4]);
+                }
+            }
         }
 
         // =============== Stage map ===============

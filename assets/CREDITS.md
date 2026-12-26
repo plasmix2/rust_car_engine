@@ -1,6 +1,6 @@
 # Asset credits
 
 ## Fonts
-- `fonts/Barlow-Medium.ttf`, `fonts/BarlowCondensed-ExtraBold.ttf` - Barlow, Copyright 2017 The
-  Barlow Project Authors (https://github.com/jpt/barlow), SIL Open Font License 1.1
-  (`fonts/Barlow-LICENSE.txt`). Embedded into the binary for the HUD and menus.
+- `fonts/LilitaOne-Regular.ttf` (Lilita One, Juan Montoreano) and `fonts/Fredoka-Medium.ttf`
+  (Fredoka, The Fredoka Project Authors; medium instance of the variable font). Both SIL Open
+  Font License 1.1 (`fonts/*-LICENSE.txt`). Embedded into the binary for the HUD and menus.

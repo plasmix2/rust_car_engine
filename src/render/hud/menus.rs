@@ -404,62 +404,62 @@ pub(super) fn home(ui: &mut Ui, tiles: &[Tile], sel: usize, sub: &str) {
     }
     ui.header("APEX RALLY", sub, Some(0));
     let n = tiles.len().max(1);
-    let x0 = 90.0 * u;
-    let top = 215.0 * u;
-    // the chosen line takes more room than the others, and the list reflows around it
+    let x0 = 100.0 * u;
+    let top = 210.0 * u;
+    // the chosen button is fatter than the others, and the stack reflows around it
     let avail = h - top - 130.0 * u;
-    let base = (avail / (n as f32 + 0.7)).min(88.0 * u);
+    let base = (avail / (n as f32 + 0.7)).min(92.0 * u);
     let mut y = top;
     for (i, tile) in tiles.iter().enumerate() {
         let id = Hit::Tile(i as u8);
         let on = ui.ease(id, i == sel, 14.0);
-        // traced afresh each time the line is picked
         let traced = ui.ease(Hit::Tile(100 + i as u8), i == sel, 5.0);
         let clock = ui.clock(id, 0.3 + on);
         let rh = base * (1.0 + 0.7 * on);
         ui.hit(x0 - 20.0 * u, y, 640.0 * u, rh, id);
-        // lines fly in one after another
-        let p = ((age - 0.12 - 0.055 * i as f32) / 0.42).clamp(0.0, 1.0);
-        let slide = (1.0 - out_back(p)) * -420.0 * u;
-        let a = (p * 1.8).min(1.0);
-        let x = x0 + slide;
-        let cy = y + rh * 0.5;
-        let title_y = cy - 14.0 * u * on;
+        // buttons drop in one after another and overshoot
+        let p = ((age - 0.12 - 0.06 * i as f32) / 0.5).clamp(0.0, 1.0);
+        let slide = (1.0 - out_back(p)) * -700.0 * u;
+        let a = (p * 2.0).min(1.0);
+        // a jelly squash just after being picked
+        let jelly = if i == sel { (traced * 14.0).sin() * (1.0 - traced) * 0.10 } else { 0.0 };
+        let bw = (400.0 + 170.0 * on) * u * (1.0 + jelly);
+        let bh = (rh - 16.0 * u) * (1.0 - jelly);
+        let bob = if i == sel { (t * 3.0).sin() * 3.0 * u } else { 0.0 };
+        let (x, by) = (x0 + slide + 18.0 * u * on, y + (rh - bh) * 0.5 + bob);
+        let col = tile.color;
+        let face = mix([0.17, 0.11, 0.27, 0.94], col, 0.18 + 0.82 * on);
         let b = &mut *ui.b;
-        if on > 0.01 {
-            let ww = 640.0 * u * (0.3 + 0.7 * on);
-            let (c0, c1) = (alpha(ACC, 0.34 * on * a), alpha(ORANGE, 0.0));
-            let (l, r0, r1) = (x - 20.0 * u, x - 20.0 * u + ww, x - 50.0 * u + ww);
-            b.quad([[l, y + 3.0 * u], [r0, y + 3.0 * u], [r1, y + rh - 3.0 * u], [l, y + rh - 3.0 * u]], [c0, c1, c1, c0]);
-            b.quad([[l, y + 3.0 * u], [l + 9.0 * u, y + 3.0 * u], [l + 9.0 * u, y + rh - 3.0 * u], [l, y + rh - 3.0 * u]], [alpha(ACC, on * a), alpha(ACC, on * a), alpha(ORANGE, on * a), alpha(ORANGE, on * a)]);
-            // a glint running along the top edge
-            let gx = l + (t * 0.7).fract() * (ww - 140.0 * u);
-            b.quad([[gx, y + 3.0 * u], [gx + 70.0 * u, y + 3.0 * u], [gx + 70.0 * u, y + 5.0 * u], [gx, y + 5.0 * u]], [alpha(ACC, 0.0), alpha(ACC, on * a), alpha(ACC, on * a), alpha(ACC, 0.0)]);
-        }
-        // icon: small and quiet, grows and comes alive when picked
-        let size = base * (0.56 + 0.20 * on);
-        let ic = mix([0.93, 0.95, 1.0, 0.45], TEXT, on);
-        let ac = mix([0.93, 0.95, 1.0, 0.45], ACC, on);
-        let draw_in = if i == sel { traced } else { p };
-        icons::draw(b, tile.icon, x + 30.0 * u + 6.0 * u * on, cy, size, alpha(ic, a), alpha(ac, a), draw_in, clock, on);
-        let tx = x + 84.0 * u + 18.0 * u * on;
-        let px = (base * 0.50) * (1.0 + 0.38 * on);
-        let c = mix([0.93, 0.95, 1.0, 0.55], TEXT, on);
-        it(b, tx, title_y, px, &tile.title, alpha(c, a), Align::Left, false, u);
+        sticker(b, x, by, bw, bh, bh * 0.5, alpha(face, a), mix(mix(col, INK, 0.25), CREAM, on), u);
+        // the icon sits in its own round badge
+        let r = bh * (0.52 + 0.06 * on);
+        let (ix, iy) = (x + bh * 0.5, by + bh * 0.5);
+        b.disc(ix, iy, r + 4.0 * u, alpha(CREAM, a));
+        b.disc(ix, iy, r - 1.0 * u, alpha(col, a));
+        let wig = if i == sel { (t * 5.0).sin() * 2.5 * u } else { 0.0 };
+        icons::draw(b, tile.icon, ix, iy + wig, r * 1.25, alpha(CREAM, a), alpha(ACC, a), if i == sel { traced } else { p }, clock, on);
+        let tx = x + bh + 24.0 * u;
+        let px = base * 0.44 * (1.0 + 0.30 * on);
+        it(b, tx, by + bh * 0.5 - 13.0 * u * on, px, &tile.title, alpha(CREAM, a), Align::Left, false, u);
         if on > 0.05 {
-            st(b, tx + 2.0 * u, title_y + px * 0.5 + 16.0 * u, 21.0 * u, &tile.sub, alpha(ACC, on * a), Align::Left, false, 0.0, u);
+            st(b, tx, by + bh * 0.5 + px * 0.42, 20.0 * u, &tile.sub, alpha(INK, on * a), Align::Left, false, 0.0, u);
         }
         y += rh;
     }
-    // the picked entry again, large, tracing itself in the corner
+    // the picked entry again, large, on a spinning sunburst
     if let Some(tile) = tiles.get(sel) {
         let traced = ui.anim.get(&Hit::Tile(100 + sel as u8)).copied().unwrap_or(1.0);
-        let (cx, cy) = (w - 230.0 * u, h - 270.0 * u);
+        let (cx, cy) = (w - 240.0 * u, h - 270.0 * u);
         let b = &mut *ui.b;
-        b.disc_g(cx, cy, 190.0 * u, [0.0, 0.0, 0.02, 0.60], [0.0, 0.0, 0.02, 0.0]);
-        b.arc(cx, cy, 132.0 * u, 136.0 * u, t * 0.5, t * 0.5 + 4.2 * traced, alpha(ACC, 0.85));
-        b.arc(cx, cy, 144.0 * u, 146.0 * u, -t * 0.8, -t * 0.8 + 1.8 * traced, [1.0, 1.0, 1.0, 0.45]);
-        icons::draw(b, tile.icon, cx, cy, 150.0 * u, TEXT, ACC, traced, t, 1.0);
+        let pop = out_back(traced);
+        for k in 0..12 {
+            let a0 = t * 0.25 + k as f32 * TAU / 12.0;
+            b.arc(cx, cy, 0.0, 200.0 * u * pop, a0, a0 + TAU / 24.0, alpha(tile.color, 0.28));
+        }
+        b.disc(cx, cy + 10.0 * u, 124.0 * u * pop, alpha(INK, 0.5));
+        b.disc(cx, cy, 124.0 * u * pop, CREAM);
+        b.disc(cx, cy, 108.0 * u * pop, tile.color);
+        icons::draw(b, tile.icon, cx, cy + (t * 2.6).sin() * 7.0 * u, 140.0 * u * pop, CREAM, ACC, traced, t, 1.0);
     }
     ui.hints(h - 60.0 * u, &[("W S", "Choose", None), ("Q E", "Tabs", None), ("Enter", "Select", Some(Hit::Confirm)), ("Esc", "Back", Some(Hit::Back))]);
 }
