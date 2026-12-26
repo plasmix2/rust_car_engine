@@ -119,7 +119,7 @@ struct Args {
 }
 
 fn parse_args() -> Args {
-    let mut a = Args { shot: None, t: 0.6, spot: "start".into(), view: "chase".into(), tod: 1, size: (1600, 900), quality: Quality::High, car: "assets/cars/rally.toml".into(), eye: None, still: false, speed: 60.0 };
+    let mut a = Args { shot: None, t: 0.6, spot: "start".into(), view: "chase".into(), tod: 1, size: (1600, 900), quality: Quality::High, car: "assets/cars/silencina.toml".into(), eye: None, still: false, speed: 60.0 };
     let v: Vec<String> = std::env::args().collect();
     let mut i = 1;
     while i < v.len() {
@@ -179,7 +179,7 @@ fn load_car(path: &str) -> car_def::CarDef {
             return c;
         }
     }
-    toml::from_str(include_str!("../../assets/cars/rally.toml")).expect("built-in car")
+    toml::from_str(include_str!("../../assets/cars/silencina.toml")).expect("built-in car")
 }
 
 /// where K and J (and --spot sea / deep) drop the car into deep water

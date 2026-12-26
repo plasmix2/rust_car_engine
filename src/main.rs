@@ -44,7 +44,7 @@ use render::{Camera, Renderer};
 use stage::{Event, Stage};
 use world::World;
 
-const PHYSICS_DT: f32 = 1.0 / 1000.0;
+const PHYSICS_DT: f32 = 1.0 / 250.0;
 const CAMERAS: [&str; 4] = ["CHASE", "FAR CHASE", "BONNET", "COCKPIT"];
 const CONTROLS: [(&str, &str); 18] = [
     ("W  /  S", "Accelerate / brake, then reverse"),
@@ -3360,11 +3360,7 @@ impl Game {
                     self.vehicle.step(PHYSICS_DT, &input, &self.world);
                     if !in_menu {
                         let sz = self.def.body.size;
-                        let boat = self.def.body.style == crate::car_def::BodyStyle::Boat;
-                        self.float.step(&mut self.vehicle, &surface, PHYSICS_DT, sz, if boat { 0.55 } else { 0.45 }, boat);
-                        if boat {
-                            float::drive_boat(&mut self.vehicle, &surface, &input, PHYSICS_DT, sz);
-                        }
+                        self.float.step(&mut self.vehicle, &surface, PHYSICS_DT, sz, 0.45, false);
                     }
                 }
             }
@@ -4516,7 +4512,7 @@ fn find_car_path(arg: Option<String>) -> String {
     if let Some(arg) = arg {
         return arg;
     }
-    let rel = "assets/cars/rally.toml";
+    let rel = "assets/cars/silencina.toml";
     if std::path::Path::new(rel).exists() {
         return rel.to_string();
     }
@@ -4651,16 +4647,12 @@ mod money_tests {
     use super::*;
 
     #[test]
-    fn five_starter_cars_are_free_and_the_rest_are_for_sale() {
-        let def = CarDef::load("assets/cars/rally.toml").unwrap();
-        let (cars, _) = load_cars("assets/cars/rally.toml", &def);
+    fn the_silencina_is_the_only_car_and_it_is_free() {
+        let def = CarDef::load("assets/cars/silencina.toml").unwrap();
+        let (cars, _) = load_cars("assets/cars/silencina.toml", &def);
         let none = Default::default();
-        let free = (0..cars.len()).filter(|&i| owns(&cars, &none, i)).count();
-        assert_eq!(free, 5, "players start with five cars");
-        let vortex = cars.iter().position(|(p, _)| p.ends_with("vortex.toml")).unwrap();
-        assert!(!owns(&cars, &none, vortex) && cars[vortex].1.price > 0);
-        let bought: std::collections::BTreeSet<String> = ["vortex".to_string()].into();
-        assert!(owns(&cars, &bought, vortex));
+        assert_eq!(cars.len(), 1, "one car in the game");
+        assert!(owns(&cars, &none, 0), "players start with it");
     }
 
     #[test]

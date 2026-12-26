@@ -24,7 +24,11 @@ mod tests;
 const G: f32 = 9.81;
 const RPM_PER_RAD: f32 = 60.0 / std::f32::consts::TAU;
 const RAD_PER_RPM: f32 = std::f32::consts::TAU / 60.0;
-const MAX_SUBSTEP: f32 = 0.0011;
+/// Longest internal step. The tyres, wheels and clutch are solved implicitly, so 4 ms is stable and
+/// costs a quarter of the 1 ms the first engine needed.
+const MAX_SUBSTEP: f32 = 0.0042;
+/// Parked: no input and nearly still for this long and the van goes to sleep until something touches it.
+const SLEEP_AFTER: f32 = 0.6;
 /// Mid-air control: how long the wheels must be off the ground before it starts (s), the spin
 /// rates it steers towards (rad/s), and how quickly it can change the spin (rad/s^2).
 /// Shell points from here on are the floor pan.
@@ -171,6 +175,8 @@ pub struct Vehicle {
     /// nothing, only a fresh press steers the car in the air
     air_hold: [f32; 3],
     hand_out: f32,
+    /// seconds spent still and untouched; asleep once past `SLEEP_AFTER`
+    still_t: f32,
     // engine / drivetrain
     omega_e: f32,
     idle_i: f32,
@@ -331,6 +337,7 @@ impl Vehicle {
             air_t: 0.0,
             air_hold: [0.0; 3],
             hand_out: 0.0,
+            still_t: 0.0,
             omega_e: c.idle,
             idle_i: 0.12,
             cut_timer: 0.0,
@@ -358,13 +365,37 @@ impl Vehicle {
         inp.throttle = inp.throttle.clamp(0.0, 1.0);
         inp.brake = inp.brake.clamp(0.0, 1.0);
         inp.handbrake = inp.handbrake.clamp(0.0, 1.0);
+        if self.asleep() {
+            let pushed = inp.throttle > 0.02 || inp.brake > 0.02 || inp.steer.abs() > 0.02 || inp.handbrake > 0.02 || inp.shift_up || inp.shift_down;
+            if !pushed && self.vel.length_squared() < 1e-6 {
+                // parked: hold still, but follow the ground if it moves (a ramp, a lift)
+                self.write_state();
+                return;
+            }
+            self.still_t = 0.0;
+        }
         for _ in 0..n {
             self.substep(h, &inp, ground);
             inp.shift_up = false;
             inp.shift_down = false;
         }
+        let calm = inp.throttle < 0.02 && inp.brake < 0.02 && inp.steer.abs() < 0.02 && self.vel.length() < 0.12 && self.ang.length() < 0.08
+            && self.wheels.iter().all(|w| w.on_ground);
+        if calm { self.still_t += dt; } else { self.still_t = 0.0; }
+        if self.asleep() {
+            // settle exactly: no creep, no jitter
+            self.vel = Vec3::ZERO;
+            self.ang = Vec3::ZERO;
+            for w in self.wheels.iter_mut() { w.omega = 0.0; }
+        }
         self.write_state();
     }
+
+    /// Parked and at rest: `step` does nothing until a pedal, the wheel or a push wakes it.
+    pub fn asleep(&self) -> bool { self.still_t > SLEEP_AFTER }
+
+    /// Wake it for a push from outside.
+    fn wake(&mut self) { self.still_t = 0.0; }
 
     pub fn state(&self) -> VehicleState { self.state }
 
@@ -408,7 +439,9 @@ impl Vehicle {
             nw.y = 0.0;
             let nw_flat = nw.normalize_or_zero();
             // a low rock is struck low down and its rounded face shoves the car up as well as back
-            let low = reach < 0.0;
+            // a thin post (guardrail, bridge railing) is a wall however high the car sits: only a fat
+            // boulder can be low enough to ride up and over
+            let low = reach < 0.0 && r > 0.21;
             let (nw, hit_y) = if low {
                 let ramp = (1.25 - (reach - floor) / 0.8).clamp(0.45, 1.1);
                 ((nw_flat - Vec3::Y * ramp).normalize(), (reach - 0.08).max(floor + 0.1))
@@ -560,6 +593,7 @@ impl Vehicle {
 
     /// A shove from outside: another player's game worked out a crash and sent our share.
     pub fn nudge(&mut self, dv: Vec3) {
+        self.wake();
         let dv = dv.clamp_length_max(30.0);
         self.vel += dv;
         let speed = dv.length();
@@ -575,6 +609,7 @@ impl Vehicle {
 
     /// A push from outside at a point on the car (world space, N s): water lifting it, a wave.
     pub fn push_at(&mut self, impulse: Vec3, at: Vec3) {
+        self.wake();
         let arm = at - self.pos;
         self.vel += impulse / self.c.mass;
         self.ang += self.c.inv_inertia * (self.quat.inverse() * arm.cross(impulse));
@@ -582,6 +617,7 @@ impl Vehicle {
 
     /// Add to the spin about the body's own axes (rad/s).
     pub fn add_ang(&mut self, d: Vec3) {
+        self.wake();
         self.ang += d;
     }
 
@@ -607,11 +643,13 @@ impl Vehicle {
 
     /// Throw the car: it keeps where it is and how it is turned, and moves off at `vel`.
     pub fn launch(&mut self, vel: Vec3) {
+        self.wake();
         self.vel = vel;
         self.write_state();
     }
 
     pub fn reset(&mut self, pos: Vec3) {
+        self.still_t = 0.0;
         self.pos = pos;
         self.quat = Quat::IDENTITY;
         self.vel = Vec3::ZERO;

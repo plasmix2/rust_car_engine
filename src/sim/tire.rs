@@ -1,4 +1,6 @@
-//! Pacejka Magic Formula tyre with generalised-slip combination and load sensitivity.
+//! Brush-style tyre: one smooth force curve of the combined slip, shared by both axes, scaled by
+//! each axis's peak friction and the load. Cheap, monotone near zero (so it is stable at a 4 ms step)
+//! and with a gentle fall-off past the peak. The slip peaks still come from the car's tyre coefficients.
 use crate::car_def::Tires;
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -51,6 +53,14 @@ impl TireModel {
         }
     }
 
+    /// Friction used, 0..1, against slip scaled so that 1 = the peak: rises, peaks near 1, falls to ~0.8.
+    #[inline]
+    pub fn curve(s: f32) -> f32 {
+        let a = 2.0 * s / (1.0 + s * s);
+        let b = (2.0 * s).tanh();
+        0.5 * (a + b)
+    }
+
     #[inline]
     pub fn load_factor(&self, n: f32) -> f32 {
         (1.0 - self.ls * (n - self.nominal) * 0.001).clamp(0.35, 1.5)
@@ -72,14 +82,13 @@ impl TireModel {
         let mut out = TireOut {
             fx: 0.0,
             fy: 0.0,
-            slope_x: self.bx * self.cx * mux * n,
+            slope_x: 2.0 * mux * n / self.kappa_peak,
             fmax: mux.max(muy) * n,
         };
         if s > 1e-6 {
-            let fx_mag = mux * n * mf(self.bx, self.cx, self.ex, self.kappa_peak * s);
-            let fy_mag = muy * n * mf(self.by, self.cy, self.ey, self.alpha_peak * s);
-            out.fx = fx_mag * sx / s;
-            out.fy = fy_mag * sy / s;
+            let g = Self::curve(s);
+            out.fx = mux * n * g * sx / s;
+            out.fy = muy * n * g * sy / s;
         }
         out
     }

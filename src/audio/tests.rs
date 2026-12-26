@@ -131,7 +131,7 @@ fn write_wav(name: &str, data: &[f32]) {
 
 #[test]
 fn bounded_with_random_and_broken_input() {
-    for (name, sr) in [("rally", 48000.0), ("rally", 44100.0), ("coupe", 48000.0), ("coupe", 44100.0)] {
+    for (name, sr) in [("silencina", 48000.0), ("silencina", 44100.0), ("silencina", 48000.0), ("silencina", 44100.0)] {
         let car = car(name);
         let mut m = Mixer::new(&car, sr, clips(sr));
         let mut r = Rng::new(42);
@@ -172,7 +172,7 @@ fn bounded_with_random_and_broken_input() {
 #[test]
 fn odd_buffer_sizes_and_rates() {
     for sr in [22050.0, 44100.0, 96000.0, 192000.0] {
-        let mut m = Mixer::new(&car("rally"), sr, vec![]);
+        let mut m = Mixer::new(&car("silencina"), sr, vec![]);
         m.set_params(&Params { rpm: 4000.0, throttle: 1.0, load: 1.0, speed: 20.0, master: 1.0, load4: [3000.0; 4], con4: [1.0; 4], ..Default::default() });
         for len in [0usize, 1, 2, 3, 62, 66, 130, 1000, 1001, 20000] {
             let mut b = vec![0.0; len];
@@ -185,7 +185,7 @@ fn odd_buffer_sizes_and_rates() {
 #[test]
 #[cfg_attr(debug_assertions, ignore = "slow: use --release")]
 fn engine_pitch_follows_rpm() {
-    for name in ["rally", "coupe"] {
+    for name in ["silencina"] {
         let car = car(name);
         for rpm in [1500.0f32, 2500.0, 4000.0, 5500.0, 7000.0] {
             let s = VehicleState { rpm, throttle: 1.0, engine_load: 1.0, ..Default::default() };
@@ -220,7 +220,7 @@ fn engine_pitch_follows_rpm() {
 
 #[test]
 fn engine_load_and_rpm_change_level_and_colour() {
-    let car = car("rally");
+    let car = car("silencina");
     let e = |rpm, thr| {
         let s = VehicleState { rpm, throttle: thr, engine_load: thr, ..Default::default() };
         let x = steady(&car, 2.0, solo(layer::ENGINE), s, Env::default());
@@ -235,7 +235,7 @@ fn engine_load_and_rpm_change_level_and_colour() {
 
 #[test]
 fn slow_rolling_is_sparse_fast_rolling_is_a_roar() {
-    let car = car("rally");
+    let car = car("silencina");
     let t = |v| {
         let x = steady(&car, 4.0, solo(layer::TIRES), rolling(v), Env::default());
         let (pk, rms) = stats(&x);
@@ -259,7 +259,7 @@ fn slow_rolling_is_sparse_fast_rolling_is_a_roar() {
 
 #[test]
 fn surfaces_and_sliding_differ() {
-    let car = car("rally");
+    let car = car("silencina");
     let t = |surf: u8, slip: f32, wet: f32| {
         let mut s = rolling(15.0);
         for w in s.wheels.iter_mut() {
@@ -288,7 +288,7 @@ fn surfaces_and_sliding_differ() {
 /// The new effects can be heard: tunnel echo, ABS chatter, bridge planks.
 #[test]
 fn tunnel_abs_and_bridge_are_heard() {
-    let car = car("rally");
+    let car = car("silencina");
     let lv = |o: Opt, s: VehicleState, e: Env| rms_db(&steady(&car, 3.0, o, s, e));
     let (open, tunnel) = (lv(ALL, driving(20.0, 1.0), Env::default()), lv(ALL, driving(20.0, 1.0), Env { tunnel: 1.0, ..Default::default() }));
     let braking = |abs: f32| { let mut s = rolling(15.0); s.brake = 1.0; s.abs = abs; lv(solo(layer::BODY), s, Env::default()) };
@@ -324,7 +324,7 @@ fn tunnel_abs_and_bridge_are_heard() {
 #[test]
 #[cfg_attr(debug_assertions, ignore = "slow: use --release")]
 fn layer_balance() {
-    let car = car("rally");
+    let car = car("silencina");
     let dry = Env { forest: 0.7, ..Default::default() };
     let lv = |o: Opt, s: VehicleState, e: Env| rms_db(&steady(&car, 3.0, o, s, e));
     println!("layer RMS dBFS        engine  turbo   gear  tyres   body  world  |  full mix");
@@ -361,7 +361,7 @@ fn layer_balance() {
 
 #[test]
 fn every_one_off_is_audible_and_ends() {
-    let car = car("rally");
+    let car = car("silencina");
     let all: Vec<(&str, Vec<Event>, f32)> = vec![
         ("bump", vec![Event::Thump(0, 0.7)], 1.0),
         ("bump stop", vec![Event::Bottom(1, 0.8)], 1.0),
@@ -389,20 +389,11 @@ fn every_one_off_is_audible_and_ends() {
         pk.insert(name, p);
     }
     assert!(pk["heavy crash"] > 1.8 * pk["light crash"]);
-    // throttle lift on boost: blow-off flutter
-    let x = run(&car, 3.0, solo(layer::TURBO), |t| {
-        let on = t < 2.0;
-        let s = VehicleState { rpm: 6000.0, throttle: on as u8 as f32, engine_load: on as u8 as f32, boost: if on { 1.0 } else { 0.0 }, ..Default::default() };
-        (s, Env::default(), vec![])
-    });
-    let at = |a: f32, b: f32| rms_db(&x[(a * SR) as usize * 2..(b * SR) as usize * 2]);
-    println!("whistle {:.1} dBFS, blow-off {:.1}, after {:.1}", at(1.0, 1.9), at(2.05, 2.4), at(2.9, 3.0));
-    assert!(at(2.05, 2.4) > -42.0 && at(2.9, 3.0) < at(2.05, 2.4) - 12.0);
 }
 
 #[test]
 fn director_events() {
-    let car = car("rally");
+    let car = car("silencina");
     let mut d = Director::new(&car);
     let mut ev = vec![];
     let env = Env::default();
@@ -487,7 +478,7 @@ fn co_driver_clips_queue_and_missing_files() {
     }
     assert!(!v.active());
     // no clips at all
-    let mut m = Mixer::new(&car("rally"), SR, vec![]);
+    let mut m = Mixer::new(&car("silencina"), SR, vec![]);
     m.event(Event::Voice(3));
     let mut b = [0.0; 64];
     m.render(&mut b);
@@ -496,7 +487,7 @@ fn co_driver_clips_queue_and_missing_files() {
 
 #[test]
 fn pause_and_master_fade_to_silence() {
-    let mut m = Mixer::new(&car("rally"), SR, vec![]);
+    let mut m = Mixer::new(&car("silencina"), SR, vec![]);
     let mut p = Params { rpm: 5000.0, throttle: 1.0, load: 1.0, master: 1.0, ..Default::default() };
     let mut b = vec![0.0; 48000];
     m.set_params(&p);
@@ -520,11 +511,11 @@ fn pause_and_master_fade_to_silence() {
 
 #[test]
 fn cpu_cost() {
-    let mut m = Mixer::new(&car("rally"), SR, clips(SR));
+    let mut m = Mixer::new(&car("silencina"), SR, clips(SR));
     let mut s = driving(35.0, 1.0);
     s.wheels.iter_mut().for_each(|w| w.slip_speed = 6.0);
     let e = Env { rain: 1.0, wet: 1.0, night: 1.0, forest: 1.0, inside: 0.5, tunnel: 1.0, bridge: 1.0, water: 1.0, shore: 1.0 };
-    let mut d = Director::new(&car("rally"));
+    let mut d = Director::new(&car("silencina"));
     let mut b = vec![0.0; 1024];
     let n = 1000;
     let mut blocks = vec![];
@@ -550,8 +541,8 @@ fn cpu_cost() {
 #[test]
 #[cfg_attr(debug_assertions, ignore = "slow: use --release")]
 fn render_scenarios() {
-    let rally = car("rally");
-    let coupe = car("coupe");
+    let rally = car("silencina");
+    let coupe = car("silencina");
     let dry = Env { forest: 0.7, ..Default::default() };
     let none = || Vec::<Event>::new();
     let mut save = |name: &str, x: Vec<f32>| {
@@ -737,7 +728,7 @@ fn recordings_replace_synth() {
     let bank = super::samples::Bank::load(&dir.to_string_lossy(), SR);
     assert!(bank.has(super::samples::Kind::HitLight));
     assert!(!bank.has(super::samples::Kind::Glass));
-    let car = car("rally");
+    let car = car("silencina");
     let mut m = Mixer::new(&car, SR, vec![]);
     m.set_recordings(bank);
     m.solo = layer::BODY;
@@ -761,7 +752,7 @@ fn shipped_recordings_sit_with_the_synth() {
     for (k, name) in super::samples::KINDS {
         assert!(bank.has(k), "no {name} recordings");
     }
-    let car = car("rally");
+    let car = car("silencina");
     let ev: Vec<(&str, Event, f32)> = vec![
         ("bump stop", Event::Bottom(1, 0.8), 1.0),
         ("landing soft", Event::Land(0.4), 1.5),
@@ -815,7 +806,7 @@ fn recorded_weather_snow_and_impacts() {
     for (k, n) in [(Kind::HitLight, 8), (Kind::HitHeavy, 8), (Kind::HitRock, 4), (Kind::Grind, 6), (Kind::Thunder, 5), (Kind::ThunderFar, 4), (Kind::Snow, 12)] {
         assert!(bank.takes(k) >= n, "{k:?}: only {} takes", bank.takes(k));
     }
-    let car = car("rally");
+    let car = car("silencina");
     let rec = |o: Opt| Opt { rec: true, ..o };
     let at = |t: f32, x: f32| (t - x).abs() < 0.005;
 

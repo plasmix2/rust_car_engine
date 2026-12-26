@@ -1,6 +1,6 @@
 name = "Theoyota Silencina (FWD minivan, 1990 kg, ~150 hp on a good day)"
 # a 2009 sienna that has seen things. bought in the garage
-price = 400
+price = 0
 
 [body]
 mass = 1990.0
