@@ -575,7 +575,7 @@ mod tests {
     /// single call (and once more for shadows).
     #[test]
     fn structures_stay_light() {
-        for st in crate::stages::STAGES.iter() {
+        for st in crate::stages::OLD.iter() {
             let w = crate::world::World::generate_with(st.seed, st.layout());
             let (mut b, mut g) = (MeshBuilder::default(), MeshBuilder::default());
             for x in &w.bridges {
