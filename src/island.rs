@@ -619,6 +619,7 @@ impl World {
         let road_phase: Vec<f32> = which.iter().map(|(id, f)| *f * road_lengths[*id as usize]).collect();
 
         let mut w = World {
+            plain: false,
             heights,
             surf,
             asphalt,

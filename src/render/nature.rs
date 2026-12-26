@@ -615,6 +615,9 @@ fn species(hi: MeshBuilder, lo: Option<MeshBuilder>, mut insts: Vec<PlantInst>, 
 }
 
 pub fn build_plants(w: &World) -> Vec<Species> {
+    if w.plain {
+        return Vec::new();
+    }
     let mut rng = Rng(0xA5A5_1234);
     let mut kinds: [Vec<PlantInst>; 3] = Default::default();
     for t in &w.trees {
@@ -1110,7 +1113,7 @@ pub fn build_structures(w: &World) -> MeshBuilder {
     if w.coast.is_some() {
         build_sea(&mut mb, w);
     }
-    if w.open() {
+    if w.open() && !w.plain {
         super::town::build_town(&mut mb, w);
     }
     if mb.idx.is_empty() {

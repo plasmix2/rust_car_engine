@@ -5,7 +5,7 @@
 import openworldPic from "../../assets/stages/openworld_1.jpg";
 
 export const STAGES: { id: string; name: string }[] = [
-  { id: "openworld", name: "TEST ISLAND" },
+  { id: "openworld", name: "BASEPLATE" },
 ];
 
 export const PICTURES: Record<string, ArrayBuffer> = {

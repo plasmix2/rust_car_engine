@@ -84,6 +84,27 @@ fn fs_terrain(in: TOut) -> @location(0) vec4<f32> {
     return c;
 }
 
+// the test map: matt neutral grey, with faint 4 m lines so speed and distance can be read
+fn shade_plate(in: TOut, V: vec3<f32>, dist: f32) -> vec4<f32> {
+    let p = in.wpos.xz;
+    let N = vec3<f32>(0.0, 1.0, 0.0);
+    let w = max(fwidth(p), vec2<f32>(1e-4));
+    let q = abs(fract(p / 4.0 + 0.5) - 0.5) * 4.0;
+    let l = max(1.0 - smoothstep(0.02, 0.02 + w.x, q.x), 1.0 - smoothstep(0.02, 0.02 + w.y, q.y));
+    let alb = vec3<f32>(0.18) * (1.0 - 0.3 * l * (1.0 - smoothstep(60.0, 220.0, dist)));
+    let L = g.sun_dir.xyz;
+    let sh = sun_shadow(in.wpos, N) * cloud_shadow(p);
+    // the soft darkening under the car
+    let rel = p - g.shadow_a.xy;
+    let f = g.shadow_a.zw;
+    let c = abs(vec2<f32>(dot(rel, vec2<f32>(-f.y, f.x)), dot(rel, f))) - (g.shadow_c.xy - vec2<f32>(0.5));
+    let bd = length(max(c, vec2<f32>(0.0))) + min(max(c.x, c.y), 0.0) - 0.5;
+    let under = 1.0 - g.shadow_b.w * (1.0 - smoothstep(-0.55, 0.45, bd)) * step(abs(in.wpos.y - g.shadow_b.z), 2.0);
+    var col = alb * (g.sun_color.rgb * max(dot(N, L), 0.0) * sh + ambient(N) * under + headlight(in.wpos, N));
+    col += g.sun_color.rgb * ggx(N, V, L, 0.7, 0.03) * 0.3 * sh;
+    return vec4<f32>(apply_fog(col, in.wpos), 1.0);
+}
+
 fn shade_ground(in: TOut) -> vec4<f32> {
     let p = in.wpos.xz;
     let toeye = g.eye.xyz - in.wpos;
@@ -94,6 +115,7 @@ fn shade_ground(in: TOut) -> vec4<f32> {
     let snow = g.shadow_c.w;
     let d = gt.r * 12.75;
     let Nb = normalize(vec3<f32>(in.nxz.x, sqrt(max(1.0 - dot(in.nxz, in.nxz), 0.01)), in.nxz.y));
+    if (g.dash.w > 0.5) { return shade_plate(in, V, dist); }
 
     // ---- tyre ruts
     let df = deform_at(p);
