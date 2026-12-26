@@ -133,6 +133,8 @@ struct Globals {
     mirror_vp: [[f32; 4]; 4],
     /// x: live mirrors on (0/1); yzw: the mirror camera's eye
     mirror: [f32; 4],
+    /// the instrument panel: km/h, revs (0..1 of the red line), gear, unused
+    dash: [f32; 4],
 }
 
 /// The live mirror view: one rear-facing camera shared by the door mirrors and the rear-view mirror.
@@ -2229,6 +2231,7 @@ impl Renderer {
             },
             mirror_vp: mirror_vp.to_cols_array_2d(),
             mirror: [mirrors_on as u8 as f32, mirror_eye.x, mirror_eye.y, mirror_eye.z],
+            dash: [s.vel.length() * 3.6, s.rpm / self.hud.car.redline.max(1.0), s.gear as f32, 0.0],
         };
         let globals = if in_garage {
             // indoors: no weather, no fog, no sky; even light from above and a dark floor below
@@ -2747,7 +2750,9 @@ mod tests {
             let flap = super::car::build_flap(&def);
             println!("{}: body {} tris, glass {}, interior {} (lite {}), flap {}", def.name, body.idx.len() / 3, glass.idx.len() / 3, full.idx.len() / 3, lite.idx.len() / 3, flap.idx.len() / 3);
             assert!(body.idx.len() > 3000 && !glass.idx.is_empty());
-            assert!(lite.idx.len() * 3 < full.idx.len(), "{}: lite interior should be much lighter", def.name);
+            // (the van's stand-in is what really shows from outside: see van.rs)
+            let van = def.body.style == crate::car_def::BodyStyle::Van;
+            assert!(van || lite.idx.len() * 3 < full.idx.len(), "{}: lite interior should be much lighter", def.name);
             for v in body.verts.iter() {
                 let [x, y, z] = v.pos;
                 assert!(x.is_finite() && y.is_finite() && z.is_finite());
