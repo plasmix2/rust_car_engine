@@ -62,6 +62,75 @@ pub struct Figure {
     rest: [Vec3; BONES],
     /// rigid pieces and the bone each follows
     pub parts: Vec<(usize, MeshBuilder)>,
+    /// the same pieces with far fewer triangles, for when the camera is not close
+    pub lite: Vec<MeshBuilder>,
+}
+
+/// Merges the vertices of a solid piece that share a 4.5 mm cell (and face the same way).
+fn cluster(m: &MeshBuilder) -> MeshBuilder {
+    const CELL: f32 = 0.0045;
+    let mut seen = std::collections::HashMap::new();
+    let mut sum: Vec<(Vec3, Vec3, [f32; 3], f32, f32)> = Vec::new();
+    let map: Vec<u32> = m
+        .verts
+        .iter()
+        .map(|v| {
+            let (p, n) = (Vec3::from(v.pos), Vec3::from(v.nrm));
+            let a = n.abs();
+            let axis = if a.x > a.y && a.x > a.z { 0 } else if a.y > a.z { 1 } else { 2 };
+            let key = ((p / CELL).floor().as_ivec3(), axis, n[axis] > 0.0);
+            let i = *seen.entry(key).or_insert_with(|| {
+                sum.push((Vec3::ZERO, Vec3::ZERO, [0.0; 3], v.col[3], 0.0));
+                sum.len() as u32 - 1
+            });
+            let s = &mut sum[i as usize];
+            s.0 += p;
+            s.1 += n;
+            for k in 0..3 {
+                s.2[k] += v.col[k];
+            }
+            s.4 += 1.0;
+            i
+        })
+        .collect();
+    let mut out = MeshBuilder::default();
+    out.verts = sum.iter().map(|&(p, n, c, mat, k)| Vertex { pos: (p / k).to_array(), nrm: n.normalize_or(Vec3::Y).to_array(), col: [c[0] / k, c[1] / k, c[2] / k, mat] }).collect();
+    for t in m.idx.chunks_exact(3) {
+        let [a, b, c] = [map[t[0] as usize], map[t[1] as usize], map[t[2] as usize]];
+        if a != b && b != c && a != c {
+            out.idx.extend([a, b, c]);
+        }
+    }
+    out
+}
+
+/// Keeps every other lock of hair, half as wide again. A lock is stored as its front then
+/// its back, each a run of (left, right) pairs starting at `along` = 0.
+fn thin_hair(m: &MeshBuilder) -> MeshBuilder {
+    let starts: Vec<usize> = (0..m.verts.len()).step_by(2).filter(|&i| m.verts[i].col[1] < 0.001).chain([m.verts.len()]).collect();
+    let mut keep = vec![u32::MAX; m.verts.len()];
+    let mut out = MeshBuilder::default();
+    for (lock, s) in starts.windows(2).enumerate() {
+        if (lock / 2) % 2 != 0 {
+            continue;
+        }
+        for i in (s[0]..s[1]).step_by(2) {
+            let (a, b) = (Vec3::from(m.verts[i].pos), Vec3::from(m.verts[i + 1].pos));
+            let (mid, half) = ((a + b) * 0.5, (b - a) * 0.75);
+            for (j, p) in [(i, mid - half), (i + 1, mid + half)] {
+                keep[j] = out.verts.len() as u32;
+                let mut v = m.verts[j];
+                v.pos = p.to_array();
+                out.verts.push(v);
+            }
+        }
+    }
+    for t in m.idx.chunks_exact(3) {
+        if t.iter().all(|&i| keep[i as usize] != u32::MAX) {
+            out.idx.extend(t.iter().map(|&i| keep[i as usize]));
+        }
+    }
+    out
 }
 
 struct Reader<'a>(&'a [u8]);
@@ -125,15 +194,17 @@ impl Figure {
                 m.idx = (0..ni).map(|_| r.u32() as u32).collect();
                 (bone, m)
             })
-            .collect();
-        let mut parts: Vec<(usize, MeshBuilder)> = parts;
+            .collect::<Vec<(usize, MeshBuilder)>>();
+        let mut parts = parts;
         // the parcel, held against the chest; it has to stay the last part
         let mut parcel = MeshBuilder::default();
         let at = rest[CHEST] + Vec3::new(0.0, -0.10, -0.34);
         parcel.add_box(at, Vec3::new(0.21, 0.14, 0.15), Quat::IDENTITY, [0.23, 0.13, 0.055], M_PROP);
         parcel.add_box(at, Vec3::new(0.035, 0.142, 0.152), Quat::IDENTITY, [0.45, 0.36, 0.20], M_PROP);
         parts.push((CHEST, parcel));
-        Figure { skin, indices, rest, parts }
+        // the box is already as light as it gets
+        let lite = parts.iter().enumerate().map(|(i, (_, m))| if i + 1 == parts.len() { MeshBuilder { verts: m.verts.clone(), idx: m.idx.clone() } } else if m.verts.first().is_some_and(|v| v.col[3] == M_HAIR) { thin_hair(m) } else { cluster(m) }).collect();
+        Figure { skin, indices, rest, parts, lite }
     }
 
     /// Bone matrices in the figure's own space (feet at the origin), taking rest positions
@@ -254,6 +325,16 @@ impl Figure {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_far_model_is_much_lighter() {
+        let f = Figure::load();
+        let full: usize = f.parts.iter().map(|(_, m)| m.idx.len() / 3).sum();
+        let lite: usize = f.lite.iter().map(|m| m.idx.len() / 3).sum();
+        println!("full {full} lite {lite}");
+        assert!(lite * 3 < full, "{lite} of {full}");
+        assert!(f.lite.iter().all(|m| m.idx.iter().all(|&i| (i as usize) < m.verts.len())));
+    }
 
     #[test]
     fn theo_stands_six_foot_one_on_the_ground() {

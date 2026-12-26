@@ -55,7 +55,7 @@ const CONTROLS: [(&str, &str); 20] = [
     ("Space", "Handbrake"),
     ("In the air", "W / S tip the nose, A / D turn, Space + A / D roll"),
     ("Hold mouse", "Look around (springs back)"),
-    ("G", "Get out / back in; behind the van: trunk"),
+    ("G", "Get out / back in; behind the van: trunk (pad: right stick click)"),
     ("On foot", "W A S D walk, Shift run, Space jump, mouse looks"),
     ("C", "Change camera"),
     ("R", "Back onto the road"),
@@ -92,6 +92,8 @@ struct Pad {
     steer: f32,
     handbrake: bool,
     horn: bool,
+    /// on foot: left stick clicked or right trigger held
+    run: bool,
     look: Vec2,
     /// left stick, both axes (for panning the map)
     pan: Vec2,
@@ -124,6 +126,7 @@ enum Cmd {
     GraphicsCycle,
     Update,
     Map,
+    Walk,
 }
 
 /// Rows of the pause and settings menus.
@@ -602,6 +605,8 @@ struct Game {
     splash: Option<startlog::Splash>,
     /// the delivery run in free roam
     deliveries: Option<delivery::Route>,
+    /// the parcel is out of the van and in Theo's arms
+    in_hands: bool,
     /// the last car driven that we own: the garage falls back to it after looking at one for sale
     last_owned: usize,
     /// metres driven in free roam towards the next payout
@@ -910,6 +915,7 @@ impl Game {
             career: career::Career::default(),
             splash: None,
             deliveries: None,
+            in_hands: false,
             console: None,
             console_log: Vec::new(),
             nuke: None,
@@ -1498,9 +1504,23 @@ impl Game {
             }
             self.deliveries = Some(route);
         }
-        let Some(route) = self.deliveries.as_mut() else { return String::new() };
+        // on foot with a parcel to drop: go round the back, and it comes out once the liftgate is up
         let on_foot = self.walker.is_some();
-        let event = route.update([pos.x, pos.z], on_foot, dt);
+        let loaded = self.deliveries.as_ref().is_some_and(|r| matches!(r.phase, delivery::Phase::Carrying { .. }));
+        if !on_foot || !loaded {
+            self.in_hands = false;
+        } else if !self.in_hands && self.walker.as_ref().is_some_and(|w| self.at_trunk(w.pos)) {
+            self.set_trunk(true);
+            if self.doors.gate_open() >= 0.99 {
+                self.in_hands = true;
+                self.set_trunk(false);
+                self.sfx(Sfx::UiTick);
+            }
+        }
+        let in_hands = self.in_hands;
+        let Some(route) = self.deliveries.as_mut() else { return String::new() };
+        // collecting takes the van; handing over takes the parcel in his arms
+        let event = route.update([pos.x, pos.z], if loaded { in_hands } else { on_foot }, dt);
         match event {
             Some(delivery::Event::PickedUp) => {
                 self.banner("PARCEL ON BOARD", 2.0, [0.25, 0.70, 1.0, 1.0]);
@@ -1524,12 +1544,14 @@ impl Game {
             return "ALL DELIVERIES DONE".into();
         };
         match route.phase {
+            delivery::Phase::Idle if on_foot => "GET BACK IN THE VAN".to_string(),
             delivery::Phase::Idle => format!("{}: PICK UP AT {}", job.title.to_uppercase(), target.name),
             delivery::Phase::Carrying { left } => {
                 let clock = if left >= 0.0 { format!("{}:{:02}", left as u32 / 60, left as u32 % 60) } else { "LATE".into() };
                 let arrived = Vec2::new(pos.x, pos.z).distance(Vec2::from(job.door.unwrap_or(target.at))) < 45.0;
                 let what = match (job.door.is_some(), on_foot, arrived) {
-                    (true, true, _) => "CARRY THE PARCEL TO THE DOOR".to_string(),
+                    (true, true, _) if in_hands => "CARRY THE PARCEL TO THE DOOR".to_string(),
+                    (true, true, _) => "TAKE THE PARCEL FROM THE BACK OF THE VAN".to_string(),
                     (true, false, true) => "PARK, THEN PRESS G TO GET OUT".to_string(),
                     _ => format!("DELIVER TO {}", target.name),
                 };
@@ -2501,6 +2523,7 @@ impl Game {
             Cmd::Debug => self.debug = !self.debug,
             Cmd::Map => self.toggle_map(),
             Cmd::Pause => self.set_paused(true),
+            Cmd::Walk => self.toggle_walk(),
             Cmd::HudCycle => {
                 self.hud_mode = self.hud_mode.next();
                 self.note(&format!("HUD {}", self.hud_mode.name().to_uppercase()));
@@ -3353,6 +3376,8 @@ impl Game {
                 Button::DPadLeft if menus => Cmd::Left,
                 Button::DPadRight if menus => Cmd::Right,
                 Button::Select if menus => Cmd::Update,
+                Button::RightThumb => Cmd::Walk,
+                Button::North if self.walker.is_some() => Cmd::Walk,
                 Button::LeftTrigger | Button::West => Cmd::ShiftDown,
                 Button::RightTrigger | Button::East => Cmd::ShiftUp,
                 Button::North => Cmd::Camera,
@@ -3379,6 +3404,7 @@ impl Game {
             p.steer += s.abs().powf(1.5) * s.signum();
             p.handbrake |= gp.is_pressed(Button::South);
             p.horn |= gp.is_pressed(Button::LeftThumb);
+            p.run |= gp.is_pressed(Button::LeftThumb) || trig(Button::RightTrigger2) > 0.5;
             p.look += Vec2::new(dz(gp.value(Axis::RightStickX)), dz(gp.value(Axis::RightStickY)));
             p.pan += Vec2::new(dz(gp.value(Axis::LeftStickX)), -dz(gp.value(Axis::LeftStickY)));
             p.zoom += trig(Button::RightTrigger2) - trig(Button::LeftTrigger2);
@@ -3532,7 +3558,7 @@ impl Game {
             input = Input { handbrake: 1.0, ..Default::default() };
         }
         self.sync_walk_cursor();
-        let horn = horn && !in_menu;
+        let horn = horn && !in_menu && self.walker.is_none();
 
         // ---- physics at 1 kHz
         let solids: Vec<(f32, f32, f32, f32)> = {
@@ -3622,7 +3648,13 @@ impl Game {
         }
         if let Some(w) = self.walker.as_mut() {
             let k = &self.keys;
-            let mv = walker::Move { fwd: k.throttle as i32 as f32 - k.brake as i32 as f32, side: k.right as i32 as f32 - k.left as i32 as f32, run: self.mods.shift_key(), jump: k.handbrake };
+            // the pad only drives him while the game itself has the screen
+            let pad = if self.paused || self.map.open || self.screen != Screen::Playing { Pad::default() } else { self.pad };
+            // the right stick swings the camera; `pan.y` is positive with the left stick pulled back
+            w.look(pad.look.x * 2.8 * dt, -pad.look.y * 1.8 * dt);
+            let fwd = (k.throttle as i32 as f32 - k.brake as i32 as f32 - pad.pan.y).clamp(-1.0, 1.0);
+            let side = (k.right as i32 as f32 - k.left as i32 as f32 + pad.pan.x).clamp(-1.0, 1.0);
+            let mv = walker::Move { fwd, side, run: self.mods.shift_key() || pad.run, jump: k.handbrake || pad.handbrake };
             let hull = walker::Hull { pos: state.pos, rot: state.rot, half: Vec2::new(self.def.body.size[0], self.def.body.size[2]) * 0.5 };
             if dt > 0.0 {
                 w.step(dt, mv, &self.world, Some(&hull));

@@ -474,6 +474,7 @@ pub struct Renderer {
     figure: figure::Figure,
     fig_skin: GpuMesh,
     fig_parts: Vec<GpuMesh>,
+    fig_lite: Vec<GpuMesh>,
     fig_inst: wgpu::Buffer,
     fig_verts: Vec<Vertex>,
     /// set to draw the walking character
@@ -1147,6 +1148,7 @@ impl Renderer {
             n: figure.indices.len() as u32,
         };
         let fig_parts: Vec<GpuMesh> = figure.parts.iter().map(|(_, m)| mesh_to_gpu(&device, m, "figure part")).collect();
+        let fig_lite: Vec<GpuMesh> = figure.lite.iter().map(|m| mesh_to_gpu(&device, m, "figure part, far")).collect();
         let fig_inst = device.create_buffer(&wgpu::BufferDescriptor { label: Some("figure"), size: ((1 + fig_parts.len()) * std::mem::size_of::<Instance>()) as u64, usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
         let garage_shell = mesh_to_gpu(&device, &garage::place(garage::build_shell()), "garage");
         let garage_props = mesh_to_gpu(&device, &garage::place(garage::build_props()), "garage props");
@@ -1262,6 +1264,7 @@ impl Renderer {
             figure,
             fig_skin,
             fig_parts,
+            fig_lite,
             fig_verts: Vec::new(),
             fig_inst,
             walker: None,
@@ -2577,7 +2580,7 @@ impl Renderer {
             draw(&mut pass, &self.flap, &self.car_inst, 6..n_flaps);
             if self.walker.is_some() {
                 draw(&mut pass, &self.fig_skin, &self.fig_inst, 0..1);
-                for (i, part) in self.fig_parts.iter().enumerate() {
+                for (i, part) in self.fig_lite.iter().enumerate() {
                     draw(&mut pass, part, &self.fig_inst, i as u32 + 1..i as u32 + 2);
                 }
             }
@@ -2700,7 +2703,9 @@ impl Renderer {
             draw(&mut pass, own_wheel, &self.car_inst, 1..5);
             if self.walker.is_some() {
                 draw(&mut pass, &self.fig_skin, &self.fig_inst, 0..1);
-                for (i, part) in self.fig_parts.iter().enumerate() {
+                // the full head only when the camera is close enough to see it
+                let near = self.walker.as_ref().is_some_and(|p| cam.eye.distance(p.pos + Vec3::Y * 1.6) < 2.2);
+                for (i, part) in if near { &self.fig_parts } else { &self.fig_lite }.iter().enumerate() {
                     draw(&mut pass, part, &self.fig_inst, i as u32 + 1..i as u32 + 2);
                 }
             }
