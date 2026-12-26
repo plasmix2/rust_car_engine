@@ -1073,9 +1073,13 @@ impl Game {
                 Some(prompts::Action::Trunk) => {
                     let open = !self.doors.gate_wanted();
                     self.set_trunk(open);
+                    // turn to the lid
+                    if let Some(w) = self.walker.as_mut() {
+                        w.yaw = heading(s.rot);
+                    }
                 }
                 Some(prompts::Action::Door) => {
-                    self.doors.swing();
+                    self.doors.swing(true);
                 }
                 None => self.banner("WALK UP TO THE DRIVER DOOR OR THE TRUNK", 1.4, [1.0, 0.45, 0.3, 1.0]),
             }
@@ -1088,7 +1092,7 @@ impl Game {
             self.banner("STOP THE CAR FIRST", 1.4, [1.0, 0.45, 0.3, 1.0]);
             return;
         }
-        self.doors.swing();
+        self.doors.swing(false);
     }
 
     /// The things near the van that can be used on foot.
@@ -1149,7 +1153,7 @@ impl Game {
         let spot = walker::door_spot(s.pos, s.rot, half, seat.z);
         let y = self.world.ground_y(spot.x, spot.z);
         let face = heading(s.rot);
-        self.walker = Some(walker::Walker::new(Vec3::new(spot.x, y, spot.z), face + std::f32::consts::FRAC_PI_2));
+        self.walker = Some(walker::Walker::new(Vec3::new(spot.x, y, spot.z), face - 0.55));
         if let Some(w) = self.walker.as_mut() {
             w.cam_yaw = face;
         }
@@ -3706,6 +3710,7 @@ impl Game {
             let fwd = (k.throttle as i32 as f32 - k.brake as i32 as f32 - pad.pan.y).clamp(-1.0, 1.0);
             let side = (k.right as i32 as f32 - k.left as i32 as f32 + pad.pan.x).clamp(-1.0, 1.0);
             let mv = walker::Move { fwd, side, run: self.mods.shift_key() || pad.run, jump: k.handbrake || pad.handbrake };
+            let mv = if self.doors.swinging() { walker::Move::default() } else { mv };
             let hull = walker::Hull { pos: state.pos, rot: state.rot, half: Vec2::new(self.def.body.size[0], self.def.body.size[2]) * 0.5 };
             if dt > 0.0 {
                 w.step(dt, mv, &self.world, Some(&hull));
@@ -4297,8 +4302,23 @@ impl Game {
             // the ghost and other players go down the same path
             r.others.clear();
             r.set_doors(self.doors.door_open(), self.doors.gate_open());
+            // getting in or out: where Theo is, in the van's own frame
+            let (at, back) = (state.pos, state.rot.inverse());
+            r.climb = self.doors.climb().map(|(sat, near, hand)| {
+                let feet = self.walker.as_ref().map(|w| back * (w.pos - at));
+                render::figure::Climb { sat, near, hand, from: feet, door: self.doors.door_open() }
+            });
             let carrying = self.in_hands;
-            r.walker = self.walker.as_ref().map(|w| render::figure::Pose { pos: w.pos, yaw: w.yaw, stride: w.stride, speed: w.speed, grounded: w.grounded, idle: w.idle, carrying });
+            let gate = self.doors.gate_open();
+            let lid = self.walker.as_ref().filter(|w| gate > 0.0 && gate < 1.0 && doors::behind(state.pos, state.rot, Vec2::new(self.def.body.size[0], self.def.body.size[2]) * 0.5, w.pos)).map(|_| {
+                // the middle of its lower edge, swinging about the top
+                let eye = render::driver_eye(&self.def);
+                let body = |h: f32, d: f32| Vec3::new(0.0, eye.y + h - 1.33, eye.z + d - 2.30);
+                let hinge = body(1.66, 4.60);
+                let edge = hinge + Quat::from_rotation_x(-1.45 * gate) * (body(0.78, 4.84) - hinge);
+                (state.pos + state.rot * edge, (4.0 * gate * (1.0 - gate)).powf(0.3))
+            });
+            r.walker = self.walker.as_ref().filter(|_| !self.doors.swinging()).map(|w| render::figure::Pose { pos: w.pos, yaw: w.yaw, stride: w.stride, speed: w.speed, grounded: w.grounded, idle: w.idle, carrying, reach: lid });
             if let Some(g) = self.stage.ghost().filter(|_| !free) {
                 r.others.push(g);
             }

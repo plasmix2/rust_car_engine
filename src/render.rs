@@ -484,6 +484,8 @@ pub struct Renderer {
     wheel_radius: f32,
     /// the gear he last saw, and when it changed
     shift: (i8, f32),
+    /// set while he is getting in or out by the driver's door
+    pub climb: Option<figure::Climb>,
     /// set to draw the walking character
     pub walker: Option<figure::Pose>,
     doors_open: (f32, f32),
@@ -1285,6 +1287,7 @@ impl Renderer {
             shift: (0, -10.0),
             fig_inst,
             walker: None,
+            climb: None,
             doors_open: (0.0, 0.0),
             gate,
             structures,
@@ -2469,8 +2472,11 @@ impl Renderer {
                 shifter: car::steering_wheel_mount(&self.car_def).0 + Vec3::new(0.32, -0.05, -0.08),
                 reach: (t * std::f32::consts::PI).sin().max(0.0).powf(0.6),
             };
-            let mut m = self.figure.drive(&d);
-            if fx.inside {
+            let mut m = match &self.climb {
+                Some(c) => self.figure.climb(&d, c),
+                None => self.figure.drive(&d),
+            };
+            if fx.inside && self.climb.is_none_or(|c| c.sat > 0.9) {
                 // his own head is where the camera is: fold it away into his chest
                 let p = m[2].transform_point3(eye + Vec3::new(0.0, -0.45, 0.1) - d.hips + self.figure.hips_rest());
                 let gone = Mat4::from_cols(glam::Vec4::ZERO, glam::Vec4::ZERO, glam::Vec4::ZERO, p.extend(1.0));
@@ -2632,7 +2638,7 @@ impl Renderer {
             draw(&mut pass, far_body, &self.car_inst, 0..1);
             draw(&mut pass, far_wheel, &self.car_inst, 1..5);
             draw(&mut pass, &self.flap, &self.car_inst, 6..n_flaps);
-            if self.walker.is_some() {
+            if self.walker.is_some() || self.climb.is_some() {
                 draw(&mut pass, &self.fig_skin, &self.fig_inst, 0..1);
                 for (i, part) in self.fig_lite.iter().enumerate() {
                     draw(&mut pass, part, &self.fig_inst, i as u32 + 1..i as u32 + 2);

@@ -46,6 +46,23 @@ pub struct Pose {
     pub idle: f32,
     /// holding a parcel in both arms
     pub carrying: bool,
+    /// something the right hand is on (world), and how much
+    pub reach: Option<(Vec3, f32)>,
+}
+
+/// Getting in or out of the van by the driver's door.
+#[derive(Clone, Copy, Debug)]
+pub struct Climb {
+    /// 0 standing beside the door .. 1 sat at the wheel
+    pub sat: f32,
+    /// 0 where he walked from (or is walking to) .. 1 beside the door
+    pub near: f32,
+    /// how much a hand is on the door's handle
+    pub hand: f32,
+    /// his feet on the ground (car frame), while the game has him on foot
+    pub from: Option<Vec3>,
+    /// how open the door is
+    pub door: f32,
 }
 
 /// Theo at the wheel. Everything is in the car's own frame (which faces -z like the figure).
@@ -301,12 +318,14 @@ impl Figure {
             }
         }
 
-        let mut world = [Mat4::IDENTITY; BONES];
-        for b in 0..BONES {
-            let at = if b == 0 { self.rest[0] } else { self.rest[b] - self.rest[PARENT[b]] };
-            let local = Mat4::from_rotation_translation(q[b], at);
-            world[b] = if b == 0 { local } else { world[PARENT[b]] * local };
+        if let Some((at, weight)) = p.reach {
+            let local = ry(-p.yaw) * (at - p.pos);
+            let [u, f, h] = self.arm(&self.chain(&q, self.rest[0]), UPPER_R, local, Vec3::NEG_Z, Vec3::new(0.6, -1.0, 0.3));
+            for (bone, to) in [(UPPER_R, u), (FORE_R, f), (HAND_R, h)] {
+                q[bone] = q[bone].slerp(to, weight);
+            }
         }
+        let world = self.chain(&q, self.rest[0]);
         let mut m: [Mat4; BONES] = std::array::from_fn(|b| world[b] * Mat4::from_translation(-self.rest[b]));
         // plant the lower foot on the ground, whatever the legs are doing
         let low = [FOOT_L, FOOT_R].map(|f| world[f].w_axis.y - self.rest[f].y);
@@ -318,8 +337,103 @@ impl Figure {
         m
     }
 
+    /// Local rotations of the upper arm, forearm and hand that put the wrist at `wrist` with the
+    /// palm facing `palm` and the elbow towards `pole`, the body being posed as in `world`.
+    fn arm(&self, world: &[Mat4; BONES], upper: usize, wrist: Vec3, palm: Vec3, pole: Vec3) -> [Quat; 3] {
+        let (fore, hand) = (upper + 1, upper + 2);
+        let shoulder = world[PARENT[upper]].transform_point3(self.rest[upper] - self.rest[PARENT[upper]]);
+        let (ua, fa) = (self.rest[fore] - self.rest[upper], self.rest[hand] - self.rest[fore]);
+        let bend = elbow(shoulder, wrist, ua.length(), fa.length(), pole);
+        let parent = Quat::from_mat4(&world[PARENT[upper]]);
+        // upper arm: bring it down from the rest pose first, so the shoulder is not wrung
+        let down = Quat::from_rotation_arc(ua.normalize(), Vec3::NEG_Y);
+        let r_up = Quat::from_rotation_arc(Vec3::NEG_Y, (bend - shoulder).normalize_or(Vec3::NEG_Y)) * down;
+        let have = r_up * fa.normalize();
+        let want = (wrist - bend).normalize_or(have);
+        let r_fore = Quat::from_rotation_arc(have, want) * r_up;
+        // turn the forearm so the palm faces what it holds (palms face down at rest)
+        let flat = |v: Vec3| (v - want * v.dot(want)).normalize_or_zero();
+        let (now, to) = (flat(r_fore * Vec3::NEG_Y), flat(palm));
+        let angle = now.cross(to).dot(want).atan2(now.dot(to));
+        let half = Quat::from_axis_angle(fa.normalize(), 0.5 * angle);
+        [parent.inverse() * r_up, r_up.inverse() * r_fore * half, half]
+    }
+
+    /// World transforms of the bones, the hips at `hips`.
+    fn chain(&self, q: &[Quat; BONES], hips: Vec3) -> [Mat4; BONES] {
+        let mut world = [Mat4::IDENTITY; BONES];
+        for b in 0..BONES {
+            let at = if b == 0 { hips } else { self.rest[b] - self.rest[PARENT[b]] };
+            let local = Mat4::from_rotation_translation(q[b], at);
+            world[b] = if b == 0 { local } else { world[PARENT[b]] * local };
+        }
+        world
+    }
+
+    /// Climbing in (or, run backwards, out), in the car's frame. `d` is the seated pose.
+    pub fn climb(&self, d: &Drive, c: &Climb) -> [Mat4; BONES] {
+        let rx = Quat::from_rotation_x;
+        let ry = Quat::from_rotation_y;
+        let rz = Quat::from_rotation_z;
+        let seated = self.drive_rig(d);
+        // beside the open door, behind the arc it swings through
+        let ground = c.from.map_or(d.hips.y - 0.62, |f| f.y);
+        let spot = Vec3::new(d.hips.x - 0.82, ground, d.hips.z + 0.35);
+        let feet = c.from.unwrap_or(spot).lerp(spot, c.near);
+        let stand_hips = feet + Vec3::Y * (self.rest[HIPS].y + 0.02);
+        let mut stand = [Quat::IDENTITY; BONES];
+        stand[HIPS] = ry(-0.55);
+        for (upper, side) in [(UPPER_L, -1.0f32), (UPPER_R, 1.0)] {
+            let dir = (self.rest[upper + 1] - self.rest[upper]).normalize();
+            stand[upper] = Quat::from_rotation_arc(dir, Vec3::new(side * 0.09, -1.0, 0.02).normalize());
+            stand[upper + 1] = rx(0.2);
+        }
+        // ducking in: right leg into the footwell first
+        let mut duck = stand;
+        duck[HIPS] = ry(-0.15) * rx(-0.15);
+        duck[SPINE] = rx(-0.3);
+        duck[CHEST] = rx(-0.25);
+        duck[NECK] = rx(-0.15);
+        duck[HEAD] = rx(0.25);
+        (duck[THIGH_R], duck[SHIN_R]) = (rx(1.35), rx(-1.1));
+        (duck[THIGH_L], duck[SHIN_L]) = (rx(0.25), rx(-0.4));
+        // on the seat with the left leg still to come in
+        let mut perch = seated;
+        perch[SPINE] = rx(-0.15);
+        perch[HEAD] = rx(0.1);
+        (perch[THIGH_L], perch[SHIN_L]) = (rz(-0.55) * rx(0.9), rx(-0.7));
+        let mid = stand_hips.lerp(d.hips, 0.45) + Vec3::new(0.0, 0.02, 0.0);
+        let keys = [(0.0, stand, stand_hips), (0.38, duck, mid), (0.7, perch, d.hips + Vec3::new(-0.07, 0.03, 0.0)), (1.0, seated, d.hips)];
+        let k = (0..3).find(|&k| c.sat <= keys[k + 1].0).unwrap_or(2);
+        let ((a, qa, ha), (b, qb, hb)) = (keys[k], keys[k + 1]);
+        let t = ((c.sat - a) / (b - a)).clamp(0.0, 1.0);
+        let t = t * t * (3.0 - 2.0 * t);
+        let mut q: [Quat; BONES] = std::array::from_fn(|i| qa[i].slerp(qb[i], t));
+        let hips = ha.lerp(hb, t);
+        if c.hand > 0.0 {
+            // the handle goes round with the door; the nearer hand takes it
+            let hinge = Vec3::new(-0.90, d.hips.y + 0.45, d.hips.z - 0.97);
+            let shut = Vec3::new(-1.0, d.hips.y + 0.45, d.hips.z - 0.04);
+            let handle = hinge + ry(-1.1 * c.door) * (shut - hinge);
+            let world = self.chain(&q, hips);
+            let upper = if c.sat > 0.5 { UPPER_L } else { UPPER_R };
+            let pole = Vec3::new(if upper == UPPER_L { -0.6 } else { 0.6 }, -1.0, 0.3);
+            let [u, f, h] = self.arm(&world, upper, handle + Vec3::new(0.03, 0.0, 0.06), Vec3::X, pole);
+            for (bone, to) in [(upper, u), (upper + 1, f), (upper + 2, h)] {
+                q[bone] = q[bone].slerp(to, c.hand);
+            }
+        }
+        let world = self.chain(&q, hips);
+        std::array::from_fn(|b| world[b] * Mat4::from_translation(-self.rest[b]))
+    }
+
     /// Bone matrices for sitting at the wheel, taking rest positions to the car's frame.
     pub fn drive(&self, d: &Drive) -> [Mat4; BONES] {
+        let world = self.chain(&self.drive_rig(d), d.hips);
+        std::array::from_fn(|b| world[b] * Mat4::from_translation(-self.rest[b]))
+    }
+
+    fn drive_rig(&self, d: &Drive) -> [Quat; BONES] {
         let rx = Quat::from_rotation_x;
         let ry = Quat::from_rotation_y;
         let mut q = [Quat::IDENTITY; BONES];
@@ -354,31 +468,16 @@ impl Figure {
                 grip = grip.lerp(d.shifter, d.reach) + Vec3::Y * 0.05 * (d.reach * std::f32::consts::PI).sin();
                 palm = palm.lerp(Vec3::NEG_Y, d.reach).normalize_or(Vec3::NEG_Y);
             }
-            let shoulder = world[upper].w_axis.truncate();
             // the wrist sits a palm's length short of what the fingers hold
+            let shoulder = world[upper].w_axis.truncate();
             let wrist = grip + (shoulder - grip).normalize_or_zero() * 0.075 - palm * 0.02;
-            let (ua, fa) = (self.rest[fore] - self.rest[upper], self.rest[hand] - self.rest[fore]);
-            let bend = elbow(shoulder, wrist, ua.length(), fa.length(), Vec3::new(side * 0.55, -1.0, 0.15));
-            let parent = Quat::from_mat4(&world[PARENT[upper]]);
-            // upper arm: bring it down from the rest pose first, so the shoulder is not wrung
-            let down = Quat::from_rotation_arc(ua.normalize(), Vec3::NEG_Y);
-            let r_up = Quat::from_rotation_arc(Vec3::NEG_Y, (bend - shoulder).normalize()) * down;
-            let have = r_up * fa.normalize();
-            let want = (wrist - bend).normalize_or(have);
-            let r_fore = Quat::from_rotation_arc(have, want) * r_up;
-            // turn the forearm so the palm faces what it holds (palms face down at rest)
-            let flat = |v: Vec3| (v - want * v.dot(want)).normalize_or_zero();
-            let (now, to) = (flat(r_fore * Vec3::NEG_Y), flat(palm));
-            let angle = now.cross(to).dot(want).atan2(now.dot(to));
-            let half = Quat::from_axis_angle(fa.normalize(), 0.5 * angle);
-            q[upper] = parent.inverse() * r_up;
-            q[fore] = r_up.inverse() * r_fore * half;
-            q[hand] = half;
+            let [u, f, h] = self.arm(&world, upper, wrist, palm, Vec3::new(side * 0.55, -1.0, 0.15));
+            (q[upper], q[fore], q[hand]) = (u, f, h);
             for b in [upper, fore, hand] {
                 place(b, &q, &mut world);
             }
         }
-        std::array::from_fn(|b| world[b] * Mat4::from_translation(-self.rest[b]))
+        q
     }
 
     /// Instances for the driver. From his own eyes the head and everything on it is left out.
@@ -487,7 +586,7 @@ mod tests {
     #[test]
     fn theo_stands_six_foot_one_on_the_ground() {
         let f = Figure::load();
-        let pose = Pose { pos: Vec3::ZERO, yaw: 0.0, stride: 0.0, speed: 0.0, grounded: true, idle: 0.0, carrying: false };
+        let pose = Pose { pos: Vec3::ZERO, yaw: 0.0, stride: 0.0, speed: 0.0, grounded: true, idle: 0.0, carrying: false, reach: None };
         let m = f.pose(&pose);
         let mut v = Vec::new();
         f.skin(&m, false, &mut v);
