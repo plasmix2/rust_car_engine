@@ -591,6 +591,8 @@ struct Game {
     money: u32,
     owned: std::collections::BTreeSet<String>,
     career: career::Career,
+    /// the loading window shown until the game can draw
+    splash: Option<startlog::Splash>,
     /// the delivery run in free roam, and the (job, carrying) the map waypoint was last set for
     deliveries: Option<delivery::Route>,
     delivery_marked: Option<(usize, bool)>,
@@ -891,6 +893,7 @@ impl Game {
             last_owned: car_idx,
             roam_m: 0.0,
             career: career::Career::default(),
+            splash: None,
             deliveries: None,
             delivery_marked: None,
             console: None,
@@ -4450,6 +4453,9 @@ impl ApplicationHandler for Game {
         startlog::line("window open, starting graphics");
         self.build_renderer();
         startlog::line("graphics ready");
+        if let Some(mut s) = self.splash.take() {
+            s.close();
+        }
         if let Some(d) = self.demo.clone() {
             self.run_demo(d);
             el.exit();
@@ -4807,8 +4813,10 @@ fn main() {
     startlog::line("car loaded");
     let el = EventLoop::new().expect("event loop");
     el.set_control_flow(ControlFlow::Poll);
+    let splash = demo.is_none().then(startlog::splash);
     startlog::line("building the world");
     let mut game = Game::new(def, &path, chosen, demo);
+    game.splash = splash;
     startlog::line("world built, opening the window");
     el.run_app(&mut game).expect("run");
 }

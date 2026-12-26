@@ -9,6 +9,9 @@ fn path() -> Option<PathBuf> {
 }
 
 pub fn line(text: &str) {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    let t = START.get_or_init(std::time::Instant::now).elapsed().as_secs_f32();
+    let text = format!("{t:7.2}s  {text}");
     eprintln!("[apex] {text}");
     if cfg!(test) {
         return;
@@ -42,3 +45,48 @@ pub fn show(text: &str) {
 
 #[cfg(not(windows))]
 pub fn show(_text: &str) {}
+
+/// A plain "Loading" window, up while the world and the graphics are built (before the game's
+/// own window can draw anything).
+pub struct Splash(#[cfg(windows)] Option<windows::Win32::Foundation::HWND>);
+
+#[cfg(windows)]
+pub fn splash() -> Splash {
+    use windows::Win32::Graphics::Gdi::UpdateWindow;
+    use windows::Win32::UI::WindowsAndMessaging::*;
+    use windows_core::w;
+    // SS_CENTER | SS_CENTERIMAGE
+    const CENTRED: u32 = 0x1 | 0x200;
+    let (width, height) = (420, 140);
+    unsafe {
+        let x = (GetSystemMetrics(SM_CXSCREEN) - width) / 2;
+        let y = (GetSystemMetrics(SM_CYSCREEN) - height) / 2;
+        let h = CreateWindowExW(WS_EX_APPWINDOW, w!("STATIC"), w!("Loading Apex Rally..."), WS_POPUP | WS_VISIBLE | WS_BORDER | WINDOW_STYLE(CENTRED), x, y, width, height, None, None, None, None).ok();
+        if let Some(h) = h {
+            let _ = UpdateWindow(h);
+            // let Windows paint it before this thread gets busy
+            let mut m = MSG::default();
+            while PeekMessageW(&mut m, None, 0, 0, PM_REMOVE).as_bool() {
+                let _ = TranslateMessage(&m);
+                DispatchMessageW(&m);
+            }
+        }
+        Splash(h)
+    }
+}
+
+#[cfg(not(windows))]
+pub fn splash() -> Splash {
+    Splash()
+}
+
+impl Splash {
+    pub fn close(&mut self) {
+        #[cfg(windows)]
+        if let Some(h) = self.0.take() {
+            unsafe {
+                let _ = windows::Win32::UI::WindowsAndMessaging::DestroyWindow(h);
+            }
+        }
+    }
+}

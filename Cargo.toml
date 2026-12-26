@@ -32,7 +32,7 @@ winresource = "0.1"
 libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
-windows = { version = "0.62", features = ["Foundation", "Win32_UI_WindowsAndMessaging", "Gaming_Input", "Gaming_Input_ForceFeedback", "Media_Control"] }
+windows = { version = "0.62", features = ["Foundation", "Win32_UI_WindowsAndMessaging", "Win32_Graphics_Gdi", "Gaming_Input", "Gaming_Input_ForceFeedback", "Media_Control"] }
 windows-core = "0.62"
 windows-numerics = "0.3"
 hidapi = { version = "2.6", default-features = false, features = ["windows-native"] }
