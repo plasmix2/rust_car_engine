@@ -32,6 +32,8 @@ mod boat;
 mod van;
 #[path = "../../src/render/van_shape.rs"]
 mod van_shape;
+#[path = "../../src/render/door.rs"]
+mod door;
 mod gfx;
 #[path = "../../src/render/ocean.rs"]
 mod ocean;
