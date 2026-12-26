@@ -84,6 +84,17 @@ fn fs_post(in: PV) -> @location(0) vec4<f32> {
                 + textureSampleLevel(hdr, post_s, uv + vec2<f32>(0.0, t.y), 0.0).rgb + textureSampleLevel(hdr, post_s, uv - vec2<f32>(0.0, t.y), 0.0).rgb) * 0.25;
         c = max(c + clamp(c - bl, vec3<f32>(-0.4), vec3<f32>(0.4)) * g.screen.w, vec3<f32>(0.0));
     }
+    // comic: ink lines where the brightness or colour jumps
+    var ink = 0.0;
+    if (style_is(4.0)) {
+        let t = max(1.0, g.screen.y / 800.0) / g.screen.xy;
+        let e = vec3<f32>(0.04);
+        let a1 = log(textureSampleLevel(hdr, post_s, uv + vec2<f32>(t.x, t.y), 0.0).rgb + e);
+        let a2 = log(textureSampleLevel(hdr, post_s, uv - vec2<f32>(t.x, t.y), 0.0).rgb + e);
+        let b1 = log(textureSampleLevel(hdr, post_s, uv + vec2<f32>(t.x, -t.y), 0.0).rgb + e);
+        let b2 = log(textureSampleLevel(hdr, post_s, uv - vec2<f32>(t.x, -t.y), 0.0).rgb + e);
+        ink = smoothstep(0.45, 0.95, length(a1 - a2) + length(b1 - b2));
+    }
     // ambient occlusion: the nooks and the places where things meet get less of the sky's light
     if (g.warp_c.y > 0.0) {
         let a = textureSampleLevel(ao_t, post_s, uv, 0.0).r;
@@ -166,7 +177,18 @@ fn fs_post(in: PV) -> @location(0) vec4<f32> {
         c = c * (1.0 + 6.0 * wo) + vec3<f32>(1.0, 0.97, 0.92) * 40.0 * wo * wo * (1.0 - 0.5 * length(q));
     }
     c *= 1.0 - gone;
+    c *= 1.0 - 0.93 * ink;
     var o = tonemap(c, in.pos.xy);
+    if (style_is(2.0)) {
+        // film: grain, and cinema bars (2.39 : 1)
+        o += (hash21(in.pos.xy * 0.61 + vec2<f32>(g.eye.w * 53.0, g.eye.w * 29.0)) - 0.5) * 0.018;
+        let half = 0.5 * min(g.screen.x / g.screen.y / 2.39, 1.0);
+        o *= step(abs(in.uv.y - 0.5), half);
+    } else if (style_is(5.0)) {
+        // the lines of an old screen
+        let pitch = max(3.0, floor(g.screen.y / 270.0));
+        o *= 0.86 + 0.14 * step(1.0, in.pos.y % pitch);
+    }
     // film grain and the fade to black at the end of the cutscene
     if (g.cine.y > 0.0) {
         o += (hash21(in.pos.xy * 0.73 + vec2<f32>(g.eye.w * 91.0, g.eye.w * 37.0)) - 0.5) * g.cine.y;
