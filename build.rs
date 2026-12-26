@@ -10,8 +10,8 @@ fn main() {
     let mut res = winresource::WindowsResource::new();
     // id 1: the window loads it back from here for the title bar and taskbar
     res.set_icon_with_id("packaging/windows/apex.ico", "1");
-    res.set("ProductName", "Apex Rally");
-    res.set("FileDescription", "Apex Rally");
+    res.set("ProductName", "The Last Delivery");
+    res.set("FileDescription", "The Last Delivery");
     if let Err(e) = res.compile() {
         // a missing resource compiler should not stop the game from building
         println!("cargo:warning=could not embed the app icon: {e}");

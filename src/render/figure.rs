@@ -470,7 +470,20 @@ impl Figure {
             }
             // the wrist sits a palm's length short of what the fingers hold
             let shoulder = world[upper].w_axis.truncate();
-            let wrist = grip + (shoulder - grip).normalize_or_zero() * 0.075 - palm * 0.02;
+            // The fingers roll round a point past the knuckles and off the palm (see `closed`):
+            // put the wrist where that point lands on what is held, along the way the forearm
+            // really points, which is only known once the arm is solved
+            let mut wrist = grip + (shoulder - grip).normalize_or_zero() * 0.085;
+            for _ in 0..4 {
+                let [u, f, h] = self.arm(&world, upper, wrist, palm, Vec3::new(side * 0.55, -1.0, 0.15));
+                (q[upper], q[fore], q[hand]) = (u, f, h);
+                for b in [upper, fore, hand] {
+                    place(b, &q, &mut world);
+                }
+                let along = (world[hand].w_axis - world[fore].w_axis).truncate().normalize_or(Vec3::NEG_Z);
+                let off = (palm - along * palm.dot(along)).normalize_or(Vec3::NEG_Y);
+                wrist = grip - along * 0.082 - off * 0.03;
+            }
             let [u, f, h] = self.arm(&world, upper, wrist, palm, Vec3::new(side * 0.55, -1.0, 0.15));
             (q[upper], q[fore], q[hand]) = (u, f, h);
             for b in [upper, fore, hand] {

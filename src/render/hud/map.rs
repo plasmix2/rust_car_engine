@@ -1,5 +1,5 @@
 //! The full-screen stage map (M): painted terrain, rivers, the road coloured by surface, bridges,
-//! jumps, corners, trees when zoomed in, your trail, the ghost and other players, the waypoint and
+//! jumps, corners, trees when zoomed in, your trail, other players, the waypoint and
 //! the route to it, plus a legend, scale bar, compass and clickable buttons.
 use super::*;
 use super::menus::{DARK, ORANGE};
@@ -22,14 +22,8 @@ pub struct MapFrame {
     pub car: [f32; 2],
     pub fwd: [f32; 2],
     pub car_idx: usize,
-    pub ghost: Option<[f32; 2]>,
     pub others: Vec<[f32; 2]>,
     pub trail: Vec<[f32; 2]>,
-    pub free: bool,
-    pub lap: u32,
-    pub time: f32,
-    pub best: Option<f32>,
-    pub progress: f32,
 }
 
 const ROUTE: Col = [0.25, 0.70, 1.0, 1.0];
@@ -368,13 +362,7 @@ pub fn draw(b: &mut HudBuilder, hits: &mut Vec<([f32; 4], Hit)>, hover: Option<H
         }
     }
 
-    // ---------------- ghost, other players, waypoint, car ----------------
-    if let Some(g) = f.ghost {
-        let s = sp(g);
-        b.disc(s.x, s.y, 9.0 * u, fa([1.0, 1.0, 1.0, 0.25]));
-        b.ring(s.x, s.y, 7.0 * u, 9.0 * u, fa([1.0, 1.0, 1.0, 0.7]));
-        st(b, s.x, s.y - 20.0 * u, 13.0 * u, "GHOST", fa([1.0, 1.0, 1.0, 0.7]), Align::Center, false, 0.08, u);
-    }
+    // ---------------- other players, waypoint, car ----------------
     for o in &f.others {
         let s = sp(*o);
         b.disc(s.x, s.y, 9.0 * u, fa([0.0, 0.0, 0.0, 0.6]));
@@ -428,18 +416,13 @@ pub fn draw(b: &mut HudBuilder, hits: &mut Vec<([f32; 4], Hit)>, hover: Option<H
     }
     // title
     para(b, lx, 64.0 * u, 8.0 * u, 92.0 * u, 0.0, fa(ACC), fa(ORANGE));
-    it(b, lx + 30.0 * u, 92.0 * u, 56.0 * u, "STAGE MAP", fa(TEXT), Align::Left, false, u);
+    it(b, lx + 30.0 * u, 92.0 * u, 56.0 * u, "MAP", fa(TEXT), Align::Left, false, u);
     st(b, lx + 32.0 * u, 138.0 * u, 22.0 * u, &d.name.to_uppercase(), fa(ACC), Align::Left, false, 0.08, u);
     // facts, two to a row, as on the stage details page
-    let mut facts: Vec<(String, String)> = vec![
+    let facts: Vec<(String, String)> = vec![
         ("LENGTH".into(), format!("{:.2} KM", d.length / 1000.0)),
         ("YOU ARE AT".into(), format!("KM {:.2}", d.km_at(f.car_idx) / 1000.0)),
     ];
-    if !f.free {
-        let run = if f.lap == 0 { "STAGE".to_string() } else { format!("LAP {}", f.lap) };
-        facts.push((format!("{run}  \u{00b7}  {:.0}%", f.progress.clamp(0.0, 1.0) * 100.0), fmt_time(f.time)));
-        facts.push((if f.lap == 0 { "BEST TIME" } else { "BEST LAP" }.into(), f.best.map(fmt_time).unwrap_or_else(|| "None yet".into())));
-    }
     let fy0 = 196.0 * u;
     let fw = 210.0 * u;
     for (k, (label, v)) in facts.iter().enumerate() {
@@ -541,9 +524,9 @@ pub fn draw(b: &mut HudBuilder, hits: &mut Vec<([f32; 4], Hit)>, hover: Option<H
             ("Click", "Set waypoint", None),
             ("Right click", "Clear", None),
             ("C", "Follow car", Some(map::BTN_CENTRE)),
-            ("F", "Whole stage", Some(map::BTN_FIT)),
+            ("F", "Whole map", Some(map::BTN_FIT)),
         ];
-        if f.free && f.waypoint.is_some() {
+        if f.waypoint.is_some() {
             list.push(("Enter", "Drive there now", Some(map::BTN_TRAVEL)));
         }
         let mut hx = lx;

@@ -703,6 +703,18 @@ fn screen(uv: vec2<f32>, cluster: bool) -> vec3<f32> {
         } else {
             c += select(vec3<f32>(0.25, 0.6, 0.9), vec3<f32>(0.9, 0.08, 0.04), gear < 0) * cov(seg(p, vec2<f32>(-0.05, 0.32), vec2<f32>(0.05, 0.32)) - 0.009, px);
         }
+        // the check engine lamp: an amber engine block between the dials
+        if (g.warp_c.z > 0.0) {
+            let q = p - vec2<f32>(0.0, 0.86);
+            let box = abs(q - vec2<f32>(0.005, -0.01)) - vec2<f32>(0.055, 0.035);
+            var d = max(box.x, box.y);
+            d = min(d, seg(q, vec2<f32>(-0.030, 0.050), vec2<f32>(0.030, 0.050)) - 0.008);
+            d = min(d, seg(q, vec2<f32>(0.0, 0.025), vec2<f32>(0.0, 0.050)) - 0.008);
+            d = min(d, seg(q, vec2<f32>(-0.090, -0.035), vec2<f32>(-0.090, 0.020)) - 0.008);
+            d = min(d, seg(q, vec2<f32>(-0.090, -0.008), vec2<f32>(-0.050, -0.008)) - 0.008);
+            d = min(d, seg(q, vec2<f32>(0.085, -0.045), vec2<f32>(0.085, 0.015)) - 0.012);
+            c += vec3<f32>(2.2, 0.85, 0.02) * cov(d, px) * g.warp_c.z;
+        }
         return c * 0.9;
     }
     // the centre screen: a map with the van's arrow on the left, tiles on the right

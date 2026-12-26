@@ -1,6 +1,5 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 mod audio;
-mod career;
 mod delivery;
 mod startlog;
 mod car_def;
@@ -28,6 +27,7 @@ mod void;
 mod walker;
 mod doors;
 mod prompts;
+mod checkengine;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -43,9 +43,9 @@ use winit::window::{CursorGrabMode, Fullscreen, Window, WindowId};
 use car_def::CarDef;
 use common::{Env, Input, Sfx, VehicleState};
 use quality::Preset;
-use render::hud::{CarCard, Front, Hit, HudMode, LobbyPlayer, MenuHud, MenuRow, OnlineHud, Paint, StageCard, Tile, TuneHud, TuneRow, UpdateNote, UpdatePanel};
+use render::hud::{CarCard, Front, Hit, HudMode, LobbyPlayer, MenuHud, MenuRow, OnlineHud, Paint, Tile, TuneHud, TuneRow, UpdateNote, UpdatePanel};
 use render::{Camera, Renderer};
-use stage::{Event, Stage};
+use stage::Stage;
 use world::World;
 
 const PHYSICS_DT: f32 = 1.0 / 250.0;
@@ -60,14 +60,14 @@ const CONTROLS: [(&str, &str); 20] = [
     ("On foot", "W A S D walk, Shift run, Space jump, mouse looks"),
     ("C", "Change camera"),
     ("R", "Back onto the road"),
-    ("Enter", "Restart the stage"),
+    ("Enter", "Confirm"),
     ("T", "Time of day"),
     ("P", "Rain on / off"),
     ("L  /  H", "Headlights / horn"),
-    ("M", "Stage map (drag, scroll, click a waypoint)"),
+    ("M", "Map (drag, scroll, click a waypoint)"),
     ("N", "Sound on / off"),
     ("E  /  Q", "Shift up / down"),
-    ("F2  /  F4", "HUD style / graphics preset"),
+    ("F2  /  F4  /  F6", "HUD / graphics preset / style"),
     ("U", "Install an update, when one is offered"),
     ("F11", "Full screen"),
     ("Esc", "Pause menu"),
@@ -125,6 +125,7 @@ enum Cmd {
     Select,
     HudCycle,
     GraphicsCycle,
+    StyleCycle,
     Update,
     Map,
     Walk,
@@ -134,9 +135,8 @@ enum Cmd {
 #[derive(Clone, Copy, PartialEq)]
 enum Item {
     Resume,
-    Restart,
-    Mode,
     Graphics,
+    Style,
     Hud,
     Camera,
     TimeOfDay,
@@ -152,8 +152,8 @@ enum Item {
     Back,
 }
 
-const PAUSE_ITEMS: [Item; 15] = [Item::Resume, Item::Restart, Item::Mode, Item::Graphics, Item::Hud, Item::Camera, Item::TimeOfDay, Item::Weather, Item::Sound, Item::Music, Item::Rumble, Item::Fullscreen, Item::Controls, Item::MainMenu, Item::Quit];
-const SETTINGS_ITEMS: [Item; 12] = [Item::Graphics, Item::Hud, Item::Camera, Item::TimeOfDay, Item::Weather, Item::Sound, Item::Music, Item::Rumble, Item::Fullscreen, Item::Controls, Item::Updates, Item::Back];
+const PAUSE_ITEMS: [Item; 14] = [Item::Resume, Item::Graphics, Item::Style, Item::Hud, Item::Camera, Item::TimeOfDay, Item::Weather, Item::Sound, Item::Music, Item::Rumble, Item::Fullscreen, Item::Controls, Item::MainMenu, Item::Quit];
+const SETTINGS_ITEMS: [Item; 13] = [Item::Graphics, Item::Style, Item::Hud, Item::Camera, Item::TimeOfDay, Item::Weather, Item::Sound, Item::Music, Item::Rumble, Item::Fullscreen, Item::Controls, Item::Updates, Item::Back];
 
 /// Buttons on the multiplayer screen, by their hit id (`Hit::Net`).
 mod net_btn {
@@ -162,7 +162,6 @@ mod net_btn {
     pub const NAME: u8 = 2;
     pub const PASTE: u8 = 3;
     pub const DRIVE: u8 = 4;
-    pub const MODE: u8 = 5;
     pub const LEAVE: u8 = 6;
     pub const COPY: u8 = 7;
 }
@@ -190,18 +189,9 @@ const NAME_LEN: usize = 16;
 const CODE_LEN: usize = 5;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum GameMode {
-    /// timed laps, pace notes, ghost
-    TimeAttack,
-    /// just drive
-    FreeRoam,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Screen {
     Title,
     Home,
-    Stages,
     Garage,
     /// settings opened from the main menu
     Settings,
@@ -211,14 +201,12 @@ enum Screen {
 }
 
 /// Main menu screens in tab order.
-const TAB_SCREENS: [Screen; 4] = [Screen::Home, Screen::Stages, Screen::Garage, Screen::Settings];
+const TAB_SCREENS: [Screen; 3] = [Screen::Home, Screen::Garage, Screen::Settings];
 
 /// Main menu cards, in order.
-const HOME_TILES: [(&str, &str, [f32; 4], u8); 7] = [
-    ("TIME ATTACK", "Race the clock and your ghost", [0.95, 0.42, 0.10, 1.0], 0),
-    ("FREE ROAM", "No timer, just drive", [0.10, 0.55, 0.95, 1.0], 1),
-    ("STAGES", "Pick where to drive", [0.05, 0.62, 0.58, 1.0], 6),
-    ("GARAGE", "Cars and paint", [0.88, 0.20, 0.45, 1.0], 5),
+const HOME_TILES: [(&str, &str, [f32; 4], u8); 5] = [
+    ("DRIVE", "Deliveries, at your own pace", [0.10, 0.55, 0.95, 1.0], 1),
+    ("GARAGE", "The van and its paint", [0.88, 0.20, 0.45, 1.0], 5),
     ("SETTINGS", "Graphics, HUD, sound", [0.55, 0.20, 0.85, 1.0], 2),
     ("MULTIPLAYER", "Create or join a room", [0.12, 0.70, 0.45, 1.0], 7),
     ("QUIT", "Back to the desktop", [0.42, 0.45, 0.52, 1.0], 4),
@@ -227,7 +215,7 @@ const HOME_TILES: [(&str, &str, [f32; 4], u8); 7] = [
 /// Paint choices in the garage (linear RGB); None keeps the car's own colour.
 const PAINTS: [(&str, Option<[f32; 3]>); 9] = [
     ("Factory", None),
-    ("Rally Yellow", Some([0.95, 0.55, 0.01])),
+    ("Courier Yellow", Some([0.95, 0.55, 0.01])),
     ("Racing Red", Some([0.62, 0.02, 0.02])),
     ("Ocean Blue", Some([0.02, 0.10, 0.55])),
     ("Lime", Some([0.20, 0.55, 0.02])),
@@ -241,6 +229,8 @@ const PAINTS: [(&str, Option<[f32; 3]>); 9] = [
 #[derive(serde::Serialize, serde::Deserialize, Default)]
 struct Settings {
     graphics: Option<String>,
+    /// graphics style name
+    style: Option<String>,
     hud: Option<String>,
     camera: Option<usize>,
     /// car file name without .toml
@@ -266,12 +256,6 @@ struct Settings {
     /// cars bought in the garage (file names without .toml); free cars are always owned
     #[serde(default)]
     owned: Vec<String>,
-    /// best medal per stage id (1 bronze, 2 silver, 3 gold)
-    #[serde(default)]
-    medals: std::collections::BTreeMap<String, u8>,
-    /// kilometres driven and timed runs finished
-    km: Option<f32>,
-    runs: Option<u32>,
 }
 
 fn settings_path() -> Option<PathBuf> {
@@ -290,9 +274,9 @@ struct Demo {
     /// a picture to stick on the car's side (--decal)
     decal: Option<String>,
     /// open the stage details on this stage
-    detail: Option<usize>,
     secs: f32,
     shot: String,
+    style: usize,
     tod: usize,
     rain: bool,
     camera: usize,
@@ -310,6 +294,8 @@ struct Demo {
     trunk: bool,
     /// swing the driver door (screenshots: it is wide open 0.35 s in)
     door: bool,
+    /// light the check engine lamp (screenshots)
+    check: bool,
     screen: Option<Screen>,
     stage: Option<usize>,
     car: Option<usize>,
@@ -351,7 +337,6 @@ fn smoothstep(a: f32, b: f32, x: f32) -> f32 {
 }
 
 /// Seconds added for being put back on the road in Time Attack.
-const RECOVER_PENALTY: f32 = 5.0;
 
 /// Steering offset a wrecked car's bent front end adds (at full damage). Kept small: at speed even
 /// 1% of lock curves the car several metres off line in a few seconds.
@@ -534,11 +519,15 @@ struct Game {
     /// the person on foot (None while driving)
     walker: Option<walker::Walker>,
     doors: doors::Doors,
+    check: checkengine::CheckEngine,
+    check_remark: &'static str,
     /// the gamepad was the last thing touched, and what kind it is: for the button on a prompt
     pad_cap: Option<render::hud::prompt::Cap>,
     /// the mouse is captured for walking around
     walk_grab: bool,
     // scene
+    /// graphics style (render::STYLE_NAMES)
+    style: usize,
     tod: usize,
     rain_on: bool,
     rain: f32,
@@ -570,7 +559,6 @@ struct Game {
     demo: Option<Demo>,
     quit: bool,
     screen: Screen,
-    mode: GameMode,
     hud_mode: HudMode,
     preset: Preset,
     perf_logged: Instant,
@@ -579,16 +567,6 @@ struct Game {
     home_sel: usize,
     // stages
     stage_idx: usize,
-    stage_sel: usize,
-    /// the stage details view, open on this picture
-    stage_detail: Option<usize>,
-    /// painted maps of each stage for the details view, drawn in the background on first look
-    stage_maps: Vec<Option<Arc<map::MapData>>>,
-    map_jobs: (std::sync::mpsc::Sender<(usize, map::MapData)>, std::sync::mpsc::Receiver<(usize, map::MapData)>),
-    map_pending: Vec<bool>,
-    /// per stage: road outline for the menu card and lap length
-    previews: Vec<(Vec<([f32; 2], f32, f32)>, f32)>,
-    bests: Vec<Option<f32>>,
     // garage
     cars: Vec<(String, CarDef)>,
     car_idx: usize,
@@ -608,7 +586,6 @@ struct Game {
     /// prize money, and the cars bought with it (file stems)
     money: u32,
     owned: std::collections::BTreeSet<String>,
-    career: career::Career,
     /// the loading window shown until the game can draw
     splash: Option<startlog::Splash>,
     /// the delivery run in free roam
@@ -668,7 +645,8 @@ fn owns(cars: &[(String, CarDef)], owned: &std::collections::BTreeSet<String>, i
     cars.get(i).is_some_and(|(p, d)| (d.price == 0 && !d.secret) || std::path::Path::new(p).file_stem().is_some_and(|s| owned.contains(&*s.to_string_lossy())))
 }
 
-use career::{stage_prize, ROAM_PER_KM};
+/// Driving about pays this much per kilometre.
+const ROAM_PER_KM: u32 = 40;
 
 /// Just outside the front door of a house, shop or barn (x, z), and the street in front of it.
 fn front_door(b: &world::Building) -> (Vec2, Vec2) {
@@ -721,11 +699,6 @@ fn heading(rot: Quat) -> f32 {
 }
 
 /// Where the best lap for a stage and car is kept.
-fn save_file(stage: usize, def: &CarDef) -> Option<PathBuf> {
-    let slug: String = def.name.chars().map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '_' }).take(24).collect();
-    home().map(|d| d.join("saves").join(format!("{}_{slug}.lap", stages::STAGES[stage].id)))
-}
-
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum DecalDrag {
     /// a picture from the tray (its size and turn so far)
@@ -781,31 +754,8 @@ impl Game {
         let (spawn_pos, spawn_rot) = world.spawn();
         let mut vehicle = sim::Vehicle::new(&def, spawn_pos);
         vehicle.place(spawn_pos, spawn_rot);
-        let save = if demo.is_some() { None } else { save_file(stage_idx, &def) };
-        let stage = Stage::new(&world, save);
+        let stage = Stage::new(&world);
         let audio = if demo.is_some() { None } else { audio::AudioEngine::new(&def) };
-        let previews = stages::STAGES
-            .iter()
-            .map(|st| {
-                let (pts, len) = st.outline(160);
-                let (mut lo, mut hi) = (Vec2::splat(f32::MAX), Vec2::splat(f32::MIN));
-                for p in &pts {
-                    lo = lo.min(*p);
-                    hi = hi.max(*p);
-                }
-                let span = (hi - lo).max_element().max(1.0);
-                let off = (Vec2::splat(span) - (hi - lo)) * 0.5;
-                let n = pts.len() as f32;
-                let outline = pts.iter().enumerate().map(|(i, p)| {
-                    let q = (*p - lo + off) / span;
-                    // the menu draws north up: flip so it matches the minimap's sense of left and right
-                    let f = i as f32 / n;
-                    ([q.x, 1.0 - q.y], world::asphalt_in(st.asphalt, f), world::asphalt_in(st.mud, f))
-                }).collect();
-                (outline, len)
-            })
-            .collect();
-        let bests = (0..stages::STAGES.len()).map(|i| save_file(i, &def).and_then(|p| stage::saved_time(&p))).collect();
         let showroom = showroom::Showroom::new(&def);
         let mut g = Game {
             showroom,
@@ -867,9 +817,13 @@ impl Game {
             shake: 0.0,
             walker: None,
             doors: Default::default(),
+            check: checkengine::CheckEngine::new(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.subsec_nanos())),
+            check_remark: "",
             pad_cap: None,
             walk_grab: false,
             tod: 0,
+            // Golden Hour is the game's look ("Classic" is the old one)
+            style: 2,
             rain_on: false,
             rain: 0.0,
             wet: 0.0,
@@ -895,20 +849,12 @@ impl Game {
             demo,
             quit: false,
             screen: Screen::Title,
-            mode: if sd.open { GameMode::FreeRoam } else { GameMode::TimeAttack },
             hud_mode: HudMode::Minimal,
             preset: Preset::default_for_build(),
             perf_logged: Instant::now(),
             preset_saved: false,
             home_sel: 0,
             stage_idx,
-            stage_sel: stage_idx,
-            stage_detail: None,
-            stage_maps: vec![None; stages::STAGES.len()],
-            map_jobs: std::sync::mpsc::channel(),
-            map_pending: vec![false; stages::STAGES.len()],
-            previews,
-            bests,
             cars,
             car_idx,
             paint: 0,
@@ -924,7 +870,6 @@ impl Game {
             owned: Default::default(),
             last_owned: car_idx,
             roam_m: 0.0,
-            career: career::Career::default(),
             splash: None,
             deliveries: None,
             in_hands: false,
@@ -943,9 +888,6 @@ impl Game {
             g.wet = 1.0;
         }
         g.owned = owned;
-        if let Some(st) = saved.as_ref() {
-            g.career = career::Career::from_saved(&st.medals, st.km, st.runs);
-        }
         g.money = saved.as_ref().and_then(|s| s.money).unwrap_or(0);
         if let Some(st) = saved {
             if let Some(n) = st.name.as_deref().map(clean_name).filter(|n| !n.is_empty()) {
@@ -959,6 +901,9 @@ impl Game {
                 g.preset = p;
                 g.preset_saved = true;
             }
+            if let Some(i) = st.style.as_deref().and_then(|v| render::STYLE_NAMES.iter().position(|n| *n == v)) {
+                g.style = i;
+            }
             if let Some(m) = st.hud.as_deref().and_then(|v| [HudMode::Full, HudMode::Minimal, HudMode::Off].into_iter().find(|m| m.name() == v)) {
                 g.hud_mode = m;
             }
@@ -971,11 +916,6 @@ impl Game {
             if d.updates {
                 g.menu_sel = SETTINGS_ITEMS.iter().position(|x| *x == Item::Updates).unwrap_or(0);
             }
-            if let Some(k) = d.detail {
-                g.stage_sel = k % stages::STAGES.len();
-                g.stage_detail = Some(0);
-                g.request_stage_map(g.stage_sel);
-            }
             if let Some(k) = d.tune {
                 g.tuning = true;
                 g.tune_sel = k % tuning::KNOBS.len();
@@ -983,9 +923,6 @@ impl Game {
                     g.set_tune(g.tune_sel, v);
                     g.showroom.set_car(&g.def);
                 }
-            }
-            if d.free {
-                g.mode = GameMode::FreeRoam;
             }
             if let Some(q) = d.quality {
                 g.preset = q;
@@ -1005,6 +942,7 @@ impl Game {
             }
             g.server = d.server.clone();
             g.camera = d.camera;
+            g.style = d.style;
             if d.stage.is_none() {
                 g.tod = d.tod;
                 g.rain_on = d.rain;
@@ -1190,7 +1128,7 @@ impl Game {
             return;
         }
         let car = std::path::Path::new(&self.cars[self.car_idx].0).file_stem().map(|s| s.to_string_lossy().into_owned());
-        let st = Settings { graphics: Some(self.preset.name().into()), hud: Some(self.hud_mode.name().into()), camera: Some(self.camera), car, paint: Some(self.paint), stage: Some(stages::STAGES[self.stage_idx].id.into()), tunes: self.tunes.clone(), name: Some(self.player_name.clone()), server: self.server.clone(), wheel: Some(self.wheel.cfg.clone()), music: Some(self.music_on), rumble: Some(self.rumble.level), money: Some(self.money), owned: self.owned.iter().cloned().collect(), medals: self.career.to_saved(), km: Some(self.career.km), runs: Some(self.career.runs) };
+        let st = Settings { graphics: Some(self.preset.name().into()), style: Some(render::STYLE_NAMES[self.style].into()), hud: Some(self.hud_mode.name().into()), camera: Some(self.camera), car, paint: Some(self.paint), stage: Some(stages::STAGES[self.stage_idx].id.into()), tunes: self.tunes.clone(), name: Some(self.player_name.clone()), server: self.server.clone(), wheel: Some(self.wheel.cfg.clone()), music: Some(self.music_on), rumble: Some(self.rumble.level), money: Some(self.money), owned: self.owned.iter().cloned().collect() };
         if let (Some(p), Ok(t)) = (settings_path(), toml::to_string(&st)) {
             let _ = std::fs::write(p, t);
         }
@@ -1203,9 +1141,7 @@ impl Game {
     fn item_text(&self, i: Item) -> (&'static str, String, bool, &'static str) {
         let on = |b: bool| if b { "On" } else { "Off" }.to_string();
         match i {
-            Item::Resume => ("Resume", String::new(), false, "Back to the stage."),
-            Item::Restart => ("Restart stage", String::new(), false, "Back to the start line\nand run the countdown again."),
-            Item::Mode => ("Mode", if self.mode == GameMode::TimeAttack { "Time Attack" } else { "Free Roam" }.into(), true, "Time Attack: timed laps, pace notes\nand your best-lap ghost.\nFree Roam: no timer, just drive.\nChanging it restarts the stage."),
+            Item::Resume => ("Resume", String::new(), false, "Back to the van."),
             Item::Graphics => ("Graphics", self.preset.name().into(), true, match self.preset {
                 Preset::Potato => "For very old PCs: no shadows, short\nview distance and a low render\nresolution that adjusts itself.\nLooks rough, runs anywhere.",
                 Preset::Performance => "Low detail and a lower render\nresolution that adjusts itself to\nkeep the frame rate smooth.\nBest for laptops.",
@@ -1213,7 +1149,15 @@ impl Game {
                 Preset::Quality => "Sharper shadows, anti-aliasing and\nlight shafts. Resolution still\nadjusts if the frame rate drops.",
                 Preset::Ultra => "Supersampled at 150%, 4K soft\nshadows, twice the grass and a\nmuch longer view of the forest.\nNeeds a strong GPU.",
             }),
-            Item::Hud => ("HUD", self.hud_mode.name().into(), true, "Minimal: speed, revs, map and timer.\nFull: adds tyres, G-force and pedals.\nOff: a clean screen for photos.\nF2 cycles it while driving."),
+            Item::Style => ("Style", render::STYLE_NAMES[self.style].into(), true, match self.style {
+                0 => "The game's usual look. Follows\nthe time of day. F6 while driving.",
+                1 => "A clear day, true-to-life colour,\nconcrete and mountains.\nF6 while driving.",
+                2 => "A film at sunset: long shadows,\nteal and amber, cinema bars.\nF6 while driving.",
+                3 => "Nordic weather: soft grey light,\nmist and wet ground.\nF6 while driving.",
+                4 => "A comic book: flat bold colour\nand ink outlines.\nF6 while driving.",
+                _ => "Neon dusk from the 1980s:\na striped sun and a glowing grid.\nF6 while driving.",
+            }),
+            Item::Hud => ("HUD", self.hud_mode.name().into(), true, "Minimal: speed, revs and the map.\nFull: adds tyres, G-force and pedals.\nOff: a clean screen for photos.\nF2 cycles it while driving."),
             Item::Camera => ("Camera", ["Chase", "Far chase", "Bonnet", "Cockpit"][self.camera].into(), true, "Where you watch from. C while driving."),
             Item::TimeOfDay => ("Time of day", ["Morning", "Midday", "Sunset", "Night"][self.tod].into(), true, "T while driving."),
             Item::Weather => ("Weather", if self.rain_on { "Rain" } else { "Clear" }.into(), true, "Rain makes the gravel slippery\nand the tarmac shiny. P while driving."),
@@ -1232,7 +1176,7 @@ impl Game {
                 update::Status::Local => "Local build".into(),
                 update::Status::Idle => update::BUILD.map(|b| format!("Build {b}")).unwrap_or_else(|| "Local build".into()),
             }, false, ""),
-            Item::MainMenu => ("Main menu", String::new(), false, "Leave the stage and go back\nto the main menu."),
+            Item::MainMenu => ("Main menu", String::new(), false, "Go back to the main menu."),
             Item::Quit => ("Quit", String::new(), false, "Close the game."),
             Item::Back => ("Back", String::new(), false, "Back to the main menu."),
         }
@@ -1242,18 +1186,19 @@ impl Game {
     fn adjust(&mut self, i: Item, dir: i32) {
         self.sfx(Sfx::UiTick);
         match i {
-            Item::Mode => {
-                self.mode = if self.mode == GameMode::TimeAttack { GameMode::FreeRoam } else { GameMode::TimeAttack };
-                self.start_stage();
-                self.set_paused(true);
-                self.menu_sel = PAUSE_ITEMS.iter().position(|x| *x == Item::Mode).unwrap_or(0);
-            }
             Item::Graphics => {
                 let n = quality::PRESETS.len() as i32;
                 let k = quality::PRESETS.iter().position(|p| *p == self.preset).unwrap_or(0) as i32;
                 self.preset = quality::PRESETS[(k + dir).rem_euclid(n) as usize];
                 if let Some(r) = self.renderer.as_mut() {
                     r.set_preset(self.preset);
+                }
+                self.save_settings();
+            }
+            Item::Style => {
+                self.style = (self.style as i32 + dir).rem_euclid(render::STYLE_NAMES.len() as i32) as usize;
+                if let Some(r) = self.renderer.as_mut() {
+                    r.set_style(self.style);
                 }
                 self.save_settings();
             }
@@ -1301,10 +1246,6 @@ impl Game {
     fn activate(&mut self, i: Item) {
         match i {
             Item::Resume => self.set_paused(false),
-            Item::Restart => {
-                self.set_paused(false);
-                self.start_stage();
-            }
             Item::Controls => {
                 if self.screen == Screen::Playing {
                     self.set_paused(false);
@@ -1408,7 +1349,7 @@ impl Game {
             return;
         }
         // roaming the open world: back onto whichever road is nearest, not the highway's lap
-        let (p, r) = if self.world.open() && self.mode == GameMode::FreeRoam {
+        let (p, r) = if self.world.open() {
             let st = self.vehicle.state();
             self.world.nearest_road_pose(st.pos, st.rot * -Vec3::Z)
         } else {
@@ -1416,10 +1357,6 @@ impl Game {
         };
         self.place(p, r);
         self.damage.stuck = 0.0;
-        if self.mode == GameMode::TimeAttack && self.stage.running() {
-            self.stage.penalty(RECOVER_PENALTY);
-            self.banner(&format!("RECOVERED  +{RECOVER_PENALTY:.0}s"), 2.0, [1.0, 0.55, 0.2, 1.0]);
-        }
     }
 
     fn start_stage(&mut self) {
@@ -1429,11 +1366,6 @@ impl Game {
         self.place(p, r);
         self.stage.restart();
         self.screen = Screen::Playing;
-        if self.mode == GameMode::TimeAttack {
-            if let Some(a) = self.audio.as_mut() {
-                a.say(&["ready"]);
-            }
-        }
     }
 
     /// The music card: in the main menu and the pause menu it stays up with its buttons; while
@@ -1479,7 +1411,7 @@ impl Game {
     fn map_data(&mut self) -> Arc<map::MapData> {
         if self.map_data.is_none() {
             let name = stages::STAGES[self.stage_idx].name;
-            self.map_data = Some(Arc::new(map::MapData::build(&self.world, &self.stage.notes.iter().map(|n| (n.at, n.side, n.sev)).collect::<Vec<_>>(), name)));
+            self.map_data = Some(Arc::new(map::MapData::build(&self.world, &[], name)));
         }
         self.map_data.clone().unwrap()
     }
@@ -1607,13 +1539,9 @@ impl Game {
         }
     }
 
-    /// Free roam: jump straight to the waypoint.
+    /// Jump straight to the waypoint.
     fn fast_travel(&mut self) {
         let Some(wp) = self.map.waypoint else { return };
-        if self.mode != GameMode::FreeRoam {
-            self.banner("FAST TRAVEL IS FOR FREE ROAM", 1.6, [1.0, 0.55, 0.2, 1.0]);
-            return;
-        }
         let (p, r) = self.pose_for(wp);
         self.place(p, r);
         self.stage.warp(wp);
@@ -1690,7 +1618,6 @@ impl Game {
             self.hovered = hit;
             let moved = match hit {
                 Some(Hit::Tile(i)) if self.screen == Screen::Home => std::mem::replace(&mut self.home_sel, i as usize) != i as usize,
-                Some(Hit::Card(i)) if self.screen == Screen::Stages => std::mem::replace(&mut self.stage_sel, i as usize) != i as usize,
                 Some(Hit::Net(b)) if self.net_buttons().contains(&b) => std::mem::replace(&mut self.net_focus, b) != b,
                 Some(Hit::Row(i) | Hit::Arrow(i, _)) if (i as usize) < self.items().len() => std::mem::replace(&mut self.menu_sel, i as usize) != i as usize,
                 Some(Hit::Tune(i) | Hit::TuneArrow(i, _)) => std::mem::replace(&mut self.tune_sel, i as usize) != i as usize,
@@ -1717,16 +1644,8 @@ impl Game {
                 self.home_sel = i as usize;
                 self.command(Cmd::Select);
             }
-            Hit::Card(i) => {
-                self.stage_sel = i as usize;
-                self.command(Cmd::Select);
-            }
             Hit::Net(b) => {
                 self.net_press(b);
-                self.sfx(Sfx::UiTick);
-            }
-            Hit::Pic(k) => {
-                self.stage_detail = Some(k as usize);
                 self.sfx(Sfx::UiTick);
             }
             Hit::Row(i) => {
@@ -1760,7 +1679,7 @@ impl Game {
             }
             Hit::Map(id) => self.map_button(id),
             // picked up by `garage_mouse` (a tray picture is dragged, not clicked)
-            Hit::Decal(_) => {}
+            Hit::Decal(_) | Hit::Toast => {}
             Hit::DecalImport => self.pick_decal(),
             Hit::Media(k) => {
                 self.media.send([media::Cmd::Prev, media::Cmd::Toggle, media::Cmd::Next][k.min(2) as usize]);
@@ -1803,67 +1722,10 @@ impl Game {
         self.sfx(Sfx::UiTick);
         self.screen = TAB_SCREENS[i];
         match self.screen {
-            Screen::Stages => {
-                self.stage_sel = self.stage_idx;
-                self.stage_detail = None;
-                self.bests = (0..stages::STAGES.len()).map(|k| save_file(k, &self.def).and_then(|p| stage::saved_time(&p))).collect();
-            }
             Screen::Settings => self.menu_sel = 0,
             Screen::Garage => self.garage_row = 0,
             _ => {}
         }
-    }
-
-    /// Switch to another stage: a new world, renderer and best lap.
-    fn load_stage(&mut self, i: usize) {
-        if i == self.stage_idx || self.demo.is_some() {
-            return;
-        }
-        let sd = &stages::STAGES[i];
-        if let Some(r) = self.renderer.as_mut() {
-            r.show_loading(&format!("GENERATING {}", sd.name), 0.02);
-        }
-        self.stage_idx = i;
-        self.world = sd.world();
-        // the open world is for roaming; a lap of its highway is still there in Time Attack
-        if sd.open {
-            self.mode = GameMode::FreeRoam;
-        }
-        let (p, r) = self.world.spawn();
-        self.vehicle.place(p, r);
-        self.damage = Damage::default();
-        self.cam_init = true;
-        self.last_wheels = None;
-        self.stage = Stage::new(&self.world, save_file(i, &self.def));
-        self.map_data = None;
-        self.map = map::MapView::default();
-        self.trail.clear();
-        self.tod = sd.tod;
-        self.rain_on = sd.rain;
-        self.rain = sd.rain as u8 as f32;
-        self.wet = self.rain;
-        // the old renderer goes first: a window can only have one surface
-        self.renderer = None;
-        self.build_renderer();
-        self.save_settings();
-    }
-
-    /// Start painting stage `i`'s map in the background, unless it is done or under way.
-    fn request_stage_map(&mut self, i: usize) {
-        if self.stage_maps[i].is_some() || self.map_pending[i] {
-            return;
-        }
-        if i == self.stage_idx {
-            self.stage_maps[i] = Some(self.map_data());
-            return;
-        }
-        self.map_pending[i] = true;
-        let tx = self.map_jobs.0.clone();
-        std::thread::spawn(move || {
-            let sd = &stages::STAGES[i];
-            let w = sd.world();
-            let _ = tx.send((i, map::MapData::build(&w, &[], sd.name)));
-        });
     }
 
     /// Make the renderer for the window and current stage.
@@ -1880,6 +1742,7 @@ impl Game {
         r.set_preset(self.preset);
         r.set_controls_visible(false);
         r.set_tod(self.tod);
+        r.set_style(self.style);
         r.set_paint(PAINTS[self.paint].1);
         // every road, each broken off from the next by a gap (NaN) so they are not joined up
         let mut track: Vec<[f32; 2]> = self.world.centerline.iter().step_by(2).map(|p| [p.x, p.z]).collect();
@@ -2191,10 +2054,6 @@ impl Game {
         let fm = render::hud::fmt_money;
         match words.as_slice() {
             ["money"] => format!("You have {}", fm(self.money)),
-            ["career"] => {
-                let (goal, _) = self.career.goal(stages::STAGES.len());
-                format!("{} runs, {:.1} km roamed, {} gold. Next: {}", self.career.runs, self.career.km, self.career.count(career::Medal::Gold), goal)
-            }
             ["money", "set", n] | ["setmoney", n] => match num(n) {
                 Some(v) => {
                     self.money = v.clamp(0, u32::MAX as i64) as u32;
@@ -2274,7 +2133,7 @@ impl Game {
         self.vehicle.place(st.pos, st.rot);
         self.last_wheels = None;
         self.showroom.set_car(&self.def);
-        self.stage = Stage::new(&self.world, if self.demo.is_some() { None } else { save_file(self.stage_idx, &self.def) });
+        self.stage = Stage::new(&self.world);
         // a new engine to listen to. The audio device stays open: closing it and opening a new
         // one here (as this used to) stalled the game on Windows every time a car was picked.
         if let Some(a) = self.audio.as_mut() {
@@ -2340,74 +2199,16 @@ impl Game {
                     Cmd::Right | Cmd::Down => self.home_sel = (i + 1) % n,
                     Cmd::Pause => self.screen = Screen::Title,
                     Cmd::Select | Cmd::Restart => match self.home_sel {
-                        0 => {
-                            self.mode = GameMode::TimeAttack;
-                            self.start_stage();
-                        }
-                        1 => {
-                            self.mode = GameMode::FreeRoam;
-                            self.start_stage();
-                        }
-                        2 => self.go_tab(1),
-                        3 => self.go_tab(2),
-                        4 => self.go_tab(3),
-                        5 => {
+                        0 => self.start_stage(),
+                        1 => self.go_tab(1),
+                        2 => self.go_tab(2),
+                        3 => {
                             self.screen = Screen::Online;
                             self.name_edit = false;
                             self.net_focus = self.net_buttons()[0];
                         }
                         _ => self.quit = true,
                     },
-                    _ => return true,
-                }
-                self.sfx(Sfx::UiTick);
-                true
-            }
-            Screen::Stages if self.stage_detail.is_some() => {
-                let n = stages::STAGES.len();
-                let pic = self.stage_detail.unwrap_or(0);
-                let np = render::pics::PER_STAGE;
-                match c {
-                    Cmd::Left => self.stage_detail = Some((pic + np - 1) % np),
-                    Cmd::Right => self.stage_detail = Some((pic + 1) % np),
-                    Cmd::Up | Cmd::Down => {
-                        self.stage_sel = (self.stage_sel + if c == Cmd::Up { n - 1 } else { 1 }) % n;
-                        self.stage_detail = Some(0);
-                        self.request_stage_map(self.stage_sel);
-                    }
-                    Cmd::Pause => self.stage_detail = None,
-                    Cmd::Select | Cmd::Restart => {
-                        self.stage_detail = None;
-                        self.load_stage(self.stage_sel);
-                        // everyone in the room follows
-                        self.net.pick_stage(stages::STAGES[self.stage_idx].id);
-                        self.screen = Screen::Home;
-                        self.home_sel = 0;
-                    }
-                    _ => return true,
-                }
-                self.sfx(Sfx::UiTick);
-                true
-            }
-            Screen::Stages => {
-                let n = stages::STAGES.len();
-                match c {
-                    Cmd::Left => self.stage_sel = (self.stage_sel + n - 1) % n,
-                    Cmd::Right => self.stage_sel = (self.stage_sel + 1) % n,
-                    // the cards sit in two rows once there are more than six
-                    Cmd::Up | Cmd::Down if n > 6 => {
-                        let cols = n.div_ceil(2);
-                        let other = if self.stage_sel < cols { self.stage_sel + cols } else { self.stage_sel - cols };
-                        self.stage_sel = other.min(n - 1);
-                    }
-                    Cmd::Up => self.stage_sel = (self.stage_sel + n - 1) % n,
-                    Cmd::Down => self.stage_sel = (self.stage_sel + 1) % n,
-                    Cmd::Pause => self.screen = Screen::Home,
-                    Cmd::Select | Cmd::Restart => {
-                        // a closer look first: pictures, the map and a button to drive it
-                        self.stage_detail = Some(0);
-                        self.request_stage_map(self.stage_sel);
-                    }
                     _ => return true,
                 }
                 self.sfx(Sfx::UiTick);
@@ -2571,6 +2372,10 @@ impl Game {
             Cmd::Map => self.toggle_map(),
             Cmd::Pause => self.set_paused(true),
             Cmd::Walk => self.toggle_walk(),
+            Cmd::StyleCycle => {
+                self.adjust(Item::Style, 1);
+                self.note(&format!("STYLE {}", render::STYLE_NAMES[self.style].to_uppercase()));
+            }
             Cmd::HudCycle => {
                 self.hud_mode = self.hud_mode.next();
                 self.note(&format!("HUD {}", self.hud_mode.name().to_uppercase()));
@@ -2786,7 +2591,7 @@ impl Game {
 
     /// Where we land back on the map: the road we were on.
     fn home_pose(&self) -> (Vec3, Quat) {
-        if self.world.open() && self.mode == GameMode::FreeRoam {
+        if self.world.open() {
             let st = self.vehicle.state();
             self.world.nearest_road_pose(st.pos, st.rot * -Vec3::Z)
         } else {
@@ -3057,7 +2862,7 @@ impl Game {
     fn net_buttons(&self) -> &'static [u8] {
         use net_btn::*;
         match self.net_phase() {
-            2 => &[DRIVE, MODE, COPY, LEAVE],
+            2 => &[DRIVE, COPY, LEAVE],
             1 => &[LEAVE],
             _ => &[CREATE, JOIN, NAME],
         }
@@ -3075,9 +2880,6 @@ impl Game {
         }
     }
 
-    fn toggle_mode(&mut self) {
-        self.mode = if self.mode == GameMode::TimeAttack { GameMode::FreeRoam } else { GameMode::TimeAttack };
-    }
 
     fn finish_name(&mut self) {
         self.name_edit = false;
@@ -3110,7 +2912,6 @@ impl Game {
                 self.paste_code();
             }
             net_btn::DRIVE => self.start_stage(),
-            net_btn::MODE => self.toggle_mode(),
             net_btn::COPY => self.copy_code(),
             net_btn::LEAVE => {
                 // dropping the old session closes its socket
@@ -3211,10 +3012,10 @@ impl Game {
     /// What the multiplayer screen shows.
     fn online_hud(&self) -> OnlineHud {
         let phase = self.net_phase();
-        let mut players = vec![LobbyPlayer { name: self.player_name.clone(), car: split_car_name(&self.def.name).0, color: to_srgb(PAINTS[self.paint].1.unwrap_or(self.def.body.color)), best: None, you: true }];
+        let mut players = vec![LobbyPlayer { name: self.player_name.clone(), car: split_car_name(&self.def.name).0, color: to_srgb(PAINTS[self.paint].1.unwrap_or(self.def.body.color)), you: true }];
         for (_, r, _) in self.net.players(self.vehicle.state().pos) {
             let car = self.cars.iter().find(|(p, _)| std::path::Path::new(p).file_stem().is_some_and(|s| s.to_string_lossy() == r.info.car)).map_or(r.info.car.clone(), |(_, d)| split_car_name(&d.name).0);
-            players.push(LobbyPlayer { name: r.info.name.clone(), car, color: to_srgb(self.paint_of(&r.info)), best: r.best_lap.map(render::hud::fmt_time), you: false });
+            players.push(LobbyPlayer { name: r.info.name.clone(), car, color: to_srgb(self.paint_of(&r.info)), you: false });
         }
         OnlineHud {
             sub: self.net_status(),
@@ -3226,7 +3027,6 @@ impl Game {
             phase,
             code: if phase == 2 { self.net.room.clone().unwrap_or_default() } else { self.code_input.clone() },
             players,
-            mode: if self.mode == GameMode::TimeAttack { "TIME ATTACK" } else { "FREE ROAM" }.into(),
             focus: self.net_focus,
             copied: self.clock - self.copied_at,
         }
@@ -3254,32 +3054,19 @@ impl Game {
     /// Joins, leaves, lap times and stage changes from the room.
     fn net_events(&mut self) {
         let white = [0.95, 0.97, 1.0, 1.0];
-        let stage_of = |id: &str| stages::STAGES.iter().position(|s| s.id == id);
         for e in self.net.take_events() {
             match e {
-                net::NetEvent::Entered { room, stage } => {
+                net::NetEvent::Entered { room, .. } => {
                     if self.demo.is_some() {
                         println!("room {room}");
-                    }
-                    if let Some(i) = stage_of(&stage) {
-                        self.load_stage(i);
                     }
                     self.net_focus = net_btn::DRIVE;
                     self.note(&format!("ROOM {room}"));
                 }
                 net::NetEvent::Joined(n) => self.note(&format!("{} JOINED", n.to_uppercase())),
                 net::NetEvent::Left(n) => self.note(&format!("{} LEFT", n.to_uppercase())),
-                net::NetEvent::Lap(n, t) => self.banner(&format!("{}  {}", n.to_uppercase(), render::hud::fmt_time(t)), 2.5, white),
-                net::NetEvent::Stage { by, stage } => {
-                    if let Some(i) = stage_of(&stage).filter(|&i| i != self.stage_idx) {
-                        let driving = self.screen == Screen::Playing;
-                        self.load_stage(i);
-                        if driving {
-                            self.start_stage();
-                        }
-                        self.note(&format!("{} PICKED {}", by.to_uppercase(), stages::STAGES[i].name));
-                    }
-                }
+                net::NetEvent::Lap(..) => {}
+                net::NetEvent::Stage { .. } => {}
                 net::NetEvent::Nuke { by, name, pos, fwd } => self.watch_nuke(by, &name, pos, fwd),
                 // from the host's control panel on their phone
                 net::NetEvent::Gift(amount) => {
@@ -3601,7 +3388,7 @@ impl Game {
         input.throttle *= 1.0 - 0.4 * smoothstep(0.15, 1.0, d.amount);
         input.steer = (input.steer + d.pull * PULL_STEER * smoothstep(0.2, 1.0, d.amount)).clamp(-1.0, 1.0);
         let in_menu = self.screen != Screen::Playing;
-        if (self.stage.held() && self.mode == GameMode::TimeAttack && self.void.is_none()) || in_menu {
+        if in_menu {
             input = Input { handbrake: 1.0, ..Default::default() };
         }
         if cine.is_some() || vv.as_ref().is_some_and(|v| v.lock) {
@@ -3694,6 +3481,11 @@ impl Game {
         }
         let state = self.vehicle.state();
         self.vehicle.clear_events();
+        let driving = self.screen == Screen::Playing && !self.paused && self.walker.is_none() && self.void.is_none() && state.vel.length() > 1.0;
+        if let Some(remark) = self.check.step(if self.paused { 0.0 } else { dt }, driving, state.impact) {
+            self.check_remark = remark;
+            self.sfx(Sfx::UiTick);
+        }
         if self.doors.step(dt) {
             self.change_seat();
         }
@@ -3820,8 +3612,7 @@ impl Game {
         // ---- stage
         let speed = state.vel.length();
         // free roam pays by the kilometre
-        if self.mode == GameMode::FreeRoam && self.screen == Screen::Playing && !self.paused && self.demo.is_none() {
-            self.career.km += speed.min(120.0) * dt / 1000.0;
+        if self.screen == Screen::Playing && !self.paused && self.demo.is_none() {
             self.roam_m += speed.min(120.0) * dt;
             if self.roam_m >= 1000.0 {
                 self.roam_m -= 1000.0;
@@ -3833,47 +3624,9 @@ impl Game {
         if self.screen != Screen::Garage && !self.owns(self.car_idx) && self.demo.is_none() {
             self.set_car(self.last_owned);
         }
-        // out in the void the stage stands still
-        let events = if self.void.is_some() { Vec::new() } else { self.stage.update(&self.world, state.pos, state.rot, speed, dt) };
-        // free roam and the menus get no countdown, splits or calls
-        let events = if self.mode == GameMode::FreeRoam || self.screen != Screen::Playing { Vec::new() } else { events };
-        for e in events {
-            let white = [0.95, 0.97, 1.0, 1.0];
-            let green = [0.25, 0.95, 0.45, 1.0];
-            match e {
-                Event::Count(n) => {
-                    self.banner(&n.to_string(), 0.8, [1.0, 0.66, 0.12, 1.0]);
-                    self.sfx(Sfx::CountBeep);
-                }
-                Event::Go => {
-                    self.banner("GO!", 1.2, green);
-                    self.sfx(Sfx::CountGo);
-                    if let Some(a) = self.audio.as_mut() { a.say(&["go"]); }
-                }
-                Event::LapStart => {}
-                Event::Split(t) => {
-                    let d = self.stage.delta();
-                    let text = d.map_or(format!("SPLIT {:.1}", t), |d| format!("SPLIT {d:+.2}"));
-                    self.banner(&text, 2.0, if d.is_some_and(|d| d > 0.0) { [1.0, 0.3, 0.25, 1.0] } else if d.is_some() { green } else { white });
-                    self.sfx(Sfx::Checkpoint);
-                }
-                Event::Finish { time, record } => {
-                    self.net.finished_lap(time);
-                    let len = self.previews[self.stage_idx].1;
-                    let run = self.career.finish(stages::STAGES[self.stage_idx].id, len, time);
-                    let prize = stage_prize(len, record);
-                    self.earn(prize + run.bonus);
-                    self.banner(&format!("{}{}:{:05.2}   +{}", if record { "NEW BEST  " } else { "FINISH  " }, (time / 60.0) as u32, time % 60.0, render::hud::fmt_money(prize)), 4.0, if record { green } else { white });
-                    if let (Some(m), true) = (run.medal, run.improved) {
-                        self.banner(&format!("{} MEDAL   +{}", m.name(), render::hud::fmt_money(run.bonus)), 4.0, m.colour());
-                    }
-                    self.sfx(if record { Sfx::NewRecord } else { Sfx::Finish });
-                    if let Some(a) = self.audio.as_mut() { a.say(if record { &["finish", "well_done"] } else { &["finish"] }); }
-                }
-                Event::Call(words) => {
-                    if let Some(a) = self.audio.as_mut() { a.say(&words); }
-                }
-            }
+        // out in the void the road stands still
+        if self.void.is_none() {
+            self.stage.update(&self.world, state.pos);
         }
 
         // ---- the garage: its own car on its own floor, and a camera that walks round it
@@ -3981,10 +3734,6 @@ impl Game {
         } else {
             None
         };
-        while let Ok((i, md)) = self.map_jobs.1.try_recv() {
-            self.stage_maps[i] = Some(Arc::new(md));
-            self.map_pending[i] = false;
-        }
         let front = match self.screen {
             Screen::Title => Some(Front::Title),
             Screen::Home => Some(Front::Home {
@@ -3994,33 +3743,6 @@ impl Game {
                     Some(code) => format!("{}  \u{00b7}  {}  \u{00b7}  ROOM {code}", split_car_name(&self.def.name).0.to_uppercase(), stages::STAGES[self.stage_idx].name),
                     None => format!("{}  \u{00b7}  {}", split_car_name(&self.def.name).0.to_uppercase(), stages::STAGES[self.stage_idx].name),
                 },
-            }),
-            Screen::Stages => Some(Front::Stages {
-                detail: self.stage_detail,
-                cards: stages::STAGES
-                    .iter()
-                    .zip(&self.previews)
-                    .zip(&self.bests)
-                    .enumerate()
-                    .map(|(i, ((st, (outline, len)), best))| StageCard {
-                        name: st.name.into(),
-                        blurb: st.blurb.into(),
-                        length: format!("{:.1} KM", len / 1000.0),
-                        tod: st.tod,
-                        rain: st.rain,
-                        tarmac: st.tarmac_share(),
-                        mud: st.mud_share(),
-                        snow: st.snow,
-                        sea: st.land.sea > 0.0,
-                        open: st.open,
-                        point: st.point,
-                        best: best.map(render::hud::fmt_time),
-                        outline: outline.clone(),
-                        map: self.stage_maps[i].clone(),
-                    })
-                    .collect(),
-                sel: self.stage_sel,
-                current: self.stage_idx,
             }),
             Screen::Garage => Some(Front::Garage {
                 cars: self.cars.iter().enumerate().map(|(i, (_, d))| CarCard { price: (!self.owns(i)).then_some(d.price), ..car_card(d) }).collect(),
@@ -4077,7 +3799,6 @@ impl Game {
             update::Status::Failed(e) => note("UPDATE FAILED", e, "U", "Try again", false),
             _ => None,
         };
-        let free = self.mode == GameMode::FreeRoam;
         // other players, solid in their own paint, with their names over them while driving
         let mut players = Vec::new();
         let mut names = Vec::new();
@@ -4105,7 +3826,7 @@ impl Game {
             self.trail.push(car_xz);
         }
         let mut objective = String::new();
-        if free && self.screen == Screen::Playing && self.void.is_none() {
+        if self.screen == Screen::Playing && self.void.is_none() {
             let pos = self.walker.as_ref().map_or(state.pos, |w| w.pos);
             objective = self.delivery_step(pos, if self.paused || self.map.open { 0.0 } else { dt });
         }
@@ -4114,7 +3835,7 @@ impl Game {
             let n = d.road.len().max(1);
             let car = Vec2::from(car_xz);
             let car_idx = if Vec2::from(d.road[self.stage.idx % n]).distance(car) < 40.0 { self.stage.idx % n } else { d.nearest(car).map_or(0, |(i, _)| i) };
-            let (steps, dir) = d.route(car_idx, wp, free);
+            let (steps, dir) = d.route(car_idx, wp, true);
             let near = Vec2::from(d.road[wp % n]).distance(car) < 14.0;
             if near && !self.map.open && self.screen == Screen::Playing {
                 self.map.waypoint = None;
@@ -4126,7 +3847,7 @@ impl Game {
             }
         }
         // with no waypoint of the player's own, the minimap points at the delivery
-        if waypoint.is_none() && free && self.screen == Screen::Playing
+        if waypoint.is_none() && self.screen == Screen::Playing
             && let Some(t) = self.deliveries.as_ref().and_then(|d| d.target())
         {
             let here = self.walker.as_ref().map_or(state.pos, |w| w.pos);
@@ -4137,9 +3858,8 @@ impl Game {
             let n = d.road.len().max(1);
             let car = Vec2::from(car_xz);
             let car_idx = if Vec2::from(d.road[self.stage.idx % n]).distance(car) < 40.0 { self.stage.idx % n } else { d.nearest(car).map_or(0, |(i, _)| i) };
-            let ghost = self.stage.ghost().filter(|_| !free).map(|(p, _)| [p.x, p.z]);
             map_frame = Some(render::hud::MapFrame {
-                route: self.map.waypoint.map(|wp| d.route(car_idx, wp, free)),
+                route: self.map.waypoint.map(|wp| d.route(car_idx, wp, true)),
                 data: d,
                 center: self.map.center.into(),
                 zoom: self.map.zoom,
@@ -4151,15 +3871,9 @@ impl Game {
                 car: car_xz,
                 fwd,
                 car_idx,
-                ghost,
                 others: self.net.cars().iter().map(|c| { let p = c.pose().0; [p.x, p.z] }).collect(),
                 trail: self.trail.clone(),
-                free,
                 // (0: a point-to-point stage, run once rather than in laps)
-                lap: if self.stage.closed() { self.stage.lap } else { 0 },
-                time: self.stage.time,
-                best: self.stage.best_time(),
-                progress: self.stage.progress(),
             });
         }
         let music = self.music_hud();
@@ -4296,7 +4010,7 @@ impl Game {
         };
         let offer = self.focus().filter(|_| self.screen == Screen::Playing && !self.paused && !self.map.open && !self.doors.swinging());
         if let Some(r) = self.renderer.as_mut() {
-            r.fx = render::SceneFx { rain: if self.void.is_some() { 0.0 } else { self.rain }, wet: self.wet, flash: self.flash, lights, inside: inside && cine.is_none(), cam_vel: if self.paused || self.screen != Screen::Playing || cine.is_some() || vv.as_ref().is_some_and(|v| v.lock) { Vec3::ZERO } else { state.vel }, nuke: nuke_fx };
+            r.fx = render::SceneFx { rain: if self.void.is_some() { 0.0 } else { self.rain }, wet: self.wet, flash: self.flash, lights, inside: inside && cine.is_none(), cam_vel: if self.paused || self.screen != Screen::Playing || cine.is_some() || vv.as_ref().is_some_and(|v| v.lock) { Vec3::ZERO } else { state.vel }, nuke: nuke_fx, check_engine: if self.walker.is_none() { self.check.glow() } else { 0.0 } };
             std::mem::swap(&mut r.blast, &mut self.nuke_puffs);
             r.hud_mut().cine = cine_hud.clone();
             // the ghost and other players go down the same path
@@ -4319,12 +4033,9 @@ impl Game {
                 (state.pos + state.rot * edge, (4.0 * gate * (1.0 - gate)).powf(0.3))
             });
             r.walker = self.walker.as_ref().filter(|_| !self.doors.swinging()).map(|w| render::figure::Pose { pos: w.pos, yaw: w.yaw, stride: w.stride, speed: w.speed, grounded: w.grounded, idle: w.idle, carrying, reach: lid });
-            if let Some(g) = self.stage.ghost().filter(|_| !free) {
-                r.others.push(g);
-            }
             let mut tags: Vec<_> = names.into_iter().filter_map(|(p, n, a)| r.project(&cam, p).map(|sp| (sp, n, a))).collect();
             // a marker over the pickup, or the door the parcel is for, once it is near
-            let marked = self.deliveries.as_ref().filter(|_| free && self.screen == Screen::Playing).and_then(|d| match d.phase {
+            let marked = self.deliveries.as_ref().filter(|_| self.screen == Screen::Playing).and_then(|d| match d.phase {
                 delivery::Phase::Carrying { .. } => d.current().and_then(|j| j.door).map(|at| (at, "DOOR")),
                 delivery::Phase::Idle => d.current().map(|j| (j.from.at, "PICK UP")),
             });
@@ -4357,7 +4068,6 @@ impl Game {
             r.hud_mut().music = music;
             let hd = r.hud_mut();
             hd.mode = self.hud_mode;
-            hd.free_roam = free;
             hd.on_foot = self.walker.is_some();
             hd.void = self.void.as_ref().map(|v| v.course.core().distance(state.pos) - void::CORE_R);
             hd.car_xz = [state.pos.x, state.pos.z];
@@ -4366,16 +4076,10 @@ impl Game {
             hd.route = route_pts;
             hd.waypoint = waypoint;
             hd.objective = objective;
+            hd.check_engine = if self.check.is_on() && self.walker.is_none() { (self.check.glow(), self.check_remark) } else { (0.0, "") };
             let h = r.stage_hud();
-            h.time = self.stage.time;
-            h.best = self.stage.best_time();
-            h.delta = self.stage.delta();
-            h.lap = if self.stage.closed() { self.stage.lap } else { 0 };
-            h.progress = self.stage.progress();
-            h.note = self.stage.upcoming().filter(|(_, d)| *d < 190.0).map(|(n, d)| (n.side, n.sev, n.text.clone(), d));
             // a point-to-point stage is over at the finish: say how to run it again
-            let done = !self.stage.closed() && !self.stage.running() && self.stage.progress() >= 1.0 && self.mode == GameMode::TimeAttack;
-            h.status = if self.muted { "MUTED".into() } else if done { "STAGE COMPLETE  \u{00b7}  ENTER TO RUN IT AGAIN".into() } else { String::new() };
+            h.status = if self.muted { "MUTED".into() } else { String::new() };
             h.menu = menu;
             h.front = front;
             h.tab = tab;
@@ -4514,6 +4218,7 @@ impl Game {
         if let Some(r) = self.renderer.as_mut() {
             r.set_controls_visible(false);
             r.set_tod(self.tod);
+            r.set_style(self.style);
         }
         if let Some(at) = d.at {
             let i = (at.clamp(0.0, 0.999) * self.world.centerline.len() as f32) as usize;
@@ -4532,6 +4237,9 @@ impl Game {
                     w.cam_dist = d.wander;
                 }
             }
+        }
+        if d.check {
+            self.check_remark = self.check.light();
         }
         if d.trunk {
             self.set_trunk(true);
@@ -4665,7 +4373,7 @@ impl Game {
             }
         }
         let Some((s, cam)) = view else { return };
-        println!("drove {:.0}s: at {:.0}% of lap {}, time {:.1}, top {:.0} km/h, tilt {:.2}, hits {hits}, airborne {air:.2}s", d.secs, self.stage.progress() * 100.0, self.stage.lap, self.stage.time, worst.0, worst.1);
+        println!("drove {:.0}s: top {:.0} km/h, tilt {:.2}, hits {hits}, airborne {air:.2}s", d.secs, worst.0, worst.1);
         if let Some(r) = self.renderer.as_mut() {
             let (w, h, px) = r.capture(&s, &cam);
             png::write(&d.shot, w, h, &px);
@@ -4683,7 +4391,7 @@ impl ApplicationHandler for Game {
         if self.window.is_some() {
             return;
         }
-        let attrs = Window::default_attributes().with_title("Apex Rally").with_inner_size(winit::dpi::LogicalSize::new(1600.0, 900.0)).with_window_icon(app_icon());
+        let attrs = Window::default_attributes().with_title(render::hud::GAME_NAME).with_inner_size(winit::dpi::LogicalSize::new(1600.0, 900.0)).with_window_icon(app_icon());
         #[cfg(windows)]
         let attrs = {
             use winit::platform::windows::{IconExtWindows, WindowAttributesExtWindows};
@@ -4818,7 +4526,7 @@ impl ApplicationHandler for Game {
                         r.hud_mut().wheel += dy;
                     }
                 } else if dy.abs() >= 0.5 {
-                    let sideways = matches!(self.screen, Screen::Stages);
+                    let sideways = false;
                     let c = match (dy > 0.0, sideways) {
                         (true, false) => Cmd::Up,
                         (false, false) => Cmd::Down,
@@ -4896,6 +4604,7 @@ impl ApplicationHandler for Game {
                         KeyCode::F2 => Cmd::HudCycle,
                         KeyCode::KeyU => Cmd::Update,
                         KeyCode::F4 => Cmd::GraphicsCycle,
+                        KeyCode::F6 => Cmd::StyleCycle,
                         KeyCode::KeyE => Cmd::ShiftUp,
                         KeyCode::KeyQ => Cmd::ShiftDown,
                         KeyCode::KeyR => Cmd::Recover,
@@ -4986,10 +4695,11 @@ fn main() {
             car = Some(a);
             continue;
         }
-        let d = demo.get_or_insert(Demo { updates: false, money: 0, console: None, nuke: None, void: None, void_at: None, void_leave: false, clip: None, clip_fps: 12.0, secs: 12.0, shot: "shot.png".into(), tod: 0, rain: false, camera: 0, speed: 24.0, weave: 0.0, look: Vec2::ZERO, menu: false, wander: 0.0, quality: None, hud: None, free: false, walk: false, trunk: false, door: false, screen: None, at: None, stage: None, car: None, paint: None, mouse: None, damage: None, tune: None, setting: None, decal: None, detail: None, map: None, waypoint: None, music: false, net: None, server: None });
+        let d = demo.get_or_insert(Demo { updates: false, money: 0, console: None, nuke: None, void: None, void_at: None, void_leave: false, clip: None, clip_fps: 12.0, secs: 12.0, shot: "shot.png".into(), tod: 0, style: 0, rain: false, camera: 0, speed: 24.0, weave: 0.0, look: Vec2::ZERO, menu: false, wander: 0.0, quality: None, hud: None, free: false, walk: false, trunk: false, door: false, check: false, screen: None, at: None, stage: None, car: None, paint: None, mouse: None, damage: None, tune: None, setting: None, decal: None, map: None, waypoint: None, music: false, net: None, server: None });
         let mut num = || it.next().and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.0);
         match a.as_str() {
             "--secs" => d.secs = num(),
+            "--style" => d.style = num() as usize % render::STYLE_NAMES.len(),
             "--tod" => d.tod = num() as usize % 4,
             "--cam" => d.camera = num() as usize % CAMERAS.len(),
             "--speed" => d.speed = num(),
@@ -5005,6 +4715,7 @@ fn main() {
             "--walk" => d.walk = true,
             "--trunk" => d.trunk = true,
             "--door" => d.door = true,
+            "--check-engine" => d.check = true,
             "--at" => d.at = Some(num()),
             "--title" => d.screen = Some(Screen::Title),
             "--home" => d.screen = Some(Screen::Home),
@@ -5012,11 +4723,6 @@ fn main() {
             "--updates" => {
                 d.screen = Some(Screen::Settings);
                 d.updates = true;
-            }
-            "--stages" => d.screen = Some(Screen::Stages),
-            "--detail" => {
-                d.screen = Some(Screen::Stages);
-                d.detail = Some(num() as usize);
             }
             "--garage" => d.screen = Some(Screen::Garage),
             "--online" => d.screen = Some(Screen::Online),

@@ -110,6 +110,40 @@ pub fn tods() -> [Tod; 4] {
     ]
 }
 
+/// Graphics styles: whole looks, each with its own light, sky, ground and colour grade.
+/// "Classic" (0) is the game as it was and follows the time of day; the others bring their own
+/// sun. The shaders branch on the same numbers (`g.style.x`).
+pub const STYLE_NAMES: [&str; 6] = ["Classic", "Realistic", "Golden Hour", "Overcast", "Comic", "Synthwave"];
+
+/// The light of style `i` (1..), in the order of `STYLE_NAMES`.
+pub fn styles() -> [Tod; 5] {
+    let t = |name, x: f32, y: f32, z: f32, energy, tint| Tod { name, sun: Vec3::new(x, y, z).normalize(), energy, tint, night: 0.0 };
+    [
+        t("REALISTIC", 0.52, 0.60, -0.45, 21.0, Vec3::ONE),
+        t("GOLDEN HOUR", -0.80, 0.19, 0.42, 30.0, Vec3::new(1.12, 0.96, 0.86)),
+        t("OVERCAST", 0.30, 0.80, -0.40, 15.0, Vec3::new(0.92, 0.98, 1.06)),
+        t("COMIC", 0.50, 0.68, -0.35, 20.0, Vec3::ONE),
+        t("SYNTHWAVE", 0.05, 0.11, -1.0, 7.0, Vec3::new(1.5, 0.45, 1.2)),
+    ]
+}
+
+/// What a style does to the light that the sky table gives: sun, light from above, light from below.
+pub fn style_light(style: usize, sun: Vec3, up: Vec3, down: Vec3) -> (Vec3, Vec3, Vec3) {
+    let lum = up.dot(Vec3::new(0.3, 0.5, 0.2));
+    match style {
+        // a clear day: a touch more sun against the sky for crisper shadows
+        1 => (sun * 1.08, up * 0.92, down),
+        // the low sun does the work, the shade goes blue
+        2 => (sun * 1.2, up.lerp(Vec3::new(0.62, 0.78, 1.15) * lum, 0.45) * 1.45, down * 1.35),
+        // no sun to speak of, all of the light from a bright grey sky
+        3 => (sun * 0.16, Vec3::new(0.92, 1.0, 1.10) * lum * 2.1, down * 1.5),
+        4 => (sun, up * 1.25, down * 1.6),
+        // pink light from the low sun, violet from everywhere else
+        5 => (Vec3::new(3.2, 0.8, 1.9), Vec3::new(0.80, 0.52, 1.45), Vec3::new(0.55, 0.20, 0.62)),
+        _ => (sun, up, down),
+    }
+}
+
 pub fn build_sky(tod: &Tod) -> Sky {
     let sun = tod.sun;
     let e = tod.energy;
@@ -825,14 +859,8 @@ pub fn stage_instances(w: &World) -> (Vec<Instance>, Vec<Instance>) {
         }
         posts.push(Instance::new(Mat4::from_rotation_translation(Quat::from_rotation_y(yaw), Vec3::new(q.x, w.height(q.x, q.z) - 0.1, q.z)), white));
     }
-    // the start gate, and on a point-to-point stage the finish gate at the far end
-    let gates = std::iter::once(crate::world::GATE_INDEX)
-        .chain((!w.closed).then(|| w.finish_index()))
-        .map(|i| {
-            let (p, d) = frame(i);
-            Instance::new(Mat4::from_rotation_translation(Quat::from_rotation_y((-d.x).atan2(-d.z)), p), white)
-        })
-        .collect();
+    // no start or finish gates: this is not a race
+    let gates = Vec::new();
     (posts, gates)
 }
 

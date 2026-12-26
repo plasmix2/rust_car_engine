@@ -13,7 +13,12 @@ use crate::common::VehicleState;
 
 #[path = "hud/menus.rs"]
 mod menus;
-pub use menus::{CarCard, DecalHud, Hit, MusicHud, Paint, StageCard};
+/// The game's name (a working title). Change it here: every screen and window uses these.
+pub const TITLE_TOP: &str = "THE LAST";
+pub const TITLE_BOTTOM: &str = "DELIVERY";
+pub const GAME_NAME: &str = "The Last Delivery";
+
+pub use menus::{CarCard, DecalHud, Hit, MusicHud, Paint};
 #[path = "hud/prompt.rs"]
 pub mod prompt;
 #[path = "hud/icons.rs"]
@@ -360,15 +365,6 @@ pub struct HudCar {
 /// Stage information drawn at the top of the screen.
 #[derive(Default)]
 pub struct StageHud {
-    pub time: f32,
-    pub best: Option<f32>,
-    pub delta: Option<f32>,
-    /// 0 on a point-to-point stage
-    pub lap: u32,
-    /// 0..1 around the lap (or start to finish)
-    pub progress: f32,
-    /// next pace note: (-1 left / +1 right / 0 other, severity 1..6, words, metres ahead)
-    pub note: Option<(f32, u8, String, f32)>,
     /// big centre message and how long it stays (s)
     pub banner: String,
     pub banner_t: f32,
@@ -498,8 +494,6 @@ pub struct LobbyPlayer {
     pub car: String,
     /// their paint (sRGB)
     pub color: Col,
-    /// best lap, if they have set one
-    pub best: Option<String>,
     pub you: bool,
 }
 
@@ -520,7 +514,6 @@ pub struct OnlineHud {
     /// the code being typed, or the room's code
     pub code: String,
     pub players: Vec<LobbyPlayer>,
-    pub mode: String,
     /// the highlighted button (its `Hit::Net` id)
     pub focus: u8,
     /// seconds since the room code was copied
@@ -535,7 +528,6 @@ pub enum Front {
     Title,
     /// the main menu; `sub` is the line under the logo
     Home { tiles: Vec<Tile>, sel: usize, sub: String },
-    Stages { cards: Vec<StageCard>, sel: usize, current: usize, detail: Option<usize> },
     /// `row`: 0 car list, 1 paint, 2 the tune button; `tune` while the setup screen is open
     Garage { cars: Vec<CarCard>, money: u32, sel: usize, paints: Vec<Paint>, paint: usize, row: u8, tune: Option<TuneHud>, decals: menus::DecalHud },
 }
@@ -586,7 +578,7 @@ fn para(b: &mut HudBuilder, x: f32, y: f32, w: f32, h: f32, skew: f32, c0: Col, 
     b.quad([[x + skew, y], [x + w + skew, y], [x + w, y + h], [x, y + h]], [c0, c0, c1, c1]);
 }
 
-/// The Apex Rally emblem: a hexagon badge with a snow-capped peak shaped like an A and an orange
+/// The game's emblem: a hexagon badge with a snow-capped peak shaped like an A and an orange
 /// racing line sweeping across it. Centred on (cx, cy); `s` is the half height in pixels, `a` the
 /// opacity. The same shapes make the app icon (packaging/icon/make_icon.py); keep them in step.
 pub fn logo_mark(b: &mut HudBuilder, cx: f32, cy: f32, s: f32, a: f32) {
@@ -659,10 +651,10 @@ pub fn fmt_time(t: f32) -> String {
 
 pub struct Hud {
     pub mode: HudMode,
-    /// no timer, pace notes or ghost
-    pub free_roam: bool,
     /// what to do next, shown at the top of the screen (empty: nothing)
     pub objective: String,
+    /// the check engine lamp, 0..1, and what is said about it (empty: it is off)
+    pub check_engine: (f32, &'static str),
     /// walking about: the driving read-outs are put away
     pub on_foot: bool,
     /// the proximity prompt in reach, if any
@@ -733,8 +725,8 @@ impl Hud {
         Hud {
             mode: HudMode::Minimal,
             void: None,
-            free_roam: false,
             objective: String::new(),
+            check_engine: (0.0, ""),
             on_foot: false,
             prompt: None,
             track: Vec::new(),
@@ -868,7 +860,7 @@ impl Hud {
         let u = (h / 1080.0).max(0.5);
         let m = 30.0 * u;
         let (disp_rpm, gear_flash, time, steer, throttle, brake, g_head, g_trail, g_s, debug, controls_visible) = (self.disp_rpm, self.gear_flash, self.time, self.steer, self.throttle, self.brake, self.g_head, self.g_trail, self.g_s, self.debug, self.controls_visible);
-        let Hud { front_key, front_t, menu_t, b, car, scratch, controls, stage, mode, free_roam, track, car_xz, fwd, quality, hits, hover, wheel, music, anim, clocks, tab_slide, tags, map, route, waypoint, mini, cine, void, objective, on_foot, prompt: near, perf: readout, .. } = &mut *self;
+        let Hud { front_key, front_t, menu_t, b, car, scratch, controls, stage, mode, track, car_xz, fwd, quality, hits, hover, wheel, music, anim, clocks, tab_slide, tags, map, route, waypoint, mini, cine, void, objective, on_foot, check_engine, prompt: near, perf: readout, .. } = &mut *self;
         let on_foot = *on_foot;
         let void = *void;
         b.clear();
@@ -878,7 +870,6 @@ impl Hud {
         let white = TEXT;
         let off = *mode == HudMode::Off;
         let full = *mode == HudMode::Full;
-        let free = *free_roam;
         let (track, car_xz, fwd, quality_label) = (&*track, *car_xz, *fwd, &*quality);
         let map_open = map.is_some();
         let menu_open = stage.menu.is_some() || stage.front.is_some() || map_open;
@@ -929,6 +920,22 @@ impl Hud {
             let fr = (car.redline / tmax).clamp(0.0, 1.0);
             let limit = s.on_limiter || disp_rpm >= car.limiter - 120.0;
             let flash = limit && ((time * 10.0) as i32 % 2 == 0);
+            // the check engine lamp, above the dial
+            let (glow, remark) = *check_engine;
+            if !remark.is_empty() {
+                let amber = [1.0, 0.62, 0.05, 0.25 + 0.75 * glow];
+                let (ex, ey) = (cx + 62.0 * u, cy - r * 1.14 - 34.0 * u);
+                b.rrect(ex - 196.0 * u, ey - 28.0 * u, 232.0 * u, 56.0 * u, 12.0 * u, [0.02, 0.02, 0.04, 0.72]);
+                // the engine block symbol
+                b.rect(ex - 14.0 * u, ey - 10.0 * u, 30.0 * u, 20.0 * u, amber);
+                b.rect(ex - 6.0 * u, ey - 18.0 * u, 16.0 * u, 4.0 * u, amber);
+                b.rect(ex, ey - 15.0 * u, 4.0 * u, 6.0 * u, amber);
+                b.rect(ex - 25.0 * u, ey - 8.0 * u, 4.0 * u, 16.0 * u, amber);
+                b.rect(ex - 22.0 * u, ey - 2.0 * u, 9.0 * u, 4.0 * u, amber);
+                b.rect(ex + 16.0 * u, ey - 5.0 * u, 8.0 * u, 18.0 * u, amber);
+                b.text(ex - 36.0 * u, ey - 9.0 * u, 20.0 * u, "CHECK ENGINE", amber, Align::Right, false, 0.08);
+                b.text(ex - 36.0 * u, ey + 13.0 * u, 15.0 * u, remark, [0.85, 0.85, 0.9, 0.9], Align::Right, false, 0.0);
+            }
             b.disc_g(cx, cy, r * 1.14, [0.01, 0.012, 0.03, 0.80], [0.01, 0.012, 0.03, 0.0]);
             // the empty track, its red zone, and the lit part on top
             let ri = r - 16.0 * u;
@@ -1094,14 +1101,7 @@ impl Hud {
                     }
                     st(b, mx, my - r - 18.0 * u, 16.0 * u, scratch, [0.25, 0.70, 1.0, 1.0], Align::Center, true, 0.08, u);
                 }
-                // lap progress around the rim
                 b.ring(mx, my, r - 1.5 * u, r, [1.0, 1.0, 1.0, 0.20]);
-                if !free {
-                    let pr = stage.progress.clamp(0.0, 1.0);
-                    if pr > 0.003 {
-                        b.arc(mx, my, r - 4.0 * u, r + 2.0 * u, std::f32::consts::FRAC_PI_2, std::f32::consts::FRAC_PI_2 - pr * std::f32::consts::TAU, ACC);
-                    }
-                }
                 // car marker
                 let cy = my + lift;
                 b.tri([[mx, cy - 13.0 * u], [mx + 9.0 * u, cy + 10.0 * u], [mx - 9.0 * u, cy + 10.0 * u]], [[0.0, 0.0, 0.0, 0.6]; 3]);
@@ -1116,7 +1116,7 @@ impl Hud {
             // =============== Timer (top left) ===============
             {
                 let x = m;
-                let mut y = m + 6.0 * u;
+                let y = m + 6.0 * u;
                 if let Some(left) = void {
                     let cyan = [0.45, 0.85, 1.0, 1.0];
                     para(b, x, y - 12.0 * u, 6.0 * u, 100.0 * u, 0.0, cyan, cyan);
@@ -1125,64 +1125,10 @@ impl Hud {
                     let _ = write!(scratch, "{:.0} M", left.max(0.0));
                     it(b, x + 22.0 * u, y + 40.0 * u, 62.0 * u, scratch, white, Align::Left, true, u);
                     st(b, x + 24.0 * u, y + 82.0 * u, 20.0 * u, "DON'T FALL OFF", DIM, Align::Left, true, 0.05, u);
-                } else if free {
-                    para(b, x, y - 12.0 * u, 6.0 * u, 74.0 * u, 0.0, ACC, ACC);
-                    it(b, x + 22.0 * u, y + 6.0 * u, 50.0 * u, "FREE ROAM", white, Align::Left, false, u);
-                    st(b, x + 24.0 * u, y + 46.0 * u, 20.0 * u, &car.name, DIM, Align::Left, false, 0.05, u);
                 } else {
-                    para(b, x, y - 12.0 * u, 6.0 * u, 100.0 * u, 0.0, ACC, ACC);
-                    scratch.clear();
-                    // (lap 0: a point-to-point stage, run once)
-                    if stage.lap == 0 {
-                        scratch.push_str("STAGE");
-                    } else {
-                        let _ = write!(scratch, "LAP {}", stage.lap);
-                    }
-                    st(b, x + 22.0 * u, y, 20.0 * u, scratch, ACC, Align::Left, false, 0.08, u);
-                    it(b, x + 22.0 * u, y + 40.0 * u, 62.0 * u, &fmt_time(stage.time), white, Align::Left, true, u);
-                    let sub = match stage.best {
-                        Some(t) => format!("BEST  {}", fmt_time(t)),
-                        None => "NO BEST YET".to_string(),
-                    };
-                    st(b, x + 24.0 * u, y + 82.0 * u, 20.0 * u, &sub, DIM, Align::Left, true, 0.05, u);
-                    y += 104.0 * u;
-                    let bw = 380.0 * u;
-                    b.rect(x + 22.0 * u, y, bw, 4.0 * u, [1.0, 1.0, 1.0, 0.18]);
-                    b.rect(x + 22.0 * u, y, (bw * stage.progress.clamp(0.0, 1.0)).max(4.0 * u), 4.0 * u, ACC);
-                    if let Some(d) = stage.delta {
-                        let c = if d <= 0.0 { GREEN } else { RED };
-                        it(b, x + 22.0 * u + bw + 28.0 * u, m + 46.0 * u, 44.0 * u, &format!("{:+.2}", d), c, Align::Left, true, u);
-                    }
-                }
-            }
-
-            // =============== Pace note (top centre) ===============
-            if !free && void.is_none() {
-                if let Some((side, sev, words, dist)) = &stage.note {
-                    let cxs = w * 0.5;
-                    let y = m + 36.0 * u;
-                    let c = match sev { 1 | 2 => RED, 3 => AMBER, 4 => [0.95, 0.90, 0.30, 1.0], _ => GREEN };
-                    para(b, cxs - 250.0 * u, y - 44.0 * u, 500.0 * u, 88.0 * u, 18.0 * u, [0.0, 0.0, 0.0, 0.55], [0.0, 0.0, 0.0, 0.55]);
-                    para(b, cxs - 250.0 * u, y - 44.0 * u, 7.0 * u, 88.0 * u, 18.0 * u, c, c);
-                    let (ax, ay) = (cxs - 170.0 * u, y + 28.0 * u);
-                    if *side != 0.0 {
-                        let turn = (0.35 + (6 - (*sev).min(6)) as f32 * 0.30) * side;
-                        let (mut px, mut py, mut a) = (ax - side * 10.0 * u, ay, 0.0f32);
-                        for k in 0..14 {
-                            if k > 3 { a += turn / 10.0; }
-                            let (nx, ny) = (px + a.sin() * 3.6 * u, py - a.cos() * 3.6 * u);
-                            b.stroke([px, py], [nx + a.sin() * u, ny - a.cos() * u], 8.0 * u, 8.0 * u, c);
-                            px = nx;
-                            py = ny;
-                        }
-                        let (dx, dy) = (a.sin(), -a.cos());
-                        let t = 13.0 * u;
-                        b.tri([[px + dx * t, py + dy * t], [px - dy * t, py + dx * t], [px + dy * t, py - dx * t]], [c; 3]);
-                    } else {
-                        it(b, ax, y, 56.0 * u, "!", AMBER, Align::Center, false, u);
-                    }
-                    it(b, cxs - 110.0 * u, y - 6.0 * u, 42.0 * u, words, white, Align::Left, false, u);
-                    st(b, cxs - 108.0 * u, y + 28.0 * u, 22.0 * u, &format!("{:.0} m", dist), DIM, Align::Left, true, 0.05, u);
+                    para(b, x, y - 12.0 * u, 6.0 * u, 74.0 * u, 0.0, ACC, ACC);
+                    it(b, x + 22.0 * u, y + 6.0 * u, 50.0 * u, "ON THE ROAD", white, Align::Left, false, u);
+                    st(b, x + 24.0 * u, y + 46.0 * u, 20.0 * u, &car.name, DIM, Align::Left, false, 0.05, u);
                 }
             }
 
@@ -1374,7 +1320,6 @@ impl Hud {
                 Some(Front::Title) => 1,
                 Some(Front::Online(_)) => 2,
                 Some(Front::Home { .. }) => 3,
-                Some(Front::Stages { .. }) => 4,
                 Some(Front::Garage { .. }) => 5,
             };
             if key != *front_key {
@@ -1388,7 +1333,6 @@ impl Hud {
                 Some(Front::Title) => menus::title(&mut ui),
                 Some(Front::Online(o)) => menus::online::draw(&mut ui, o),
                 Some(Front::Home { tiles, sel, sub }) => menus::home(&mut ui, tiles, *sel, sub),
-                Some(Front::Stages { cards, sel, current, detail }) => menus::stages(&mut ui, cards, *sel, *current, *detail),
                 Some(Front::Garage { cars, money, sel, paints, paint, row, tune, decals }) => match tune {
                     Some(tn) => menus::tuning(&mut ui, tn),
                     None => menus::garage(&mut ui, cars, *money, *sel, paints, *paint, *row, decals),
@@ -1480,8 +1424,8 @@ pub fn draw_loading(b: &mut HudBuilder, w: f32, h: f32, step: &str, frac: f32, t
     let ly = h * 0.22;
     logo_mark(b, lx + 70.0 * u, ly - 8.0 * u, 80.0 * u, 1.0);
     b.slant = 0.21;
-    b.text(lx + 176.0 * u, ly - 26.0 * u, 112.0 * u, "APEX", white, Align::Left, false, 0.08);
-    b.text(lx + 176.0 * u, ly + 54.0 * u, 72.0 * u, "RALLY", ACC, Align::Left, false, 0.08);
+    b.text(lx + 176.0 * u, ly - 26.0 * u, 112.0 * u, TITLE_TOP, white, Align::Left, false, 0.08);
+    b.text(lx + 176.0 * u, ly + 54.0 * u, 72.0 * u, TITLE_BOTTOM, ACC, Align::Left, false, 0.08);
     // what is happening, with animated dots
     let dots = ".".repeat(1 + (time * 3.0) as usize % 3);
     let by = h - 128.0 * u;

@@ -55,6 +55,7 @@ pub mod ocean;
 
 use geom::{Instance, MeshBuilder, Vertex};
 
+pub use nature::STYLE_NAMES;
 pub use car::{driver_eye, hood_eye};
 
 #[derive(Clone, Copy, Debug)]
@@ -142,6 +143,8 @@ struct Globals {
     mirror: [f32; 4],
     /// the instrument panel: km/h, revs (0..1 of the red line), gear, unused
     dash: [f32; 4],
+    /// x: graphics style (0: classic), yzw unused
+    style: [f32; 4],
 }
 
 /// The live mirror view: one rear-facing camera shared by the door mirrors and the rear-view mirror.
@@ -288,6 +291,8 @@ pub struct SceneFx {
     pub inside: bool,
     pub cam_vel: Vec3,
     pub nuke: NukeFx,
+    /// the check engine lamp on the dash, 0..1
+    pub check_engine: f32,
 }
 
 /// A nuclear blast and its cutscene, for one frame. All zero = none.
@@ -480,8 +485,8 @@ pub struct Renderer {
     fig_verts: Vec<Vertex>,
     /// Theo is at the wheel this frame
     driving: bool,
-    /// radius of this car's steering wheel (m)
-    wheel_radius: f32,
+    /// this car's steering wheel: rim radius and depth (m)
+    wheel_rim: (f32, f32),
     /// the gear he last saw, and when it changed
     shift: (i8, f32),
     /// set while he is getting in or out by the driver's door
@@ -499,6 +504,8 @@ pub struct Renderer {
     plants: Vec<SpeciesGpu>,
     skies: Vec<nature::Sky>,
     tod: usize,
+    /// graphics style (`nature::STYLE_NAMES`)
+    style: usize,
     sky_tex: wgpu::Texture,
     rut_tex: wgpu::Texture,
     rut_owner: Vec<(i32, i32)>,
@@ -698,9 +705,14 @@ fn sky_basis(cam: &Camera, aspect: f32) -> Mat4 {
     Mat4::from_cols((r * t * aspect).extend(0.0), (u * t).extend(0.0), f.extend(0.0), glam::Vec4::ZERO)
 }
 
-/// The radius a steering wheel is held at: a little inside its widest point.
-fn rim(wheel: &MeshBuilder) -> f32 {
-    wheel.verts.iter().map(|v| v.pos[0].hypot(v.pos[1])).fold(0.0, f32::max).clamp(0.14, 0.24) - 0.015
+/// Where a steering wheel is held: the radius of the middle of its rim, and how far the rim
+/// stands towards the driver from the hub.
+fn rim(wheel: &MeshBuilder) -> (f32, f32) {
+    let reach = |v: &Vertex| v.pos[0].hypot(v.pos[1]);
+    let most = wheel.verts.iter().map(reach).fold(0.0, f32::max);
+    let outer: Vec<f32> = wheel.verts.iter().filter(|v| reach(v) > most - 0.025).map(|v| v.pos[2]).collect();
+    let depth = outer.iter().sum::<f32>() / outer.len().max(1) as f32;
+    (most.clamp(0.14, 0.24) - 0.017, depth.clamp(-0.08, 0.08))
 }
 
 /// A mesh of the player's own car: on the van, with the driver door cut out so that it can swing.
@@ -845,6 +857,7 @@ impl Renderer {
         // ---- bind groups / layouts
         let globals_buf = device.create_buffer(&wgpu::BufferDescriptor { label: Some("globals"), size: std::mem::size_of::<Globals>() as u64, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
         let tods = nature::tods();
+        let styles = nature::styles();
         let sun = tods[0].sun;
         let vf = wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT;
         let fr = wgpu::ShaderStages::FRAGMENT;
@@ -1131,7 +1144,7 @@ impl Renderer {
         loading("PAINTING THE SKY", 0.40);
         // all times of day are worked out up front so switching is instant
         let skies: Vec<nature::Sky> = std::thread::scope(|sc| {
-            let jobs: Vec<_> = tods.iter().map(|t| sc.spawn(move || nature::build_sky(t))).collect();
+            let jobs: Vec<_> = tods.iter().chain(styles.iter()).map(|t| sc.spawn(move || nature::build_sky(t))).collect();
             jobs.into_iter().map(|j| j.join().unwrap()).collect()
         });
         // ---- geometry
@@ -1283,7 +1296,7 @@ impl Renderer {
             fig_lite,
             fig_verts: Vec::new(),
             driving: false,
-            wheel_radius: rim(&car::build_steering_wheel(car)),
+            wheel_rim: rim(&car::build_steering_wheel(car)),
             shift: (0, -10.0),
             fig_inst,
             walker: None,
@@ -1298,6 +1311,7 @@ impl Renderer {
             plants,
             skies,
             tod: 0,
+            style: 0,
             sky_tex,
             rut_tex,
             rut_owner: vec![(i32::MIN, i32::MIN); RUT_SLOTS * RUT_SLOTS],
@@ -1603,19 +1617,31 @@ impl Renderer {
 
     /// Switch time of day; returns its name.
     pub fn set_tod(&mut self, i: usize) -> &'static str {
-        let t = &nature::tods()[i % 4];
         self.tod = i % 4;
-        self.sun = t.sun;
+        self.upload_sky();
+        nature::tods()[self.tod].name
+    }
+    /// Switch the graphics style; returns its name.
+    pub fn set_style(&mut self, i: usize) -> &'static str {
+        self.style = i % nature::STYLE_NAMES.len();
+        self.upload_sky();
+        nature::STYLE_NAMES[self.style]
+    }
+    /// The sky table in use: a style's own, or the time of day's for the classic look.
+    fn sky_index(&self) -> usize {
+        if self.style == 0 { self.tod } else { 3 + self.style }
+    }
+    fn upload_sky(&mut self) {
+        self.sun = if self.style == 0 { nature::tods()[self.tod].sun } else { nature::styles()[self.style - 1].sun };
         self.queue.write_texture(
             wgpu::TexelCopyTextureInfo { texture: &self.sky_tex, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
-            bytemuck::cast_slice(&self.skies[self.tod].texels),
+            bytemuck::cast_slice(&self.skies[self.sky_index()].texels),
             wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(nature::SKY_W * 8), rows_per_image: None },
             wgpu::Extent3d { width: nature::SKY_W, height: nature::SKY_H, depth_or_array_layers: 1 },
         );
-        t.name
     }
     pub fn night(&self) -> f32 {
-        nature::tods()[self.tod].night
+        if self.style == 0 { nature::tods()[self.tod].night } else { 0.0 }
     }
     pub fn hud_mut(&mut self) -> &mut hud::Hud {
         &mut self.hud
@@ -1768,7 +1794,7 @@ impl Renderer {
         self.panes = car::glass_panes(car);
         self.glass_state = Default::default();
         let wheel = car::build_steering_wheel(car);
-        self.wheel_radius = rim(&wheel);
+        self.wheel_rim = rim(&wheel);
         self.steering = mesh_to_gpu(d, &wheel, "steering");
         self.wheel = mesh_to_gpu(d, &car::build_wheel(car), "wheel");
         self.car_lods = car_lods_to_gpu(d, car);
@@ -2317,7 +2343,8 @@ impl Renderer {
         let (hw0, hl0) = (self.body_size[0] * 0.5, self.body_size[2] * 0.5);
         let height_fade = (1.0 - (s.pos.y - ground_y - self.cg_height).max(0.0) * 0.8).clamp(0.15, 1.0);
         let fx = self.fx;
-        let sky = &self.skies[self.tod];
+        let sky = &self.skies[self.sky_index()];
+        let (sun_light, sky_up, sky_down) = nature::style_light(self.style, sky.sun_color, sky.amb_up, sky.amb_down);
         let overcast = |c: Vec3| c.lerp(Vec3::new(0.85, 0.95, 1.08) * c.dot(Vec3::new(0.3, 0.5, 0.2)), fx.rain * 0.8);
         let patch_snap = |v: f32| (v / nature::PATCH_STEP).round() * nature::PATCH_STEP;
         let lamp = s.pos + s.rot * Vec3::new(0.0, 0.12, self.front_z - 0.15);
@@ -2352,14 +2379,14 @@ impl Renderer {
             inv_view_proj: sky_basis(cam, w / h).to_cols_array_2d(),
             eye: [cam.eye.x, cam.eye.y, cam.eye.z, time],
             sun_dir: [sun.x, sun.y, sun.z, self.ui_blur[0]],
-            sun_color: (sky.sun_color * (1.0 - 0.82 * fx.rain)).extend(0.0).to_array(),
+            sun_color: (sun_light * (1.0 - 0.82 * fx.rain)).extend(0.0).to_array(),
             car_color: [self.car_color[0], self.car_color[1], self.car_color[2], self.car_mud],
             shadow_a: [centre.x, centre.z, f2.x, f2.y],
             shadow_b: [self.damage[0], self.damage[1], ground_y, if fx.nuke.hide_car { 0.0 } else { 0.8 * height_fade }],
             shadow_c: [hw0, hl0, self.tire_r, self.snow],
             screen: [w, h, if self.srgb { 1.0 } else { 0.0 }, if self.preset == Preset::Potato { 0.0 } else { ((1.0 - self.scale) * 1.6).clamp(0.0, 0.8) }],
-            amb_up: (overcast(sky.amb_up) + Vec3::new(1.0, 1.1, 1.5) * fx.flash).extend(0.0).to_array(),
-            amb_down: overcast(sky.amb_down).extend(0.0).to_array(),
+            amb_up: (overcast(sky_up) + Vec3::new(1.0, 1.1, 1.5) * fx.flash).extend(0.0).to_array(),
+            amb_down: overcast(sky_down).extend(0.0).to_array(),
             csm: csm.map(|m| m.to_cols_array_2d()),
             wx: [fx.rain, fx.wet, self.night(), fx.flash],
             patch_c: [patch_snap(s.pos.x), patch_snap(s.pos.z), nature::PATCH_HALF, fx.inside as u8 as f32],
@@ -2382,7 +2409,7 @@ impl Renderer {
             warp_a,
             warp_b,
             tint: fx.nuke.tint.extend(fx.nuke.tint_k).to_array(),
-            warp_c: [fx.nuke.consume, if self.quality.ssao { AO_STRENGTH } else { 0.0 }, 0.0, 0.0],
+            warp_c: [fx.nuke.consume, if self.quality.ssao { AO_STRENGTH } else { 0.0 }, fx.check_engine, 0.0],
             water: [(self.quality.water && self.has_water) as u8 as f32, 1.6 + 0.9 * fx.rain, 0.0, 0.0],
             wake: {
                 let mut a = [[0.0f32; 4]; WAKES];
@@ -2394,6 +2421,7 @@ impl Renderer {
             mirror_vp: mirror_vp.to_cols_array_2d(),
             mirror: [mirrors_on as u8 as f32, mirror_eye.x, mirror_eye.y, mirror_eye.z],
             dash: [s.vel.length() * 3.6, s.rpm / self.hud.car.redline.max(1.0), s.gear as f32, self.plain],
+            style: [self.style as f32, 0.0, 0.0, 0.0],
         };
         let globals = if in_garage {
             // indoors: no weather, no fog, no sky; even light from above and a dark floor below
@@ -2404,6 +2432,7 @@ impl Renderer {
                 car_color: [self.car_color[0], self.car_color[1], self.car_color[2], 0.0],
                 shadow_c: [hw0, hl0, self.tire_r, 0.0],
                 wx: [0.0; 4],
+                style: [0.0; 4],
                 patch_c: [0.0; 4],
                 lamp_p: [0.0; 4],
                 lamp_d: lamp_dir.extend(0.0).to_array(),
@@ -2419,6 +2448,7 @@ impl Renderer {
                 amb_up: [0.16, 0.13, 0.26, 0.0],
                 amb_down: [0.07, 0.05, 0.12, 0.0],
                 wx: [0.0; 4],
+                style: [0.0; 4],
                 patch_c: [0.0; 4],
                 // sea.y < -1.5 marks the void
                 sea: [crate::world::SEA_LEVEL, -2.0, self.grid.0, self.grid.1],
@@ -2466,8 +2496,8 @@ impl Renderer {
             let eye = car::driver_eye(&self.car_def);
             let d = figure::Drive {
                 hips: eye + Vec3::new(0.0, -0.72, 0.12),
-                wheel: car::steering_wheel_matrix(&self.car_def, turn),
-                radius: self.wheel_radius,
+                wheel: car::steering_wheel_matrix(&self.car_def, turn) * Mat4::from_translation(Vec3::Z * self.wheel_rim.1),
+                radius: self.wheel_rim.0,
                 turn,
                 shifter: car::steering_wheel_mount(&self.car_def).0 + Vec3::new(0.32, -0.05, -0.08),
                 reach: (t * std::f32::consts::PI).sin().max(0.0).powf(0.6),

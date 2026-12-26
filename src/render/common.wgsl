@@ -31,13 +31,15 @@ struct Globals {
     warp_a: vec4<f32>,  // the warp's middle on screen (uv), the black hole's radius (fraction of screen height), light bent 0..1
     warp_b: vec4<f32>,  // the warp bubble's radius on screen, how hard it bends, twist (radians), smear inwards
     tint: vec4<f32>,    // the picture tinted: colour to multiply by, how much
-    warp_c: vec4<f32>,  // x: the picture drawn into the black hole 0..1, y: ambient occlusion strength (0 off)
+    warp_c: vec4<f32>,  // x: the picture drawn into the black hole 0..1, y: ambient occlusion strength (0 off), z: check engine lamp
     water: vec4<f32>,   // x: FFT water on, y: wave size (wind and rain)
     wake: array<vec4<f32>, 32>, // the car's wake: x, z, age (s), strength (0: unused)
     mirror_vp: mat4x4<f32>,     // the rear-facing mirror camera
     mirror: vec4<f32>,          // x: live mirrors on, yzw: the mirror camera's eye
     dash: vec4<f32>,            // the instrument panel: km/h, revs (0..1 of the red line), gear, 1 on the grey test plate
+    style: vec4<f32>,           // x: graphics style: 0 classic, 1 realistic, 2 golden hour, 3 overcast, 4 comic, 5 synthwave
 };
+fn style_is(n: f32) -> bool { return abs(g.style.x - n) < 0.5; }
 @group(0) @binding(0) var<uniform> g: Globals;
 @group(0) @binding(1) var sky_tex: texture_2d<f32>;
 @group(0) @binding(2) var lin_samp: sampler;
@@ -138,8 +140,41 @@ fn grade(x: vec3<f32>) -> vec3<f32> {
 const GRADE_POWER: f32 = 1.30;
 const GRADE_SAT: f32 = 1.36;
 
+// Each style's own finish, on the displayed (gamma) picture.
+fn style_grade(lin: vec3<f32>) -> vec3<f32> {
+    if (g.style.x < 0.5) { return lin; }
+    let lw = vec3<f32>(0.2126, 0.7152, 0.0722);
+    var o = pow(max(lin, vec3<f32>(0.0)), vec3<f32>(1.0 / 2.2));
+    let l = dot(o, lw);
+    if (style_is(1.0)) {
+        // true to life: the punch of the classic grade taken back out
+        o = mix(vec3<f32>(l), o, 0.84);
+        o = mix(o, vec3<f32>(0.46), 0.04);
+    } else if (style_is(2.0)) {
+        // film: teal shadows, amber highlights, deeper contrast
+        o *= mix(vec3<f32>(0.84, 1.02, 1.12), vec3<f32>(1.10, 1.0, 0.84), smoothstep(0.12, 0.72, l));
+        o = mix(o, o * o * (3.0 - 2.0 * o), 0.35);
+    } else if (style_is(3.0)) {
+        // nordic: muted, cool, lifted blacks
+        o = mix(vec3<f32>(l), o, 0.52) * vec3<f32>(0.95, 1.0, 1.05);
+        o = o * 0.93 + 0.035;
+    } else if (style_is(4.0)) {
+        // comic: strong flat colour in a few clear steps of light
+        o = max(vec3<f32>(l) + (o - l) * 1.45, vec3<f32>(0.0));
+        let steps = 5.0;
+        let t = l * steps;
+        let q = (floor(t) + smoothstep(0.42, 0.58, fract(t)) + 0.25) / steps;
+        o *= q / max(l, 0.02);
+    } else {
+        // synthwave: violet shadows, saturated neon
+        o = max(vec3<f32>(l) + (o - l) * 1.3, vec3<f32>(0.0));
+        o += vec3<f32>(0.035, 0.0, 0.075) * (1.0 - smoothstep(0.0, 0.5, l));
+    }
+    return pow(clamp(o, vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(2.2));
+}
+
 fn tonemap(c: vec3<f32>, frag: vec2<f32>) -> vec3<f32> {
-    var o = agx_out(grade(agx(c * EXPOSURE)));
+    var o = style_grade(agx_out(grade(agx(c * EXPOSURE))));
     // dither in display space to hide 8-bit banding on smooth gradients
     let d = (hash21(frag + vec2<f32>(g.eye.w * 37.0, 0.0)) - 0.5) * (1.5 / 255.0);
     if (g.screen.z < 0.5) {
@@ -156,6 +191,17 @@ fn sky_base(d: vec3<f32>) -> vec3<f32> {
     let c = textureSampleLevel(sky_tex, lin_samp, vec2<f32>(az, (v * 95.0 + 0.5) / 96.0), 0.0).rgb;
     let grey = vec3<f32>(0.80, 0.90, 1.0) * dot(c, vec3<f32>(0.3, 0.5, 0.2)) * 0.75;
     var o = mix(c, grey, g.wx.x * 0.88) + vec3<f32>(0.8, 0.9, 1.2) * g.wx.w;
+    if (style_is(3.0)) {
+        // one sheet of cloud from horizon to zenith
+        let up = clamp(d.y, 0.0, 1.0);
+        o = mix(vec3<f32>(0.66, 0.71, 0.77), vec3<f32>(0.36, 0.41, 0.50), sqrt(up)) * 1.05 + vec3<f32>(0.8, 0.9, 1.2) * g.wx.w;
+    } else if (style_is(4.0)) {
+        o = mix(vec3<f32>(0.66, 1.05, 1.35), vec3<f32>(0.05, 0.27, 0.95), sqrt(clamp(d.y * 1.6, 0.0, 1.0)));
+    } else if (style_is(5.0)) {
+        let up = clamp(d.y, 0.0, 1.0);
+        o = mix(vec3<f32>(1.35, 0.20, 0.42), vec3<f32>(0.20, 0.025, 0.36), smoothstep(0.0, 0.20, up));
+        o = mix(o, vec3<f32>(0.008, 0.004, 0.05), smoothstep(0.18, 0.75, up));
+    }
     // a nuclear fireball lights the whole sky round it, and the haze everywhere
     if (dot(g.blast_c.rgb, vec3<f32>(1.0)) > 0.0) {
         let k = max(dot(d, g.blast_d.xyz), 0.0);
@@ -168,9 +214,89 @@ fn horizon(d: vec3<f32>) -> vec3<f32> {
     return sky_base(normalize(vec3<f32>(d.x, 0.0, d.z) + vec3<f32>(1e-4, 0.03, 0.0)));
 }
 
+// Three ranges of mountains for the styles, each further one paler: peaks with sharp crests,
+// gullies down their faces, snow on the far high ones and mist lying at their feet.
+fn mountains(d: vec3<f32>, sky: vec3<f32>) -> vec3<f32> {
+    if (d.y > 0.24) { return sky; }
+    let dir = normalize(d.xz + vec2<f32>(1e-5, 0.0));
+    let hz = horizon(d);
+    var c = sky;
+    let px = 0.0016;
+    for (var i = 0; i < 3; i++) {
+        let fi = f32(i);
+        let q = dir * (2.6 + fi * 1.7) + vec2<f32>(5.0 + fi * 9.0, 2.0);
+        // ridged noise: folding it gives sharp crests instead of round humps
+        let ridged = 1.0 - abs(fbm(q) * 2.0 - 1.0);
+        let top = (0.125 - fi * 0.040) * pow(ridged, 2.0) + 0.012 - fi * 0.002 + 0.012 * (fbm(dir * 31.0 + fi * 3.0) - 0.5);
+        let inside = smoothstep(px, -px, d.y - top);
+        if (inside <= 0.0) { continue; }
+        let depth = clamp((top - d.y) / max(top, 0.01), 0.0, 1.0);
+        let gully = fbm(vec2<f32>(atan2(d.z, d.x) * 60.0 + d.y * (140.0 + fi * 30.0), d.y * 55.0 + fi * 7.0));
+        var haze = 0.80 - fi * 0.28;
+        var col: vec3<f32>;
+        if (style_is(4.0)) {
+            col = select(vec3<f32>(0.16, 0.36, 0.62), select(vec3<f32>(0.07, 0.30, 0.18), vec3<f32>(0.12, 0.34, 0.40), i == 1), i > 0);
+            col *= select(1.0, 1.35, gully > 0.55);
+            haze = 0.0;
+        } else if (style_is(5.0)) {
+            // dark ranges edged in neon
+            col = vec3<f32>(0.012, 0.004, 0.035) + vec3<f32>(1.6, 0.12, 1.1) * smoothstep(0.0035, 0.0, top - d.y) * (1.0 - fi * 0.25);
+            haze = 0.30 - fi * 0.12;
+        } else {
+            let rock = mix(vec3<f32>(0.10, 0.11, 0.13), vec3<f32>(0.035, 0.055, 0.030), fi * 0.5);
+            let side = clamp(dot(vec2<f32>(-dir.y, dir.x), normalize(g.sun_dir.xz + vec2<f32>(1e-4, 0.0))) * (gully - 0.5) * 5.0 + 0.5, 0.0, 1.0);
+            col = rock * (g.sun_color.rgb * (0.12 + 0.55 * side) + g.amb_up.rgb * 0.8);
+            let snowy = smoothstep(0.052, 0.075, d.y + (gully - 0.5) * 0.07) * select(0.0, 1.0, i == 0);
+            col = mix(col, vec3<f32>(0.55, 0.58, 0.64) * (g.sun_color.rgb * (0.12 + 0.25 * side) + g.amb_up.rgb), snowy);
+            if (style_is(3.0)) { haze = 0.86 - fi * 0.22; }
+        }
+        // mist at the feet
+        haze = clamp(haze + (0.85 - haze) * smoothstep(0.45, 1.0, depth), 0.0, 1.0);
+        c = mix(c, mix(col, hz, haze), inside);
+    }
+    return c;
+}
+
+// The skies that are painted, not simulated: a low grey cloud deck, a cartoon sky, a neon dusk.
+fn styled_sky(d: vec3<f32>) -> vec3<f32> {
+    var c = sky_base(d);
+    let sd = dot(d, g.sun_dir.xyz);
+    if (style_is(3.0)) {
+        if (d.y > 0.01) {
+            let uv = d.xz / (d.y + 0.12) * 0.7 + vec2<f32>(g.eye.w * 0.006, 1.3);
+            let n = fbm(uv) + 0.45 * (fbm(uv * 3.3) - 0.47);
+            c *= 1.0 + (n - 0.5) * 0.85 * smoothstep(0.01, 0.25, d.y);
+        }
+        // a brighter patch where the sun is behind the cloud
+        c += vec3<f32>(0.20, 0.20, 0.19) * pow(max(sd, 0.0), 8.0);
+    } else if (style_is(4.0)) {
+        if (d.y > 0.02) {
+            let uv = d.xz / (d.y + 0.16) * 1.1 + vec2<f32>(g.eye.w * 0.004, 8.0);
+            let n = fbm(uv) + 0.2 * (fbm(uv * 4.0) - 0.47);
+            let under = fbm(uv * 1.0 + vec2<f32>(0.0, 0.14)) + 0.2 * (fbm(uv * 4.0 + 0.56) - 0.47);
+            let cloud = smoothstep(0.555, 0.565, n) * smoothstep(0.02, 0.07, d.y);
+            c = mix(c, mix(vec3<f32>(0.75, 0.95, 1.35), vec3<f32>(2.6), step(0.54, under)), cloud);
+        }
+        c = mix(c, vec3<f32>(5.0, 3.6, 0.8), smoothstep(0.9985, 0.9988, sd));
+    } else {
+        // the striped sun, far bigger than life
+        let r = acos(clamp(sd, -1.0, 1.0)) / 0.17;
+        let h = (d.y - g.sun_dir.y) / 0.17;
+        let gap = step(fract(h * 6.0), clamp(0.30 - h * 0.45, 0.0, 0.65)) * step(h, 0.45);
+        let disc = smoothstep(1.0, 0.985, r) * (1.0 - gap);
+        c += vec3<f32>(1.0, 0.10, 0.35) * pow(max(sd, 0.0), 24.0) * 0.45;
+        c = mix(c, mix(vec3<f32>(2.6, 0.12, 0.75), vec3<f32>(3.2, 1.9, 0.25), smoothstep(-0.8, 0.9, h)), disc);
+        let q = d.xz / (d.y + 0.35) * 70.0;
+        let hs = hash21(floor(q));
+        c += vec3<f32>(0.8, 0.75, 1.0) * step(0.982, hs) * smoothstep(0.22, 0.0, length(fract(q) - 0.5)) * smoothstep(0.22, 0.45, d.y);
+    }
+    return mountains(d, c);
+}
+
 fn sky_full(d: vec3<f32>) -> vec3<f32> {
     let L = g.sun_dir.xyz;
     let sd = dot(d, L);
+    if (style_is(3.0) || style_is(4.0) || style_is(5.0)) { return styled_sky(d); }
     var c = sky_base(d);
     c += g.sun_color.rgb * 14.0 * smoothstep(0.99985, 0.99995, sd);
     c *= 1.0 - 0.9 * g.wx.x * smoothstep(0.99, 1.0, sd);
@@ -195,6 +321,7 @@ fn sky_full(d: vec3<f32>) -> vec3<f32> {
         let a = den * smoothstep(0.02, 0.22, d.y) * 0.92;
         c = mix(c, cc, a);
     }
+    if (g.style.x > 0.5) { return mountains(d, c); }
     // hazy ridgelines past the edge of the map
     let dir = normalize(d.xz + vec2<f32>(1e-5, 0.0));
     let hz = horizon(d);
@@ -281,7 +408,8 @@ fn apply_fog(col: vec3<f32>, wp: vec3<f32>) -> vec3<f32> {
     // ground than over the ridges.
     let rain = g.wx.x;
     let hk = exp(-max(wp.y - g.eye.y + 30.0, 0.0) * 0.004) * 0.4 + 0.6;
-    let od = (dist * FOG_DENSITY * hk * (1.0 + 2.2 * rain) + pow(dist * 0.00045, 2.0)) * clear;
+    let thick = select(1.0, 2.4, style_is(3.0));
+    let od = (dist * FOG_DENSITY * thick * hk * (1.0 + 2.2 * rain) + pow(dist * 0.00045, 2.0)) * clear;
     let f = 1.0 - exp(-od);
     let ext = exp(-od * vec3<f32>(0.80, 0.92, 1.12) * 0.3 * (1.0 - rain));
     let sky = horizon(v) * 0.85;

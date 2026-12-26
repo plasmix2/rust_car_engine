@@ -100,8 +100,38 @@ fn shade_plate(in: TOut, V: vec3<f32>, dist: f32) -> vec4<f32> {
     let c = abs(vec2<f32>(dot(rel, vec2<f32>(-f.y, f.x)), dot(rel, f))) - (g.shadow_c.xy - vec2<f32>(0.5));
     let bd = length(max(c, vec2<f32>(0.0))) + min(max(c.x, c.y), 0.0) - 0.5;
     let under = 1.0 - g.shadow_b.w * (1.0 - smoothstep(-0.55, 0.45, bd)) * step(abs(in.wpos.y - g.shadow_b.z), 2.0);
-    var col = alb * (g.sun_color.rgb * max(dot(N, L), 0.0) * sh + ambient(N) * under + headlight(in.wpos, N));
-    col += g.sun_color.rgb * ggx(N, V, L, 0.7, 0.03) * 0.3 * sh;
+    var albedo = alb;
+    var rough = 0.7;
+    var glow = vec3<f32>(0.0);
+    let fade = 1.0 - smoothstep(60.0, 220.0, dist);
+    if (style_is(1.0) || style_is(2.0) || style_is(3.0)) {
+        // poured concrete: blotches, grit and 4 m expansion joints
+        let grit = mix(0.5, vnoise(p * 23.0), 1.0 - smoothstep(8.0, 30.0, dist));
+        albedo = vec3<f32>(0.20, 0.195, 0.185) * (0.82 + 0.36 * fbm(p * 0.21)) * (0.88 + 0.24 * grit) * (1.0 - 0.45 * l * fade);
+        if (style_is(3.0)) {
+            // just after rain: dark, with standing water
+            let puddle = smoothstep(0.56, 0.66, fbm(p * 0.11 + 4.0));
+            albedo *= mix(0.62, 0.35, puddle);
+            rough = mix(0.34, 0.04, puddle);
+        }
+    } else if (style_is(4.0)) {
+        let check = abs(floor(p.x / 4.0) + floor(p.y / 4.0)) % 2.0;
+        albedo = mix(vec3<f32>(0.30, 0.30, 0.34), vec3<f32>(0.25, 0.25, 0.30), check * fade) * (1.0 - 0.8 * l * (1.0 - smoothstep(20.0, 60.0, dist)));
+    } else if (style_is(5.0)) {
+        albedo = vec3<f32>(0.012, 0.008, 0.025);
+        rough = 0.12;
+        // the neon grid, with its own soft halo, holding its brightness far out
+        let line = max(1.0 - smoothstep(0.03, 0.03 + w.x, q.x), 1.0 - smoothstep(0.03, 0.03 + w.y, q.y));
+        let halo = max(exp(-q.x * 6.0), exp(-q.y * 6.0));
+        glow = vec3<f32>(0.10, 0.75, 1.6) * (line * 1.6 + halo * 0.22) * exp(-dist / 260.0);
+    }
+    var col = albedo * (g.sun_color.rgb * max(dot(N, L), 0.0) * sh + ambient(N) * under + headlight(in.wpos, N));
+    col += g.sun_color.rgb * ggx(N, V, L, rough, 0.03) * 0.3 * sh;
+    if (rough < 0.4) {
+        let fr = 0.02 + 0.98 * pow(1.0 - max(dot(N, V), 0.0), 5.0);
+        col += sky_full(reflect(-V, N)) * fr * (1.0 - rough * 2.0) * under;
+    }
+    col += glow * under;
     return vec4<f32>(apply_fog(col, in.wpos), 1.0);
 }
 
