@@ -43,6 +43,7 @@ mod boat;
 mod van;
 #[path = "render/door.rs"]
 mod door;
+pub use door::Panel;
 #[path = "render/figure.rs"]
 pub mod figure;
 #[path = "render/van_shape.rs"]
@@ -1711,6 +1712,12 @@ impl Renderer {
         }
         self.queue.submit([enc.finish()]);
         frame.present();
+    }
+
+    /// The outline of the van's door or liftgate in body space, as far open as it is drawn now.
+    pub fn panel_outline(&self, panel: Panel) -> Vec<Vec3> {
+        let open = if panel == Panel::Door { self.doors_open.0 } else { self.doors_open.1 };
+        door::outline(panel, van::door_place(&self.car_def), open)
     }
 
     /// Swing the van's driver door and liftgate: 0 shut, 1 wide open. Cheap when nothing changes.

@@ -26,6 +26,7 @@ mod showroom;
 mod void;
 mod walker;
 mod doors;
+mod prompts;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -505,6 +506,8 @@ struct Game {
     /// the person on foot (None while driving)
     walker: Option<walker::Walker>,
     doors: doors::Doors,
+    /// the gamepad was the last thing touched, and what kind it is: for the button on a prompt
+    pad_cap: Option<render::hud::prompt::Cap>,
     /// the mouse is captured for walking around
     walk_grab: bool,
     // scene
@@ -794,6 +797,7 @@ impl Game {
             shake: 0.0,
             walker: None,
             doors: Default::default(),
+            pad_cap: None,
             walk_grab: false,
             tod: 0,
             rain_on: false,
@@ -974,16 +978,16 @@ impl Game {
             return;
         }
         let s = self.vehicle.state();
-        let half = Vec2::new(self.def.body.size[0], self.def.body.size[2]) * 0.5;
-        if let Some(w) = &self.walker {
-            let hull = walker::Hull { pos: s.pos, rot: s.rot, half };
-            if self.at_trunk(w.pos) {
-                let open = !self.doors.gate_wanted();
-                self.set_trunk(open);
-            } else if hull.gap(w.pos) < walker::ENTER_REACH {
-                self.doors.swing();
-            } else {
-                self.banner("TOO FAR FROM THE CAR", 1.4, [1.0, 0.45, 0.3, 1.0]);
+        if self.walker.is_some() {
+            match self.focus().map(|p| p.action) {
+                Some(prompts::Action::Trunk) => {
+                    let open = !self.doors.gate_wanted();
+                    self.set_trunk(open);
+                }
+                Some(prompts::Action::Door) => {
+                    self.doors.swing();
+                }
+                None => self.banner("WALK UP TO THE DRIVER DOOR OR THE TRUNK", 1.4, [1.0, 0.45, 0.3, 1.0]),
             }
             return;
         }
@@ -995,6 +999,37 @@ impl Game {
             return;
         }
         self.doors.swing();
+    }
+
+    /// The things near the van that can be used on foot.
+    fn spots(&self) -> Vec<prompts::Spot> {
+        let s = self.vehicle.state();
+        let [w, _, l] = self.def.body.size;
+        let seat = render::driver_eye(&self.def);
+        let at = |v: Vec3| s.pos + s.rot * v;
+        let mut spots = vec![prompts::Spot {
+            action: prompts::Action::Door,
+            anchor: at(Vec3::new(-(w * 0.5 + 0.1), seat.y - 0.15, seat.z + 0.1)),
+            reach: 2.0,
+            label: "Get in",
+        }];
+        if self.walker.as_ref().is_some_and(|p| self.at_trunk(p.pos)) {
+            spots.push(prompts::Spot {
+                action: prompts::Action::Trunk,
+                anchor: at(Vec3::new(0.0, seat.y - 0.35, l * 0.5 + 0.15)),
+                reach: doors::GATE_REACH + 1.0,
+                label: if self.doors.gate_wanted() { "Close trunk" } else { "Open trunk" },
+            });
+        }
+        spots
+    }
+
+    /// The nearest of them in reach of the walker: what the prompt shows and G does.
+    fn focus(&self) -> Option<prompts::Spot> {
+        let from = self.walker.as_ref()?.pos;
+        let spots = self.spots();
+        let found = prompts::nearest(from, &spots)?.action;
+        spots.into_iter().find(|p| p.action == found)
     }
 
     /// Open or close the van's liftgate.
@@ -1029,7 +1064,7 @@ impl Game {
             w.cam_yaw = face;
         }
         self.keys = Keys::default();
-        self.banner("ON FOOT  \u{00b7}  G: GET IN / TRUNK", 2.6, [0.9, 0.8, 0.5, 1.0]);
+        self.banner("ON FOOT", 2.6, [0.9, 0.8, 0.5, 1.0]);
     }
 
     /// Capture the mouse while walking, let it go in menus.
@@ -3106,6 +3141,14 @@ impl Game {
                 });
             }
         }
+        // which pad was last used, so a prompt can show its button
+        for (id, gp) in g.gamepads() {
+            let used = gp.is_pressed(Button::South) || gp.is_pressed(Button::North) || gp.is_pressed(Button::East) || gp.is_pressed(Button::West) || gp.value(Axis::LeftStickX).hypot(gp.value(Axis::LeftStickY)) > 0.4 || gp.value(Axis::RightStickX).hypot(gp.value(Axis::RightStickY)) > 0.4;
+            if used && !is_wheel(g, id) {
+                let sony = gp.vendor_id() == Some(0x054c);
+                self.pad_cap = Some(if sony { render::hud::prompt::Cap::PadTriangle } else { render::hud::prompt::Cap::PadY });
+            }
+        }
         let mut map_buttons = Vec::new();
         for b in presses {
             let menus = self.paused || self.screen != Screen::Playing;
@@ -3907,6 +3950,7 @@ impl Game {
             Screen::Playing => (self.paused || self.controls_open() || self.map.open) as u8 as f32,
             _ => 1.0,
         };
+        let offer = self.focus().filter(|_| self.screen == Screen::Playing && !self.paused && !self.map.open && !self.doors.swinging());
         if let Some(r) = self.renderer.as_mut() {
             r.fx = render::SceneFx { rain: if self.void.is_some() { 0.0 } else { self.rain }, wet: self.wet, flash: self.flash, lights, inside: inside && cine.is_none(), cam_vel: if self.paused || self.screen != Screen::Playing || cine.is_some() || vv.as_ref().is_some_and(|v| v.lock) { Vec3::ZERO } else { state.vel }, nuke: nuke_fx };
             std::mem::swap(&mut r.blast, &mut self.nuke_puffs);
@@ -3932,6 +3976,15 @@ impl Game {
                 }
             }
             r.hud_mut().tags = tags;
+            // the prompt for whatever is in reach on foot, with that part of the van outlined
+            let near = offer.and_then(|spot| {
+                let panel = if spot.action == prompts::Action::Door { render::Panel::Door } else { render::Panel::Gate };
+                let outline: Option<Vec<[f32; 2]>> = r.panel_outline(panel).into_iter().map(|v| r.project(&cam, state.pos + state.rot * v)).collect();
+                let at = r.project(&cam, spot.anchor)?;
+                let cap = self.pad_cap.unwrap_or(render::hud::prompt::Cap::Key);
+                Some(render::hud::prompt::Prompt { at, cap, label: spot.label, outline: outline.unwrap_or_default(), time: self.clock })
+            });
+            r.hud_mut().prompt = near;
             r.players = players;
             r.damage = [self.damage.amount, self.damage.angle];
             r.sync_ground(&mut self.world.deform, state.pos);
@@ -4093,6 +4146,12 @@ impl Game {
         }
         if d.trunk {
             self.set_trunk(true);
+            // and stand behind it
+            let st = self.vehicle.state();
+            let back = st.pos + st.rot * Vec3::new(-0.3, 0.0, self.def.body.size[2] * 0.5 + 1.0);
+            if let Some(w) = self.walker.as_mut() {
+                w.pos = Vec3::new(back.x, self.world.ground_y(back.x, back.z), back.z);
+            }
         }
         if d.door {
             self.doors.hold_open();
@@ -4403,6 +4462,9 @@ impl ApplicationHandler for Game {
             WindowEvent::KeyboardInput { event, .. } => {
                 let down = event.state == ElementState::Pressed;
                 let PhysicalKey::Code(code) = event.physical_key else { return };
+                if down {
+                    self.pad_cap = None;
+                }
                 // the console takes every key while it is open
                 if down && self.console_key(code, event.text.as_deref()) {
                     return;
