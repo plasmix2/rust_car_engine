@@ -7,8 +7,8 @@ The glb is clean CAD: its winding and vertex normals are right, so both are kept
 Simplification only collapses edges that move the surface less than ERROR, and triangles no
 camera can see (inside the doors, under the carpet) are left out.
 
-Output, little-endian: b'APXM', u32 version=3, f32 metres per unit, u32 n_meshes, then per mesh
-  u8 layer, u8 class, u16 0, u32 n_verts, u32 n_tris, n_verts * (i16 x, h, d), n_verts * (i8 normal * 127),
+Output, little-endian: b'APXM', u32 version=4, f32 metres per unit, u32 n_meshes, then per mesh
+  u8 layer, u8 class, u16 level of detail (0 = full; the windows only have that one), u32 n_verts, u32 n_tris, n_verts * (i16 x, h, d), n_verts * (i8 normal * 127),
   n_tris * 3 u32
 Authoring space: x = metres right of the centreline, h = metres above the road, d = metres behind
 the nose. Wheel meshes are about the hub, axle along x.
@@ -29,6 +29,12 @@ GLASS = 20  # + kind: 0 screen, 1 front side, 2 rear side, 3 rear, 4 lamp lens, 
 BODY, WINDOWS, CABIN, WHEEL, STEERING, CABIN_SEEN = range(6)  # CABIN_SEEN: the part of CABIN that shows from outside
 # largest distance (metres) simplification may move a surface, per layer
 ERROR = {BODY: 0.0004, WINDOWS: 0.0004, CABIN: 0.0005, WHEEL: 0.0004, STEERING: 0.0003}
+
+
+# and for the lighter copies: (metres, how far a normal may bend) for paint, the rest of the
+# outside, the cabin through the windows and from the seat, and the steering wheel
+COARSE = [dict(paint=(0.001, 0.007), outside=(0.0025, 0.1), seen=(0.004, 0.2), cabin=(0.0015, 0.05), steering=(0.0008, 0.05)),
+          dict(paint=(0.002, 0.007), outside=(0.006, 0.2), seen=(0.010, 0.4), cabin=(0.003, 0.1), steering=(0.0015, 0.1))]
 
 
 # ---------------------------------------------------------------- reading the glb
@@ -129,6 +135,46 @@ def simplify(v, nn, f, error):
         f = out[:k].reshape(-1, 3).astype(np.int64)
     used, inv = np.unique(f, return_inverse=True)
     return v[used], nn[used], inv.reshape(-1, 3)
+
+
+def coarsen(v, nn, f, error, bend):
+    """A light copy for weak machines and long distances. Only the shape counts here, so vertices
+    are welded by position alone; each corner then takes the original normal that suits its face. A normal `bend` off counts as
+    much as `error` metres, so highlights keep running smoothly over the panels."""
+    q = np.round(v * 4e3).astype(np.int64)
+    _, first, inv = np.unique(q, axis=0, return_index=True, return_inverse=True)
+    inv = inv.reshape(-1)
+    p, g = (q[first] / 4e3).astype('f4'), inv[f]
+    g = g[(g[:, 0] != g[:, 1]) & (g[:, 1] != g[:, 2]) & (g[:, 0] != g[:, 2])]
+    if len(g) < 60:
+        return v, nn, f
+    idx = np.ascontiguousarray(g.reshape(-1).astype('u4'))
+    out = np.zeros_like(idx)
+    size = float((p.max(0) - p.min(0)).max())
+    mean = np.zeros((len(p), 3))
+    np.add.at(mean, inv, nn)
+    mean = (mean / np.maximum(np.linalg.norm(mean, axis=1, keepdims=True), 1e-9)).astype('f4')
+    w = np.full(3, error / size / bend, 'f4')
+    k = mo.simplify_with_attributes(out, idx, np.ascontiguousarray(p), mean, w, target_index_count=0, target_error=float(error / size), options=8)  # 8: drop specks
+    g = out[:k].reshape(-1, 3).astype(np.int64)
+    t = p[g]
+    face = np.cross(t[:, 1] - t[:, 0], t[:, 2] - t[:, 0])
+    face /= np.maximum(np.linalg.norm(face, axis=1, keepdims=True), 1e-12)
+    # the original vertices at each welded one: order[begin[i]:begin[i + 1]]
+    order = np.argsort(inv, kind='stable')
+    begin = np.concatenate([[0], np.cumsum(np.bincount(inv, minlength=len(p)))])
+    corner, facing = g.reshape(-1), np.repeat(face, 3, axis=0)
+    best, score = order[begin[corner]], np.full(len(corner), -2.0)
+    for i in range(int(np.diff(begin).max())):
+        has = begin[corner] + i < begin[corner + 1]
+        cand = order[np.minimum(begin[corner] + i, len(order) - 1)]
+        dot = np.where(has, (nn[cand] * facing).sum(1), -2.0)
+        better = dot > score
+        best, score = np.where(better, cand, best), np.where(better, dot, score)
+    normal = np.where((score > 0.6)[:, None], nn[best], facing)
+    key = np.hstack([corner[:, None], np.round(normal * 127).astype(np.int64)])
+    _, used, new = np.unique(key, axis=0, return_index=True, return_inverse=True)
+    return p[corner[used]], normal[used], new.reshape(-1, 3)
 
 
 def components(v, f):
@@ -361,15 +407,26 @@ def main(src, dst):
     merged = {k: (np.vstack([p[0] for p in ps]), np.vstack([p[1] for p in ps]),
                   np.vstack([p[2] + b for p, b in zip(ps, np.cumsum([0] + [len(p[0]) for p in ps[:-1]]))]))
               for k, ps in sorted(merged.items())}
-    merged = only_visible(merged)
+    lods = [only_visible(merged)]
+    for e in COARSE:
+        ms = {}
+        for (l, c), (v, nn, f) in lods[0].items():
+            what = {CABIN: 'cabin', CABIN_SEEN: 'seen', STEERING: 'steering'}.get(l, 'paint' if c == PAINT else 'outside')
+            if c in (SCREEN, GAUGES):  # stay flat, and clear of a bezel that moves a little
+                ms[l, c] = v + nn * e[what][0] * 1.5, nn, f
+            elif l != WINDOWS:
+                ms[l, c] = coarsen(v, nn, f, *e[what])
+        lods.append(ms)
+    out = [(lod, l, c, m) for lod, ms in enumerate(lods) for (l, c), m in sorted(ms.items()) if len(m[2])]
     unit = 1 / 6000
     with open(dst, 'wb') as o:
-        o.write(b'APXM' + struct.pack('<IfI', 3, unit, len(merged)))
-        for (layer, c), (v, nn, f) in sorted(merged.items()):
-            o.write(struct.pack('<BBHII', layer, c, 0, len(v), len(f)))
+        o.write(b'APXM' + struct.pack('<IfI', 4, unit, len(out)))
+        for lod, layer, c, (v, nn, f) in out:
+            o.write(struct.pack('<BBHII', layer, c, lod, len(v), len(f)))
             o.write(np.round(v / unit).astype('<i2').tobytes() + np.round(nn * 127).astype('i1').tobytes() + f.astype('<u4').tobytes())
-            print('layer', layer, 'class', c, 'verts', len(v), 'tris', len(f))
+            print('lod', lod, 'layer', layer, 'class', c, 'verts', len(v), 'tris', len(f))
     print('nose at', nose)
 
 
-main(*sys.argv[1:3])
+if __name__ == '__main__':
+    main(*sys.argv[1:3])
